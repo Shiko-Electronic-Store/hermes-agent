@@ -12,7 +12,7 @@ Rules, in order:
     directly under `tests/`, a deleted Python file, or Python that maps to no test, adds the bounded CORE_TESTS set;
   * a changed non-Python file under `tests/` (fixture, data) runs the nearest enclosing directory that has tests, else the core set;
   * a Python module with no test file of its own (an acceptance-triggering one counts as covered only when
-    `tests/acceptance` exists) and any other non-Python file outside the known no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES) also fall
+    `tests/acceptance` has test files) and any other non-Python file outside the known no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES) also fall
     back to the core set; only documentation, web/UI, assets and the upstream CI files select nothing.
 Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, no base commit to
 diff against, or a core fallback set that no longer resolves fails the job (exit 1) instead of quietly testing less. Stdout is the target list; reasons go to stderr.
@@ -26,7 +26,7 @@ from pathlib import Path
 
 ACCEPTANCE = "tests/acceptance"
 # Source trees whose behaviour the interrupted-task acceptance suite exercises.
-ACCEPTANCE_TRIGGERS = ("hermes_cli/", "gateway/", "plugins/kanban/", "utils/", "hermes_state", "persistence/")
+ACCEPTANCE_TRIGGERS = ("hermes_cli/", "gateway/", "plugins/kanban/", "utils/", "hermes_state.py", "persistence/")
 # Always cheap and green on a core-only test environment; run when nothing narrower is known.
 CORE_TESTS = (
     "tests/ci/test_forgejo_changed_tests.py",
@@ -78,6 +78,7 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
     reasons: list[str] = []
     python_unmapped = False
     broad = False
+    acceptance_runnable = _has_tests(Path(ACCEPTANCE), root)  # a directory without test files covers nothing
 
     def add(path: str, why: str) -> None:
         if (root / path).exists() and not _excluded(path) and path not in targets:
@@ -91,7 +92,7 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
         elif path.endswith(".py") and not (root / path).exists():
             broad = True
             reasons.append(f"{path}: deleted Python file -> core set")
-        if path.startswith(ACCEPTANCE_TRIGGERS) or path.startswith(ACCEPTANCE + "/"):
+        if acceptance_runnable and (path.startswith(ACCEPTANCE_TRIGGERS) or path.startswith(ACCEPTANCE + "/")):
             add(ACCEPTANCE, "touches or feeds the acceptance suite")
         if not path.endswith(".py"):
             if path.startswith("tests/") and not _excluded(path):
@@ -127,7 +128,7 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
         for test in found:
             add(test, f"tests of changed module {path}")
         # Per path: a module with no test file of its own is covered only by a suite that really exists here.
-        if not found and not (path.startswith(ACCEPTANCE_TRIGGERS) and (root / ACCEPTANCE).exists()):
+        if not found and not (path.startswith(ACCEPTANCE_TRIGGERS) and acceptance_runnable):
             python_unmapped = True
             reasons.append(f"{path}: no matching test file -> core set")
     if broad or python_unmapped:
@@ -136,7 +137,8 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
             raise NoRunnableTests(f"the core fallback set is missing {', '.join(missing)}; update CORE_TESTS")
         for core in CORE_TESTS:
             add(core, "core set")
-        add(ACCEPTANCE, "core set")
+        if acceptance_runnable:
+            add(ACCEPTANCE, "core set")
     # A directory target already runs the files inside it.
     ordered = sorted(t for t in targets if not any(t.startswith(d + "/") for d in targets))
     if len(ordered) > MAX_TARGETS:

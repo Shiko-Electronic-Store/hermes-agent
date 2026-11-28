@@ -164,3 +164,11 @@ def test_a_helper_with_no_tests_around_it_gets_the_core_set(tmp_path):
 def test_unusable_base_is_a_tidy_error(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     assert changed_tests.main(["--base", "deadbeef"]) == 1
+
+
+def test_acceptance_directory_without_tests_covers_nothing(tmp_path):
+    root = _tree(tmp_path, "hermes_cli/new_feature.py", "tests/acceptance/README.md", "tests/acceptance/_helper.py",
+                 "tests/unit/test_unrelated.py", *changed_tests.CORE_TESTS)
+    assert _pick(root, "hermes_cli/new_feature.py", "tests/unit/test_unrelated.py") == sorted(
+        [*changed_tests.CORE_TESTS, "tests/unit/test_unrelated.py"])
+    assert "tests/acceptance" not in _pick(root, "tests/acceptance/_helper.py")
