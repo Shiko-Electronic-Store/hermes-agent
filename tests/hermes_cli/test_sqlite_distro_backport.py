@@ -94,6 +94,7 @@ def test_real_dpkg_orders_ubuntu_revisions_numerically():
     FakeDpkg(status="deinstall ok config-files"),          # removed, config left behind
     FakeDpkg(version="3.47.0-1"),                          # a different upstream than the running 3.46.1
     FakeDpkg(version="3.46.10-1"),                         # prefix trap: 3.46.10 is not 3.46.1
+    FakeDpkg(version="3.46.1-9ubuntu1", ge=True),          # sibling Ubuntu revision that sorts above ubuntu0.4
     FakeDpkg(version="3.46.1-10"),                         # another packaging branch that merely sorts higher
     FakeDpkg(version="3.46.1-7+deb13u2", ge=True),         # Debian build; dpkg ordering must not vouch for it
 ])
@@ -329,3 +330,24 @@ def test_the_sqlite_that_underscore_sqlite3_binds_must_be_a_verified_system_libr
 def test_provider_path_on_this_host_is_a_real_file_or_none():
     path = sqlite_support._sqlite3_provider_path()
     assert path is None or os.path.isabs(path)
+
+
+def test_a_preloaded_sqlite_under_another_name_is_not_vouched_for_by_the_provider_probe(tmp_path):
+    """Real dynamic loader, no fakes: an ``LD_PRELOAD`` object defining ``sqlite3_libversion`` interposes on the
+    system library for ``_sqlite3``'s relocations. The probe must not name the patched system library then."""
+    import shutil
+    import subprocess
+    import sys
+    if not sqlite_support._IS_LINUX or not shutil.which("gcc") or not sqlite_support._python_sqlite_uses_shared_libsqlite3():
+        pytest.skip("needs Linux, gcc and a dynamically linked _sqlite3")
+    shim = tmp_path / "oldsqlite_shim.so"
+    source = tmp_path / "shim.c"
+    source.write_text('const char *sqlite3_libversion(void){return "3.46.1";}\n')
+    subprocess.run(["gcc", "-shared", "-fPIC", "-o", str(shim), str(source)], check=True)
+    probe = ("import sys; sys.path.insert(0, %r); import sqlite_support as s; print(s._sqlite3_provider_path())"
+             % os.path.dirname(os.path.abspath(sqlite_support.__file__)))
+    clean = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True).stdout.strip()
+    preloaded = subprocess.run([sys.executable, "-c", probe], capture_output=True, text=True, check=True,
+                               env={**os.environ, "LD_PRELOAD": str(shim)}).stdout.strip()
+    assert clean != "None"
+    assert preloaded == "None"

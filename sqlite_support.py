@@ -146,7 +146,7 @@ def _apply_wal_companions(conn: sqlite3.Connection) -> None:
 # but never took the Ubuntu patch). Add a row only after the distro changelog names the fix.
 # Ubuntu 26.04 "resolute": 3.46.1-9ubuntu0.4, "Fix WAL-Reset corruption race" (LP: #2171337).
 _DISTRO_WAL_RESET_FIXES: dict[tuple[int, int, int], tuple[str, str, str]] = {
-    (3, 46, 1): ("libsqlite3-0", "3.46.1-9ubuntu0.4", "3.46.1-9ubuntu"),
+    (3, 46, 1): ("libsqlite3-0", "3.46.1-9ubuntu0.4", "3.46.1-9ubuntu0."),
 }
 _DPKG_QUERY = "/usr/bin/dpkg-query"
 _DPKG = "/usr/bin/dpkg"
@@ -157,8 +157,8 @@ _IS_LINUX = sys.platform.startswith("linux")
 def _run_dpkg(argv: list[str]) -> Optional["subprocess.CompletedProcess[str]"]:
     """Run one dpkg command with a clean locale and a short timeout; None when it cannot run.
 
-    Runs at most three times per process (the result is cached), each bounded by 5 s, so a stalled dpkg database
-    delays the first open by a bounded amount and then falls back to the conservative answer."""
+    Runs a handful of times per process (the result is cached; one ``-S`` per mapped libsqlite3 plus two more), each
+    bounded by 5 s, so a stalled dpkg database delays the first open by a bounded amount and then falls back to the conservative answer."""
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False,
                               env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
@@ -277,25 +277,36 @@ class _DlInfo(ctypes.Structure):
                 ("dli_sname", ctypes.c_char_p), ("dli_saddr", ctypes.c_void_p)]
 
 
+def _symbol_provider_path(library: "ctypes.CDLL", symbol: str) -> Optional[str]:
+    """Real path of the shared object that ``dlsym`` resolves *symbol* to in *library*'s lookup scope, via ``dladdr``."""
+    address = ctypes.cast(getattr(library, symbol), ctypes.c_void_p).value
+    dladdr = ctypes.CDLL(None).dladdr
+    dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
+    dladdr.restype = ctypes.c_int
+    info = _DlInfo()
+    if not address or not dladdr(address, ctypes.byref(info)) or not info.dli_fname:
+        return None
+    return os.path.realpath(os.fsdecode(info.dli_fname))
+
+
 def _sqlite3_provider_path() -> Optional[str]:
-    """Real path of the shared object that provides ``sqlite3_libversion`` to Python's ``_sqlite3`` extension: the
-    symbol is resolved the way the dynamic loader scopes it for that extension (its own dependencies), then
-    ``dladdr`` names the file. This ties "which libsqlite3" to what ``_sqlite3`` really executes, whatever the
-    file is called or which other copies happen to be mapped. None when it cannot be established."""
+    """Real path of the shared object that provides ``sqlite3_libversion`` to Python's ``_sqlite3`` extension. ELF
+    binds an extension's symbols through the process-wide global scope first (executable, ``LD_PRELOAD`` objects,
+    ``RTLD_GLOBAL`` libraries) and only then through the extension's own dependencies, so both scopes are asked and
+    they must name the same file when the global scope defines the symbol at all (an interposed SQLite under any
+    file name therefore fails the check). None when it cannot be established."""
     try:
         import importlib.util
         spec = importlib.util.find_spec("_sqlite3")
         origin = getattr(spec, "origin", None)
         if not origin or not os.path.isabs(origin):
             return None
-        address = ctypes.cast(getattr(ctypes.CDLL(origin), "sqlite3_libversion"), ctypes.c_void_p).value
-        dladdr = ctypes.CDLL(None).dladdr
-        dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
-        dladdr.restype = ctypes.c_int
-        info = _DlInfo()
-        if not address or not dladdr(address, ctypes.byref(info)) or not info.dli_fname:
-            return None
-        return os.path.realpath(os.fsdecode(info.dli_fname))
+        local = _symbol_provider_path(ctypes.CDLL(origin), "sqlite3_libversion")
+        global_scope = ctypes.CDLL(None)
+        if hasattr(global_scope, "sqlite3_libversion"):
+            if _symbol_provider_path(global_scope, "sqlite3_libversion") != local:
+                return None
+        return local
     except (ImportError, OSError, AttributeError, ValueError, TypeError):
         return None
 
