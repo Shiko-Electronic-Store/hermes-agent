@@ -29,7 +29,8 @@ def _pick(root: Path, *changed: str) -> list[str]:
 
 
 def test_module_runs_its_own_tests_and_the_core_floor(tmp_path):
-    root = _tree(tmp_path, "pkg/mod.py", "tests/pkg/test_mod.py", "tests/pkg/test_mod_extra.py", "tests/pkg/test_other.py")
+    root = _tree(tmp_path, "pkg/mod.py", "tests/pkg/test_mod.py", "tests/pkg/test_mod_extra.py",
+                 "tests/pkg/test_other.py")
     assert _pick(root, "pkg/mod.py") == sorted([*CORE, "tests/pkg/test_mod.py", "tests/pkg/test_mod_extra.py"])
 
 
@@ -45,16 +46,16 @@ def test_acceptance_suite_follows_the_modules_it_exercises(tmp_path):
     assert _pick(root, "tests/acceptance/test_a.py") == sorted([*CORE, "tests/acceptance"])
 
 
-def test_docs_web_and_upstream_ci_changes_select_nothing(tmp_path):
+def test_docs_web_locale_and_config_changes_run_the_core_floor(tmp_path):
     root = _tree(tmp_path)
-    assert _pick(root, "README.md", "website/docs/x.md", "web/app.tsx", ".github/workflows/ci.yaml") == []
+    for name in ("README.md", "website/docs/x.md", "web/app.tsx", "locales/en.yaml", "hermes_cli/defaults.yaml",
+                 ".github/workflows/ci.yaml", ".forgejo/workflows/python-tests.yml", "pyproject.toml", "uv.lock",
+                 "pytest.ini", "requirements-dev.txt", "lonely.py", "tests/hermes_cli/test_removed.py"):
+        assert _pick(root, name) == CORE, name
 
 
-def test_unmapped_python_workflow_and_lock_changes_select_the_core_set(tmp_path):
-    root = _tree(tmp_path, "lonely.py")
-    assert _pick(root, "lonely.py") == CORE
-    assert _pick(root, ".forgejo/workflows/python-tests.yml") == CORE
-    assert _pick(root, "pyproject.toml") == CORE
+def test_an_empty_diff_selects_nothing(tmp_path):
+    assert changed_tests.select([], _tree(tmp_path)) == ([], ["empty diff: nothing to test"])
 
 
 def test_core_set_exists_in_this_checkout():
@@ -64,7 +65,7 @@ def test_core_set_exists_in_this_checkout():
 def test_heavy_trees_are_never_selected(tmp_path):
     root = _tree(tmp_path, "pkg/mod.py", "tests/e2e/core/test_mod.py", "tests/docker/test_z.py")
     assert _pick(root, "pkg/mod.py", "tests/docker/test_z.py") == CORE
-    assert _pick(root, "tests/e2e/data.json", "tests/docker/test_z.py") == []
+    assert _pick(root, "tests/e2e/data.json", "tests/docker/test_z.py") == CORE
 
 
 def test_too_many_targets_fails_instead_of_testing_less(tmp_path):
@@ -76,13 +77,6 @@ def test_too_many_targets_fails_instead_of_testing_less(tmp_path):
 def test_tests_root_helper_never_selects_the_whole_tree(tmp_path):
     root = _tree(tmp_path, "tests/conftest.py", "tests/e2e/test_a.py")
     assert _pick(root, "tests/conftest.py") == CORE
-
-
-def test_deleted_python_file_and_test_config_select_the_core_set(tmp_path):
-    root = _tree(tmp_path)
-    assert _pick(root, "tests/hermes_cli/test_removed.py") == CORE
-    for name in ("pytest.ini", "tox.ini", "setup.cfg", ".python-version", "requirements-dev.txt"):
-        assert _pick(root, name) == CORE, name
 
 
 def test_missing_base_commit_is_an_error():
@@ -100,7 +94,6 @@ def test_a_core_set_that_does_not_resolve_is_an_error_whatever_else_is_selected(
     root = _tree(tmp_path / "other", "lonely.py", "tests/unit/test_a.py", core=False)
     with pytest.raises(changed_tests.NoRunnableTests):
         changed_tests.select(["lonely.py", "tests/unit/test_a.py"], root)
-    assert changed_tests.select(["README.md"], tmp_path) == ([], [])
 
 
 def test_non_python_files_are_never_silently_skipped(tmp_path):

@@ -4,19 +4,16 @@
 Reads the changed paths (`git diff --name-only -z`) and prints one pytest target per line. Standard library only.
 
 Rules:
+  * every non-empty change runs the bounded CORE_TESTS set, a floor that does not depend on the narrower mapping
+    (so docs, config, locale, lock, toolchain, deleted or unmapped files are never left untested);
   * a changed `tests/**/test_*.py` runs itself; any other changed file under `tests/` (helper, conftest, fixture,
     data) runs the nearest enclosing directory that has tests, never the whole `tests/` tree;
   * a changed non-test module `a/b/m.py` runs every `tests/**/test_m*.py` ("the module's tests");
   * `tests/acceptance/` is added when the change touches it or a module it exercises (ACCEPTANCE_TRIGGERS) and it
-    has test files;
-  * every change that selects any test also runs the bounded CORE_TESTS set, a floor that does not depend on the
-    narrower mapping. These select the core set alone: this workflow, the PM toolchain, the dependency locks, test
-    configuration, a helper directly under `tests/`, a deleted Python file, a Python module with no test file of
-    its own, and any other non-Python file outside the no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES);
-  * documentation, web/UI, assets and the upstream (GitHub) CI files select nothing.
+    has test files.
 Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, no base commit to
 diff against, or a core set that no longer resolves fails the job (exit 1) instead of quietly testing less.
-Stdout is the target list; the reasons go to stderr.
+Only an empty diff selects nothing. Stdout is the target list; the reasons go to stderr.
 """
 from __future__ import annotations
 
@@ -28,7 +25,7 @@ from pathlib import Path
 ACCEPTANCE = "tests/acceptance"
 # Source trees whose behaviour the interrupted-task acceptance suite exercises.
 ACCEPTANCE_TRIGGERS = ("hermes_cli/", "gateway/", "plugins/kanban/", "utils/", "hermes_state.py", "persistence/")
-# Always cheap and green on a core-only test environment; run when nothing narrower is known.
+# Cheap and green on a core-only test environment; part of every run.
 CORE_TESTS = (
     "tests/ci/test_forgejo_changed_tests.py",
     "tests/persistence_sqlite/core/test_sqlite_wal_reset_gate.py",
@@ -37,14 +34,6 @@ CORE_TESTS = (
 # Trees that need real services, browsers, containers or other OSes; the upstream lanes own them.
 EXCLUDED_DIRS = ("tests/e2e/", "tests/docker/", "tests/desktop/", "tests/install/", "tests/installation/",
                  "tests/integration/", "tests/manual/", "tests/evals/", "tests/perf_guards/")
-# Changes that can break any test: the toolchain, the locks, or this workflow itself.
-BROAD_PREFIXES = (".forgejo/", "pm/", "scripts/run_tests", "scripts/ci/setup_toolchain.py", ".github/actions/setup-pm/",
-                  "requirements")
-BROAD_FILES = ("pyproject.toml", "uv.lock", "pytest.ini", "setup.cfg", "setup.py", "tox.ini", ".python-version")
-# Changes that cannot affect a Python test: docs, web/UI sources, media and the upstream (GitHub) CI files.
-SKIP_PREFIXES = ("website/", "web/", "apps/", "ui-tui/", "tests-js/", "docs/", "assets/", "locales/", "contributors/",
-                 ".github/")
-SKIP_SUFFIXES = (".md", ".mdx", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico")
 MAX_TARGETS = 150
 
 
@@ -53,7 +42,7 @@ class TooManyTargets(Exception):
 
 
 class NoRunnableTests(Exception):
-    """The change needs tests but the fallback set resolved to nothing runnable."""
+    """The core test set does not resolve in this checkout."""
 
 
 def _excluded(path: str) -> bool:
@@ -77,8 +66,6 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
     """Return (targets, reasons) for the changed repo-relative paths; targets exist under *root*."""
     targets: set[str] = set()
     reasons: list[str] = []
-    python_unmapped = False
-    broad = False
     acceptance_runnable = _has_tests(Path(ACCEPTANCE), root)  # a directory without test files covers nothing
 
     def add(path: str, why: str) -> None:
@@ -87,59 +74,26 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
             reasons.append(f"{path}: {why}")
 
     for path in sorted(set(changed)):
-        if path.startswith(BROAD_PREFIXES) or path in BROAD_FILES:
-            broad = True
-            reasons.append(f"{path}: toolchain, lock, test configuration or workflow change -> core set")
-        elif path.endswith(".py") and not (root / path).exists():
-            broad = True
-            reasons.append(f"{path}: deleted Python file -> core set")
         if acceptance_runnable and (path.startswith(ACCEPTANCE_TRIGGERS) or path.startswith(ACCEPTANCE + "/")):
             add(ACCEPTANCE, "touches or feeds the acceptance suite")
-        if not path.endswith(".py"):
-            if path.startswith("tests/") and not _excluded(path):
-                folder = _nearest_test_dir(path, root)
-                if folder is not None:
-                    add(str(folder), "changed test data -> nearest directory with tests")
-                else:
-                    broad = True
-                    reasons.append(f"{path}: test data with no tests beside it -> core set")
-            elif not (path.startswith(SKIP_PREFIXES) or path.endswith(SKIP_SUFFIXES) or path.startswith(BROAD_PREFIXES)
-                      or path in BROAD_FILES or _excluded(path)):
-                python_unmapped = True
-                reasons.append(f"{path}: not known to be test-free -> core set")
-            continue
-        name = Path(path).name
         if path.startswith("tests/"):
             if _excluded(path):
                 reasons.append(f"{path}: heavy test tree, left to the upstream lanes")
-            elif name.startswith("test_"):
+            elif Path(path).name.startswith("test_") and path.endswith(".py"):
                 add(path, "changed test file")
-            elif str(Path(path).parent) == "tests":
-                broad = True  # a root helper (conftest, shared fixtures) reaches every test: never the whole tree
-                reasons.append(f"{path}: helper at the root of tests/ -> core set")
             elif (folder := _nearest_test_dir(path, root)) is not None:
-                add(str(folder), "changed test helper -> nearest directory with tests")
-            else:
-                broad = True
-                reasons.append(f"{path}: test helper with no tests around it -> core set")
-            continue
-        stem = Path(path).stem
-        found = [str(p.relative_to(root)) for p in sorted((root / "tests").glob(f"**/test_{stem}*.py"))
-                 if not _excluded(str(p.relative_to(root)))]
-        for test in found:
-            add(test, f"tests of changed module {path}")
-        # Per path: a module with no test file of its own is covered only by a suite that really exists here.
-        if not found and not (path.startswith(ACCEPTANCE_TRIGGERS) and acceptance_runnable):
-            python_unmapped = True
-            reasons.append(f"{path}: no matching test file -> core set")
-    if broad or python_unmapped or targets:  # any change that runs tests also runs the cheap core set
-        missing = [core for core in CORE_TESTS if not (root / core).exists()]
-        if missing:  # checked on its own: other selected tests must not hide a fallback that no longer resolves
-            raise NoRunnableTests(f"the core fallback set is missing {', '.join(missing)}; update CORE_TESTS")
-        for core in CORE_TESTS:
-            add(core, "core set")
-        if acceptance_runnable:
-            add(ACCEPTANCE, "core set")
+                add(str(folder), "changed test helper or data -> nearest directory with tests")
+        elif path.endswith(".py"):
+            stem = Path(path).stem
+            for test in sorted((root / "tests").glob(f"**/test_{stem}*.py")):
+                add(str(test.relative_to(root)), f"tests of changed module {path}")
+    if not changed:
+        return [], ["empty diff: nothing to test"]
+    missing = [core for core in CORE_TESTS if not (root / core).exists()]
+    if missing:  # checked on its own: other selected tests must not hide a floor that no longer resolves
+        raise NoRunnableTests(f"the core test set is missing {', '.join(missing)}; update CORE_TESTS")
+    for core in CORE_TESTS:
+        add(core, "core floor")
     # A directory target already runs the files inside it.
     ordered = sorted(t for t in targets if not any(t.startswith(d + "/") for d in targets))
     if len(ordered) > MAX_TARGETS:
