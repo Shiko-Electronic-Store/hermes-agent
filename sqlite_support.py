@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import stat
+import subprocess
 import sys
 import threading
 import time
@@ -136,10 +137,97 @@ def _apply_wal_companions(conn: sqlite3.Connection) -> None:
     _enforce_macos_synchronous_full(conn)
 
 
+# Distribution builds that carry the WAL-reset fix as a backport under the OLD upstream version number, so the
+# version-range test cannot see them. upstream SQLite version -> (dpkg package, first fixed package version).
+# Add a row only after the distro changelog names the fix. Ubuntu 26.04 "resolute": 3.46.1-9ubuntu0.4,
+# "Fix WAL-Reset corruption race" (LP: #2171337).
+_DISTRO_WAL_RESET_FIXES: dict[tuple[int, int, int], tuple[str, str]] = {
+    (3, 46, 1): ("libsqlite3-0", "3.46.1-9ubuntu0.4"),
+}
+_DPKG_QUERY = "/usr/bin/dpkg-query"
+_DPKG = "/usr/bin/dpkg"
+_PROC_SELF_MAPS = "/proc/self/maps"
+
+
+def _run_dpkg(argv: list[str]) -> Optional["subprocess.CompletedProcess[str]"]:
+    """Run one dpkg command with a clean locale and a short timeout; None when it cannot run."""
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False,
+                              env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
+    except (OSError, subprocess.SubprocessError):
+        return None
+
+
+def _mapped_libsqlite3_paths() -> Optional[list[str]]:
+    """Distinct libsqlite3 shared-object paths mapped into this process (Linux). ``[]`` means SQLite is not a
+    shared system library here (bundled or static). ``None`` means unknowable, or the mapped file was replaced on
+    disk after it was loaded (``(deleted)``): the package version on disk then says nothing about the running code."""
+    try:
+        with open(_PROC_SELF_MAPS, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return None
+    paths: list[str] = []
+    for line in lines:
+        fields = line.split(None, 5)
+        if len(fields) < 6 or not fields[5].startswith("/"):
+            continue
+        path = fields[5]
+        if os.path.basename(path.removesuffix(" (deleted)")).startswith("libsqlite3.so"):
+            if path.endswith(" (deleted)"):
+                return None
+            if path not in paths:
+                paths.append(path)
+    return paths
+
+
+def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> bool:
+    """True only when every libsqlite3 this process has mapped is the system package, owned by dpkg, and that
+    package is at or above the first version known to carry the WAL-reset backport for this upstream version.
+    Anything unknown answers False (the warning and the safe WAL fallback stay on)."""
+    if not sys.platform.startswith("linux") or version not in _DISTRO_WAL_RESET_FIXES:
+        return False
+    package, fixed_version = _DISTRO_WAL_RESET_FIXES[version]
+    paths = _mapped_libsqlite3_paths()
+    if not paths:
+        return False
+    for path in paths:
+        owner = _run_dpkg([_DPKG_QUERY, "-S", path])
+        if owner is None or owner.returncode != 0:
+            return False
+        owners = {line.split(": ", 1)[0].split(":", 1)[0] for line in owner.stdout.splitlines() if ": " in line}
+        if owners != {package}:
+            return False
+    installed = _run_dpkg([_DPKG_QUERY, "-W", "-f", "${Status}|${Version}\n", package])
+    if installed is None or installed.returncode != 0:
+        return False
+    status, _, installed_version = installed.stdout.strip().partition("|")
+    if not status.endswith(" installed") or not installed_version.startswith("%d.%d.%d-" % version):
+        return False
+    compared = _run_dpkg([_DPKG, "--compare-versions", installed_version, "ge", fixed_version])
+    return compared is not None and compared.returncode == 0
+
+
+@functools.lru_cache(maxsize=None)
+def _distro_backport_fixes_wal_reset(version: tuple[int, int, int]) -> bool:
+    """Cached per process: the library mapped at startup does not change under a running process."""
+    try:
+        return _distro_backport_fixes_wal_reset_uncached(version)
+    except Exception:  # health: allow BLE001 -- any probe failure keeps the conservative "vulnerable" answer
+        return False
+
+
 def is_sqlite_wal_reset_vulnerable(version_info: Optional[tuple] = None) -> bool:
     """True when the linked SQLite has the WAL-reset bug (3.7.0–3.51.2; fixed 3.51.3+, backports 3.50.7 /
-    3.44.6). Pre-WAL libraries are safe. https://sqlite.org/wal.html#walresetbug"""
-    return _is_sqlite_wal_reset_vulnerable(sqlite3.sqlite_version_info if version_info is None else version_info)
+    3.44.6). Pre-WAL libraries are safe. https://sqlite.org/wal.html#walresetbug
+
+    With no ``version_info`` (the linked library) a Debian/Ubuntu package that backported the fix under the old
+    version number also counts as fixed (see ``_DISTRO_WAL_RESET_FIXES``). An explicit ``version_info`` is a pure
+    upstream-version question and never consults the distribution."""
+    if version_info is not None:
+        return _is_sqlite_wal_reset_vulnerable(version_info)
+    linked = sqlite3.sqlite_version_info
+    return _is_sqlite_wal_reset_vulnerable(linked) and not _distro_backport_fixes_wal_reset(_version_tuple(linked))
 
 
 def sqlite_source_id() -> str:
