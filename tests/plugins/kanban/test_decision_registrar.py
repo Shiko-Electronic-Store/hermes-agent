@@ -281,11 +281,20 @@ def test_disabled_invalid_json_is_generic_no_store_404():
 
 
 def test_dashboard_namespace_no_store_after_routing():
+    from starlette.responses import Response
     from hermes_cli.web_server_registrar_cache import RegistrarNoStoreMiddleware
 
     prefix = "/api/plugins/kanban"
     app = FastAPI()
     app.include_router(create_router(), prefix=prefix)
+
+    @app.get(prefix + "/decision-registrations/cached/probe")
+    def duplicate_headers():
+        response = Response("body", status_code=202)
+        response.raw_headers.extend([(b"cache-control", b"public"), (b"Cache-Control", b"max-age=5"),
+                                     (b"x-fixture", b"kept")])
+        return response
+
     app.add_middleware(RegistrarNoStoreMiddleware)
     client = TestClient(app, root_path="/mounted", follow_redirects=False)
     base = "/mounted" + prefix + "/decision-registrations"
@@ -294,7 +303,56 @@ def test_dashboard_namespace_no_store_after_routing():
     missing = client.get(base + "/x/unmatched")
     assert missing.status_code == 404 and missing.json() == {"detail": "Not Found"}
     assert denied.headers["cache-control"] == missing.headers["cache-control"] == "no-store"
+    assert client.get(base + "/").headers["cache-control"] == "no-store"
+    duplicate = client.get(base + "/cached/probe")
+    assert duplicate.status_code == 202 and duplicate.text == "body"
+    assert duplicate.headers.get_list("cache-control") == ["no-store"]
+    assert duplicate.headers["x-fixture"] == "kept"
     assert "cache-control" not in client.get(base + "-other").headers
+    assert "cache-control" not in client.get(base.replace("/kanban/", "/adjacent/")).headers
+
+
+def test_real_dashboard_no_store_on_auth_denial_and_hot_mount_miss():
+    from hermes_cli import web_server as web
+    from hermes_cli import web_server_dashboard as dashboard
+    from unittest.mock import patch
+
+    client = TestClient(web.app)
+    path = "/api/plugins/kanban/decision-registrations/a/nonexistent/suffix"
+    denied = client.get(path)
+    assert denied.status_code == 401 and denied.headers["cache-control"] == "no-store"
+    with patch.object(web, "_plugin_api_request_refused", return_value=False), patch.object(
+        dashboard, "_try_hot_mount_plugin_api", return_value=False
+    ) as fallback:
+        missing = client.get(path, headers={web._SESSION_HEADER_NAME: web._SESSION_TOKEN})
+    fallback.assert_called_once_with("kanban")
+    assert missing.status_code == 404 and missing.json() == {"detail": "Not Found"}
+    assert missing.headers["cache-control"] == "no-store"
+
+
+def test_typed_storage_and_ordinary_denials_do_not_emit_error_log():
+    import logging
+    from unittest.mock import patch
+    from gateway.decision_receipts import RegistrarDeny
+
+    class TypedDenials:
+        def _require_enabled(self):
+            pass
+
+        def read(self, _state, *, receipt_id, expected):
+            if receipt_id == "down":
+                raise RegistrarDeny(503, "storage_unavailable")
+            raise RegistrarDeny(404, "not_found")
+
+    app = FastAPI()
+    app.include_router(create_router(cast(DecisionReceiptService, TypedDenials())))
+    client = TestClient(app)
+    with patch.object(logging.Logger, "error", autospec=True) as log:
+        unavailable = client.get("/decision-registrations/down", params=qparams())
+        absent = client.get("/decision-registrations/unknown", params=qparams())
+    assert unavailable.status_code == 503 and unavailable.json() == {"detail": "storage_unavailable"}
+    assert absent.status_code == 404
+    log.assert_not_called()
 
 
 if __name__ == "__main__":

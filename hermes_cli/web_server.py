@@ -444,7 +444,6 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
 
 # The same gate for WebSocket upgrades: ``@app.middleware("http")`` passes those through untouched.
 app.add_middleware(PluginApiWebSocketGate)
-app.add_middleware(RegistrarNoStoreMiddleware)
 
 
 @app.middleware("http")
@@ -591,6 +590,8 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
 # Without this, an OPTIONS preflight from a cross-origin SPA hits the auth
 # middlewares before CORS can answer, producing 401 instead of 204 + headers.
 app.add_middleware(_LocalOriginCORSMiddleware, allow_methods=["*"], allow_headers=["*"])
+# Header-only wrapper; also covers early auth and CORS responses under the registrar path.
+app.add_middleware(RegistrarNoStoreMiddleware)
 
 
 # Authenticated-route self-test: one in-process request per minute against a

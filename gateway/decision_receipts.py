@@ -245,7 +245,10 @@ class ReceiptRepository:
 
     def __init__(self, path: str):
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(path, timeout=5, check_same_thread=False, isolation_level=None)
+        try:
+            self._conn = sqlite3.connect(path, timeout=5, check_same_thread=False, isolation_level=None)
+        except sqlite3.Error:
+            _deny(503, "storage_unavailable")
         try:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._init_schema()
@@ -324,7 +327,7 @@ class ReceiptRepository:
         self._conn.execute("BEGIN IMMEDIATE")
         try:
             actual = self._schema_objects(self._conn)
-            if not actual:
+            if not actual and self._conn.execute("PRAGMA user_version").fetchone() == (0,):
                 for statement in self._SCHEMA.split(";"):
                     if statement.strip():
                         self._conn.execute(statement)

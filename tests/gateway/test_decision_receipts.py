@@ -587,6 +587,122 @@ def test_revocation_namespace_evidence_and_index():
             repo.close()
 
 
+def test_schema_concurrent_initialization_reopen_and_reject_matrix():
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "fresh.db"
+        barrier = threading.Barrier(2)
+
+        def open_new():
+            barrier.wait(timeout=5)
+            repo = ReceiptRepository(str(path))
+            repo.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(open_new) for _ in range(2)]
+            for job in jobs:
+                job.result(timeout=10)
+        repo = ReceiptRepository(str(path))
+        assert repo._conn.execute("PRAGMA index_info(revocations_receipt_id)").fetchone()[2] == "receipt_id"
+        repo.close()
+        good_bytes = path.read_bytes()
+        changes = ["DROP TABLE meta", "DELETE FROM meta", "UPDATE meta SET v='999'",
+                   "DROP INDEX revocations_receipt_id; CREATE UNIQUE INDEX revocations_receipt_id ON revocations(receipt_id)",
+                   "DROP INDEX revocations_receipt_id; UPDATE meta SET v='1';" + "".join(
+                       f"ALTER TABLE revocations DROP COLUMN {field};" for field in
+                       ("binding", "verbatim_digest", "evidence_ref", "evidence_digest", "verified_at", "expires_at"))]
+        for index, change in enumerate(changes):
+            malformed = root / f"unsupported-{index}.db"
+            malformed.write_bytes(good_bytes)
+            db = sqlite3.connect(malformed)
+            try:
+                db.executescript(change)
+            finally:
+                db.close()
+            before = malformed.read_bytes()
+            with raises(RegistrarDeny) as error:
+                ReceiptRepository(str(malformed))
+            assert error.value is not None and (error.value.status, error.value.code) == (503, "unsupported_schema")
+            assert malformed.read_bytes() == before
+            assert sorted(p.name for p in root.glob(malformed.name + "*")) == [malformed.name]
+        with raises(RegistrarDeny) as error:
+            ReceiptRepository(str(root / "absent" / "storage.db"))
+        assert error.value is not None and (error.value.status, error.value.code) == (503, "storage_unavailable")
+
+
+def test_approval_first_crossing_revoke_and_storage_lock_fail_closed():
+    with tempfile.TemporaryDirectory() as directory:
+        refs = {"ref-1": vd(), "reserved": vd(decision_id="rev-dec-1")}
+        svc, repo = build(directory, refs=refs)
+        other, other_repo = build(directory, refs=refs)
+        try:
+            rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
+            svc.register(State(P1), reference="reserved", scope=scope())
+            with raises(RegistrarDeny) as conflict:
+                other.revoke(State(P1), receipt_id=rid, reference="rev-ref-1", expected=scope())
+            assert conflict.value is not None and (conflict.value.status, conflict.value.code) == (409, "revocation_binding_conflict")
+            assert not other_repo.is_revoked(rid)
+            other_repo._conn.execute("PRAGMA busy_timeout=20")
+            repo._conn.execute("BEGIN IMMEDIATE")
+            try:
+                with raises(RegistrarDeny) as locked:
+                    other.register(State(P1), reference="ref-1", scope=scope())
+                assert locked.value is not None and (locked.value.status, locked.value.code) == (503, "storage_unavailable")
+            finally:
+                repo._conn.rollback()
+            assert not other_repo.is_revoked(rid)
+        finally:
+            other_repo.close()
+            repo.close()
+
+
+def test_replay_binding_preserves_authoritative_fields_and_first_revocation_actor():
+    from dataclasses import replace
+
+    with tempfile.TemporaryDirectory() as directory:
+        source = vd()
+        refs = {"ref-1": source}
+        svc, repo = build(directory, principals=(P1, P2), refs=refs)
+        try:
+            rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
+            for key, value in (("original_actor", "different"), ("verbatim_digest", "b" * 64),
+                               ("evidence_ref", "other-ref"), ("evidence_digest", "f" * 64),
+                               ("verified_at", NOW - 1), ("expires_at", NOW + 1)):
+                refs["mutated"] = replace(source, **{key: value})
+                assert deny_status(lambda: svc.register(State(P2), reference="mutated", scope=scope())) == 409
+            assert deny_status(lambda: svc.register(State(P2), reference="ref-1", scope=scope(card="other"))) == 403
+            svc.revoke(State(P1), receipt_id=rid, reference="rev-ref-1", expected=scope())
+            replay = svc.revoke(State(P2), receipt_id=rid, reference="rev-ref-1", expected=scope())
+            assert replay == {"receipt_id": rid, "new_revocation": False, "revoked": True, "status": "revoked"}
+            assert repo._conn.execute("SELECT reg_issuer,reg_provider,reg_user_id,created_at FROM revocations").fetchall() == [(*P1.key(), NOW)]
+            assert svc.register(State(P2), reference="ref-1", scope=scope()) == {
+                "receipt_id": rid, "created": False, "status": "revoked",
+            }
+        finally:
+            repo.close()
+
+
+def test_entitled_scope_miss_and_absent_do_one_equivalent_lookup():
+    target = scope(card="another-card")
+    entitlement = FakeEntitlement(( (P1.key(), scope().as_tuple()), (P1.key(), target.as_tuple()) ))
+    with tempfile.TemporaryDirectory() as directory:
+        svc, repo = build(directory, adapters={"entitlement": entitlement})
+        trace = []
+        try:
+            rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
+            repo._conn.set_trace_callback(trace.append)
+            assert deny_status(lambda: svc.read(State(P1), receipt_id=rid, expected=target)) == 404
+            assert len(trace) == 1 and "AND card_id=" in trace[0]
+            query = trace.pop()
+            assert deny_status(lambda: svc.read(State(P1), receipt_id="absent", expected=target)) == 404
+            assert trace == [query.replace(rid, "absent", 1)]
+        finally:
+            repo.close()
+
+
 if __name__ == "__main__":
     import sys
     fns = [(n, f) for n, f in sorted(globals().items())
