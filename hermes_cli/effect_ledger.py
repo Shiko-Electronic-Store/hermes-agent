@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -33,6 +34,7 @@ _SCHEMA = """CREATE TABLE effects (
 )"""
 _FIELDS = ("charter", "seq", "effect_key", "state", "board_digest", "task_id", "run_id", "params_digest",
            "adapter_digest", "idempotent", "provider_ref", "prev_hash")
+_log = logging.getLogger(__name__)
 
 
 class LedgerUnavailable(RuntimeError):
@@ -150,20 +152,24 @@ def _admission_conn(path: Path) -> sqlite3.Connection:
     return conn
 
 
-def _private_store_path() -> Path:
+def _private_store_path(*, create: bool = False) -> Path:
     # The board home is shared across worker profiles; their active HERMES_HOME is not.
     directory = kb.kanban_home() / "core_authority"
-    directory.mkdir(mode=0o700, exist_ok=True)
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.lstat()
     if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise LedgerUnavailable("effect ledger directory is not private")
     path = directory / "effects.db"
-    with closing(_open_private_file(path)):
+    with closing(_open_private_file(path, create=create)):
         return path
 
 
-def _open_private_file(path: Path):
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+def _open_private_file(path: Path, *, create: bool):
+    flags = os.O_RDWR | os.O_NOFOLLOW
+    if create:
+        flags |= os.O_CREAT | os.O_EXCL
+    fd = os.open(path, flags, 0o600)
     file = os.fdopen(fd, "r+b")
     info = os.fstat(fd)
     if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
@@ -173,6 +179,19 @@ def _open_private_file(path: Path):
 
 
 class EffectLedger:
+    @classmethod
+    def initialize(cls) -> None:
+        """Explicit first bootstrap only; no runtime caller repairs or recreates history."""
+        if not is_enabled():
+            raise LedgerUnavailable("effect ledger is disabled")
+        try:
+            path = _private_store_path(create=True)
+            with closing(cls._open(path)) as db, _txn(db):
+                db.execute(_SCHEMA)
+                db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+        except (sqlite3.Error, OSError, AttributeError) as exc:
+            raise LedgerUnavailable("effect ledger bootstrap unavailable") from exc
+
     def __init__(self) -> None:
         if not is_enabled():
             raise LedgerUnavailable("effect ledger is disabled")
@@ -181,10 +200,7 @@ class EffectLedger:
             with closing(self._connect()) as db, _txn(db):
                 version = db.execute("PRAGMA user_version").fetchone()[0]
                 objects = db.execute("SELECT name,sql FROM sqlite_schema ORDER BY name").fetchall()
-                if version == 0 and not objects:
-                    db.execute(_SCHEMA)
-                    db.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
-                elif version != _SCHEMA_VERSION or [tuple(row) for row in objects] != [
+                if version != _SCHEMA_VERSION or [tuple(row) for row in objects] != [
                     ("effects", _SCHEMA), ("sqlite_autoindex_effects_1", None),
                 ]:
                     raise LedgerUnavailable("unsupported effect ledger schema")
@@ -192,7 +208,11 @@ class EffectLedger:
             raise LedgerUnavailable("effect ledger unavailable") from exc
 
     def _connect(self) -> sqlite3.Connection:
-        db = sqlite3.connect(self._path.as_uri() + "?mode=rw", uri=True, timeout=_BUSY_SECONDS,
+        return self._open(self._path)
+
+    @staticmethod
+    def _open(path: Path) -> sqlite3.Connection:
+        db = sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, timeout=_BUSY_SECONDS,
                              isolation_level=None)
         db.row_factory = sqlite3.Row
         try:
@@ -237,12 +257,23 @@ class EffectLedger:
                 return "denied", None
             with closing(self._connect()) as db, _txn(db):
                 rows = self._checked_rows(db, authority.charter)
+                latest = {row["effect_key"]: row for row in rows}
+                other = next((row for key, row in latest.items()
+                              if key != effect.key and row["state"] != "result"), None)
+                if other is not None:
+                    # Resolve/confirm the original key before a changed payload or a
+                    # subsequent step can admit another action on this charter.
+                    if other["state"] == "unknown" or (other["run_id"] < authority.run_id and not other["idempotent"]):
+                        return "blocked_ambiguous", other["effect_key"]
+                    return "reconcile_required", None
                 last = self._latest(rows, effect.key)
                 if last is not None and (last["task_id"], last["board_digest"]) != (
                     authority.task_id, effect.board_digest,
                 ):
                     raise LedgerUnavailable("effect belongs to a different board or task")
                 if last is not None and last["state"] == "result":
+                    if last["adapter_digest"] != effect.adapter_digest:
+                        raise LedgerUnavailable("confirmed effect uses a different provider namespace")
                     return "replayed_from_ledger", last["provider_ref"]
                 if last is not None and last["state"] == "unknown":
                     return "blocked_ambiguous", None
@@ -256,15 +287,21 @@ class EffectLedger:
                 attempt = self._append(db, rows, authority, effect, "intent")
                 return ("performed" if last is None else "resolved_via_provider_idempotency"), attempt
 
-    def _record_result(self, authority, effect, attempt, provider_ref):
-        if not isinstance(provider_ref, str) or not provider_ref or len(provider_ref) > 256:
-            raise LedgerUnavailable("adapter did not return a bounded opaque reference")
+    def _record_outcome(self, authority, effect, attempt, state, provider_ref=None):
         with closing(self._connect()) as db, _txn(db):
             rows = self._checked_rows(db, authority.charter)
             last = self._latest(rows, effect.key)
             if last is None or last["row_hash"] != attempt:
                 raise LedgerUnavailable("effect attempt no longer owns result recording")
-            self._append(db, rows, authority, effect, "result", provider_ref)
+            self._append(db, rows, authority, effect, state, provider_ref)
+
+    @staticmethod
+    def _block(kconn, authority, key):
+        if not kb.block_task(kconn, authority.task_id, expected_run_id=authority.run_id, kind="needs_input",
+                             reason=f"OWNER-A:spend: ambiguous effect {key[:12]}; no safe provider replay"):
+            _log.warning("effect_ledger_block_not_recorded")
+            return EffectOutcome("reconcile_required")
+        return EffectOutcome("blocked_ambiguous")
 
     def execute(self, kconn, authority: EffectAuthority, *, step: str, params: dict,
                 adapter: EffectAdapter) -> EffectOutcome:
@@ -282,8 +319,7 @@ class EffectLedger:
                              _digest(adapter.binding_id), int(adapter.supports_idempotency is True))
             state, value = self._reserve(board_db, authority, effect)
             if state == "blocked_ambiguous":
-                kb.block_task(kconn, authority.task_id, expected_run_id=authority.run_id, kind="needs_input",
-                              reason=f"OWNER-A:spend: ambiguous effect {key[:12]}; no safe provider replay")
+                return self._block(kconn, authority, value or key)
             if state == "replayed_from_ledger":
                 return EffectOutcome(state, value)
             if state not in ("performed", "resolved_via_provider_idempotency"):
@@ -293,8 +329,16 @@ class EffectLedger:
                     return EffectOutcome("denied")
             # Any crash/exception after durable intent leaves it unresolved, even if the
             # provider did not receive the call. Only a verified idempotent adapter may replay.
-            ref = adapter.invoke(key)
-            self._record_result(authority, effect, value, ref)
+            try:
+                ref = adapter.invoke(key)
+                if not isinstance(ref, str) or not ref or len(ref) > 256:
+                    raise LedgerUnavailable("adapter did not return a bounded opaque reference")
+            except Exception:
+                if effect.idempotent:
+                    raise
+                self._record_outcome(authority, effect, value, "unknown")
+                return self._block(kconn, authority, key)
+            self._record_outcome(authority, effect, value, "result", ref)
             return EffectOutcome(state, ref)
         except sqlite3.Error as exc:
             raise LedgerUnavailable("effect storage or admission unavailable") from exc

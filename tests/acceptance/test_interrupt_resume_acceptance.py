@@ -231,6 +231,7 @@ def harness(tmp_path, monkeypatch):
         (home / "config.yaml").write_text(
             "kanban:\n  effect_ledger_enabled: true\n  operator_pause_immediate_stop: true\n"
         )
+        EffectLedger.initialize()
     assert hooks.ledger_active() is (mode == "real")
     for name, model in PROFILES.items():
         (home / "profiles" / name).mkdir(parents=True)

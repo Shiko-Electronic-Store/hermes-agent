@@ -298,9 +298,12 @@ adapters. It does not intercept terminal, arbitrary tools, or provider traffic.
 Its separate `core_authority/effects.db` belongs to the shared Kanban home and
 is not part of board import/export. An unresolved non-idempotent action stays
 blocked for an operator; changing workers, models or unblocking does not reset
-its effect record. The hash chain detects changes within observed history, not
-adversarial tail truncation without an independently anchored head. A separate
-serving principal and storage isolation are required before production use.
+its effect record. Runtime opening does not create a missing ledger; first
+bootstrap and recovery of history are separate controlled operations. Reusing a
+confirmed result requires the original provider namespace. The hash chain detects
+changes within observed history, not adversarial tail truncation without an
+independently anchored head. A separate serving principal and storage isolation
+are required before production use.
 
 With the pause control enabled on a supported Linux host, an explicit trusted
 operator `needs_input` block attempts to terminate the exact fingerprinted

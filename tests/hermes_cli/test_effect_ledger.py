@@ -36,6 +36,10 @@ def test_off_never_creates_effects_store(board):
 
 def test_admission_claim_and_result_are_durable_across_connections(board):
     enable(board)
+    with pytest.raises(LedgerUnavailable, match="unavailable"):
+        EffectLedger()
+    assert not (board / "core_authority").exists()
+    EffectLedger.initialize()
     kb.init_db()
     started, release = Event(), Event()
     called = []
@@ -76,6 +80,8 @@ def test_admission_claim_and_result_are_durable_across_connections(board):
                     ledger.execute(conn, wrong_board, step="publish", params={}, adapter=provider)
                 duplicate = ledger.execute(conn, authority, step="publish", params={"synthetic": True}, adapter=provider)
                 assert duplicate.state == "attempt_in_progress"
+                different_step = ledger.execute(conn, authority, step="another-step", params={}, adapter=provider)
+                assert different_step.state == "reconcile_required"
             finally:
                 release.set()
             assert first.result(timeout=8).provider_ref == "fixture-ref"
@@ -84,8 +90,32 @@ def test_admission_claim_and_result_are_durable_across_connections(board):
         assert reopened.verify_chain("fixture-charter")
         replay = reopened.execute(conn, authority, step="publish", params={"synthetic": True}, adapter=provider)
         assert replay.state == "replayed_from_ledger" and replay.provider_ref == "fixture-ref"
+        provider.binding_id = "different-fixture-provider"
+        with pytest.raises(LedgerUnavailable, match="different provider namespace"):
+            reopened.execute(conn, authority, step="publish", params={"synthetic": True}, adapter=provider)
+        provider.binding_id = "isolated-fixture-provider"
         with closing(sqlite3.connect(db_path)) as db, db:
             db.execute("UPDATE effects SET provider_ref='changed' WHERE state='result'")  # fixture only
         with pytest.raises(LedgerUnavailable, match="chain mismatch"):
             reopened.execute(conn, authority, step="publish", params={"synthetic": True}, adapter=provider)
         assert len(called) == 1
+
+
+def test_bootstrap_does_not_repair_missing_or_corrupt_established_history(board):
+    enable(board)
+    EffectLedger.initialize()
+    path = board / "core_authority" / "effects.db"
+    original = path.read_bytes()
+    with pytest.raises(LedgerUnavailable, match="bootstrap unavailable"):
+        EffectLedger.initialize()
+    assert path.read_bytes() == original
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA user_version=999")
+    invalid = path.read_bytes()
+    with pytest.raises(LedgerUnavailable, match="unsupported"):
+        EffectLedger()
+    assert path.read_bytes() == invalid
+    path.rename(path.with_suffix(".fixture-backup"))
+    with pytest.raises(LedgerUnavailable, match="unavailable"):
+        EffectLedger()
+    assert not path.exists()
