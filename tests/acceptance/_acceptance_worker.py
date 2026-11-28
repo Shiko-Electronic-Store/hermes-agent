@@ -161,7 +161,7 @@ def main() -> int:
         rec["phase"] = "gate_open"
         _out(status_file, rec)
 
-    if hooks.is_enabled():
+    if hooks.ledger_active():
         job_id = _ledger_step(conn, tid, run_id, me, work, provider, crash, rec)
         if job_id is None:
             _out(status_file, rec)

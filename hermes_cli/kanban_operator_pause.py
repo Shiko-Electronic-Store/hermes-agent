@@ -6,6 +6,7 @@ import os
 import signal
 
 from hermes_cli.config import load_config_readonly
+from hermes_cli.config_backend import ConfigBackendUnavailable
 from hermes_cli.kanban_db import kanban_home
 from agent.runtime_scope import bind_profile_scope
 
@@ -15,8 +16,12 @@ _log = logging.getLogger(__name__)
 def kanban_authority_flag(key: str) -> bool:
     # Reading does not hydrate profile credentials. The same board-owned flag is
     # used regardless of which worker profile or model gets the next run.
-    with bind_profile_scope(str(kanban_home()), hydrate_secrets=False):
-        section = load_config_readonly().get("kanban")
+    try:
+        with bind_profile_scope(str(kanban_home()), hydrate_secrets=False):
+            section = load_config_readonly().get("kanban")
+    except ConfigBackendUnavailable:
+        _log.warning("kanban_authority_flag_unavailable")
+        return False
     return isinstance(section, dict) and section.get(key) is True
 
 

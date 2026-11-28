@@ -44,7 +44,7 @@ WORKER = HERE / "_acceptance_worker.py"
 PROFILES = {"worker-a": "fake/model-alpha-1", "worker-b": "fake/model-beta-2"}
 
 # posix: the stub worker uses fcntl and the harness SIGKILLs exact PIDs.
-pytestmark = pytest.mark.platforms("posix")
+pytestmark = pytest.mark.platforms("linux")
 
 
 def _sha(data: bytes) -> str:
@@ -231,7 +231,7 @@ def harness(tmp_path, monkeypatch):
         (home / "config.yaml").write_text(
             "kanban:\n  effect_ledger_enabled: true\n  operator_pause_immediate_stop: true\n"
         )
-    assert hooks.is_enabled() is (mode == "real")
+    assert hooks.ledger_active() is (mode == "real")
     for name, model in PROFILES.items():
         (home / "profiles" / name).mkdir(parents=True)
         (home / "profiles" / name / "config.yaml").write_text(f"model: {model}\n")
@@ -353,7 +353,7 @@ def test_s1_interrupt_after_effect_resume_on_other_worker_exactly_once(harness):
             "meta_sha256": meta.get("sha256"),
         },
     )
-    if hooks.is_enabled():
+    if hooks.ledger_active():
         h.check("S1.8 real ledger hash chain verifies", EffectLedger().verify_chain(tid), {"task": tid})
     h.finish("s1_interrupt_resume")
 
@@ -407,7 +407,7 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
     reaped = None
     # Poll the owned child before dispatch's generic zombie reaper can consume
     # its exit status; the original after-reap scenario still runs that tick.
-    operator_exit = h.wait_exit(pid_a, timeout=5) if hooks.is_enabled() else None
+    operator_exit = h.wait_exit(pid_a, timeout=5) if hooks.ledger_active() else None
     if stale_window == "after_reap":
         monkeypatch.setattr(kbd, "TERMINAL_WORKER_REAP_GRACE_SECONDS", 1)
         time.sleep(2.2)
@@ -415,7 +415,7 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
     gate.write_text("go")
     exit_a = h.wait_exit(pid_a)
     status_a = h.status_of(pid_a)
-    if hooks.is_enabled():
+    if hooks.ledger_active():
         h.check("S2.operator worker signalled before grace", operator_exit == -signal.SIGKILL,
                 {"exit_code": operator_exit})
     check_s22 = h.expect_until_ledger if stale_window == "before_reap" else h.check
@@ -512,7 +512,7 @@ def test_s3_crash_between_provider_and_record(harness, idem):
 
     Required with both real flags enabled; only the flags-off control skips S3.
     """
-    if not hooks.is_enabled():
+    if not hooks.ledger_active():
         pytest.skip("S3 requires the real ledger; this is the flags-off control")
     h = harness
     h.provider_idem = idem
