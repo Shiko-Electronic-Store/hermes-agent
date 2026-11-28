@@ -7,7 +7,9 @@ dpkg, and answers "not vulnerable" only when every unknown or odd signal has bee
 
 from __future__ import annotations
 
+import importlib.util
 import shutil
+import struct
 import subprocess
 import types
 from pathlib import Path
@@ -55,6 +57,7 @@ class FakeDpkg:
 def linux_system_sqlite(monkeypatch):
     monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
     monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: [LIB])
+    monkeypatch.setattr(sqlite_support, "_python_sqlite_uses_shared_libsqlite3", lambda: True)
 
 
 def _fixed(monkeypatch, fake):
@@ -205,3 +208,81 @@ def test_a_diversion_line_naming_another_owner_stays_vulnerable(linux_system_sql
             return _cp(0, f"diversion by libsqlite3-fake from: {argv[2]}\nlibsqlite3-0:amd64: {argv[2]}\n")
         return FakeDpkg()(argv)
     assert _fixed(monkeypatch, owner) is False
+
+
+def test_library_replaced_between_maps_read_and_package_query_stays_vulnerable(monkeypatch):
+    """An upgrade that finishes after the first maps read makes the new package describe a library never loaded."""
+    monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
+    monkeypatch.setattr(sqlite_support, "_python_sqlite_uses_shared_libsqlite3", lambda: True)
+    reads = iter([[LIB], None])  # second read sees the mapping marked (deleted)
+    monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: next(reads))
+    assert _fixed(monkeypatch, FakeDpkg()) is False
+    reads = iter([[LIB], [LIB, "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0.9.9"]])
+    monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: next(reads))
+    assert _fixed(monkeypatch, FakeDpkg()) is False
+
+
+def test_python_not_linked_to_the_shared_library_stays_vulnerable(monkeypatch):
+    """A static/built-in _sqlite3 carries its own SQLite: the mapped system library proves nothing about it."""
+    monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
+    monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: [LIB])
+    monkeypatch.setattr(sqlite_support, "_python_sqlite_uses_shared_libsqlite3", lambda: False)
+    monkeypatch.setattr(sqlite_support, "_run_dpkg", lambda argv: pytest.fail("dpkg must not be asked"))
+    assert sqlite_support._distro_backport_fixes_wal_reset_uncached(V) is False
+
+
+def _fake_elf(needed: list[str]) -> bytes:
+    """Minimal ELF64-LE shared object: one PT_LOAD covering the file, one PT_DYNAMIC with DT_NEEDED + DT_STRTAB."""
+    strtab = b"\0" + b"".join(name.encode() + b"\0" for name in needed)
+    offsets, cursor = [], 1
+    for name in needed:
+        offsets.append(cursor)
+        cursor += len(name) + 1
+    ehdr_size, phdr_size, nph = 64, 56, 2
+    dyn_off = ehdr_size + nph * phdr_size
+    entries = [(1, off) for off in offsets]
+    str_off = dyn_off + 16 * (len(entries) + 2)
+    entries += [(5, str_off), (0, 0)]
+    dyn = b"".join(struct.pack("<qQ", tag, value) for tag, value in entries)
+    total = str_off + len(strtab)
+    header = b"\x7fELF" + bytes([2, 1, 1, 0]) + bytes(8) + struct.pack(
+        "<HHIQQQIHHHHHH", 3, 62, 1, 0, ehdr_size, 0, 0, ehdr_size, phdr_size, nph, 0, 0, 0)
+    load = struct.pack("<IIQQQQQQ", 1, 5, 0, 0, 0, total, total, 0x1000)
+    dynamic = struct.pack("<IIQQQQQQ", 2, 6, dyn_off, dyn_off, dyn_off, len(dyn), len(dyn), 8)
+    return header + load + dynamic + dyn + strtab
+
+
+def test_elf_needed_parser(tmp_path: Path):
+    shared = tmp_path / "shared.so"
+    shared.write_bytes(_fake_elf(["libsqlite3.so.0", "libc.so.6"]))
+    assert sqlite_support._elf_needed_libraries(str(shared)) == ["libsqlite3.so.0", "libc.so.6"]
+    static = tmp_path / "static.so"
+    static.write_bytes(_fake_elf(["libc.so.6"]))
+    assert sqlite_support._elf_needed_libraries(str(static)) == ["libc.so.6"]
+    junk = tmp_path / "junk.so"
+    junk.write_bytes(b"not an elf at all")
+    assert sqlite_support._elf_needed_libraries(str(junk)) is None
+    truncated = tmp_path / "truncated.so"
+    truncated.write_bytes(_fake_elf(["libsqlite3.so.0"])[:100])
+    assert sqlite_support._elf_needed_libraries(str(truncated)) is None
+    assert sqlite_support._elf_needed_libraries(str(tmp_path / "missing.so")) is None
+
+
+def test_python_sqlite_link_check_reads_the_extension(tmp_path: Path, monkeypatch):
+    def with_extension(path: Path):
+        monkeypatch.setattr(importlib.util, "find_spec", lambda name: types.SimpleNamespace(origin=str(path)))
+        return sqlite_support._python_sqlite_uses_shared_libsqlite3()
+    linked = tmp_path / "_sqlite3.cpython-313-x86_64-linux-gnu.so"
+    linked.write_bytes(_fake_elf(["libsqlite3.so.0", "libc.so.6"]))
+    assert with_extension(linked) is True
+    embedded = tmp_path / "_sqlite3_embedded.so"
+    embedded.write_bytes(_fake_elf(["libc.so.6"]))
+    assert with_extension(embedded) is False
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: types.SimpleNamespace(origin="built-in"))
+    assert sqlite_support._python_sqlite_uses_shared_libsqlite3() is False
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert sqlite_support._python_sqlite_uses_shared_libsqlite3() is False
+
+
+def test_real_interpreter_link_check_never_raises():
+    assert isinstance(sqlite_support._python_sqlite_uses_shared_libsqlite3(), bool)

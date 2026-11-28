@@ -11,6 +11,7 @@ import logging
 import os
 import sqlite3
 import stat
+import struct
 import subprocess
 import sys
 import threading
@@ -185,15 +186,81 @@ def _mapped_libsqlite3_paths() -> Optional[list[str]]:
     return paths
 
 
+def _elf_needed_libraries(path: str) -> Optional[list[str]]:
+    """DT_NEEDED names of a 64-bit little-endian ELF file; ``[]`` when it has no dynamic section; ``None`` when the
+    file is not a readable ELF64-LE (caller then refuses to vouch for it)."""
+    try:
+        with open(path, "rb") as handle:
+            data = handle.read()
+        if data[:4] != b"\x7fELF" or data[4] != 2 or data[5] != 1:
+            return None
+        phoff, = struct.unpack_from("<Q", data, 0x20)
+        phentsize, phnum = struct.unpack_from("<HH", data, 0x36)
+        loads: list[tuple[int, int, int]] = []
+        dynamic: Optional[tuple[int, int]] = None
+        for index in range(phnum):
+            p_type, _flags, p_offset, p_vaddr, _paddr, p_filesz, _memsz, _align = struct.unpack_from(
+                "<IIQQQQQQ", data, phoff + index * phentsize)
+            if p_type == 1:
+                loads.append((p_vaddr, p_offset, p_filesz))
+            elif p_type == 2:
+                dynamic = (p_offset, p_filesz)
+        if dynamic is None:
+            return []
+
+        def file_offset(vaddr: int) -> int:
+            for load_vaddr, load_offset, load_size in loads:
+                if load_vaddr <= vaddr < load_vaddr + load_size:
+                    return load_offset + vaddr - load_vaddr
+            raise ValueError("address outside every PT_LOAD")
+
+        needed: list[int] = []
+        strtab: Optional[int] = None
+        for position in range(dynamic[0], dynamic[0] + dynamic[1], 16):
+            tag, value = struct.unpack_from("<qQ", data, position)
+            if tag == 0:
+                break
+            if tag == 1:
+                needed.append(value)
+            elif tag == 5:
+                strtab = file_offset(value)
+        if needed and strtab is None:
+            return None
+        names = []
+        for offset in needed:
+            start = strtab + offset  # type: ignore[operator]
+            names.append(data[start:data.index(b"\0", start)].decode("utf-8", "replace"))
+        return names
+    except (OSError, ValueError, struct.error, IndexError):
+        return None
+
+
+def _python_sqlite_uses_shared_libsqlite3() -> bool:
+    """True when this interpreter's ``_sqlite3`` extension is a separate ``.so`` that is dynamically linked against
+    libsqlite3. A built-in or statically-linked ``_sqlite3`` carries its own SQLite, so a distribution library that
+    merely happens to be mapped says nothing about the SQLite Python executes."""
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("_sqlite3")
+    except (ImportError, ValueError):
+        return False
+    origin = getattr(spec, "origin", None)
+    if not origin or not os.path.isabs(origin) or not origin.endswith(".so"):
+        return False
+    needed = _elf_needed_libraries(origin)
+    return bool(needed) and any(name.startswith("libsqlite3.so") for name in needed)
+
+
 def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> bool:
-    """True only when every libsqlite3 this process has mapped is the system package, owned by dpkg, and that
-    package is at or above the first version known to carry the WAL-reset backport for this upstream version.
+    """True only when Python's ``_sqlite3`` is dynamically linked to libsqlite3, every libsqlite3 this process has
+    mapped is the system package, owned by dpkg, and that package is at or above the first version known to carry
+    the WAL-reset backport for this upstream version, and the mapped files were not replaced while we checked.
     Anything unknown answers False (the warning and the safe WAL fallback stay on)."""
     if not _IS_LINUX or version not in _DISTRO_WAL_RESET_FIXES:
         return False
     package, fixed_version = _DISTRO_WAL_RESET_FIXES[version]
     paths = _mapped_libsqlite3_paths()
-    if not paths:
+    if not paths or not _python_sqlite_uses_shared_libsqlite3():
         return False
     for path in paths:
         owner = _run_dpkg([_DPKG_QUERY, "-S", path])
@@ -209,7 +276,11 @@ def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> 
     if not status.endswith(" installed") or not installed_version.startswith("%d.%d.%d-" % version):
         return False
     compared = _run_dpkg([_DPKG, "--compare-versions", installed_version, "ge", fixed_version])
-    return compared is not None and compared.returncode == 0
+    if compared is None or compared.returncode != 0:
+        return False
+    # An upgrade finishing between the first maps read and the package queries would make the new package version
+    # describe a library this process never loaded. The running mappings must be unchanged and not deleted.
+    return _mapped_libsqlite3_paths() == paths
 
 
 @functools.lru_cache(maxsize=None)
