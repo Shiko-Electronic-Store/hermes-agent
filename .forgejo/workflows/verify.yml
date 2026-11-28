@@ -1,0 +1,79 @@
+name: zc-ci verify
+# Runs the Python tests for the areas a change touches, on the org runners (label zc-ci).
+# Which tests: .forgejo/scripts/changed_tests.py. How: the repo's own pinned PM toolchain and scripts/run_tests.sh,
+# so the interpreter and per-file isolation match upstream. No secrets, no deploy, no network beyond the pinned
+# package downloads; the upstream .github workflows are untouched.
+on:
+  push:
+    branches: ['storeops/zc-ci-verify-**']
+permissions:
+  contents: read
+  statuses: write
+jobs:
+  python-tests:
+    runs-on: zc-ci
+    timeout-minutes: 30
+    env:
+      BASE_REF: ${{ github.base_ref || 'release/shiko-live' }}
+      BEFORE_SHA: ${{ github.event.before }}
+      TOK: ${{ github.token }}
+      API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+      SHA: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Pick the tests for this change
+        id: pick
+        run: |
+          set -eu
+          base=""
+          case "${BEFORE_SHA:-}" in ""|0000000000000000000000000000000000000000) ;; *) base="$BEFORE_SHA" ;; esac
+          [ -n "$base" ] || base="$(git merge-base HEAD "origin/$BASE_REF" 2>/dev/null || true)"
+          python3 .forgejo/scripts/changed_tests.py ${base:+--base "$base"} > "$RUNNER_TEMP/targets.txt"
+          echo "count=$(wc -l < "$RUNNER_TEMP/targets.txt")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/targets.txt"
+      - name: Set up the pinned Python test environment
+        if: steps.pick.outputs.count != '0'
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+          cache: 'false'
+          cache-python: 'false'
+          cache-node: 'false'
+      - name: Run the selected tests
+        if: steps.pick.outputs.count != '0'
+        env:
+          HERMES_TEST_FILE_TIMEOUT: '600'
+          OPENROUTER_API_KEY: ''
+          OPENAI_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          set -eu
+          mapfile -t targets < "$RUNNER_TEMP/targets.txt"
+          set +e
+          scripts/run_tests.sh "${targets[@]}" 2>&1 | tee "$RUNNER_TEMP/run.log"
+          rc=${PIPESTATUS[0]}
+          echo "rc=$rc" >> "$RUNNER_TEMP/rep.txt"
+          exit $rc
+      - name: Check the checkout is clean
+        if: steps.pick.outputs.count != '0'
+        run: |
+          status="$(git status --porcelain=v1 --untracked-files=normal)"
+          if [ -n "$status" ]; then echo "tests left files behind:"; echo "$status"; exit 1; fi
+      - name: report
+        if: always()
+        run: |
+          {
+            echo "targets=$(tr '\n' ' ' < "$RUNNER_TEMP/targets.txt" | head -c 130)"
+            echo "ntargets=$(wc -l < "$RUNNER_TEMP/targets.txt")"
+            echo "summary=$(grep -E 'passed|failed|error' "$RUNNER_TEMP/run.log" 2>/dev/null | tail -2 | tr '\n' '|' | head -c 130)"
+            echo "fails=$(grep -E '^(FAIL|ERROR|✗)' "$RUNNER_TEMP/run.log" 2>/dev/null | head -4 | tr '\n' '|' | head -c 130)"
+            cat "$RUNNER_TEMP/rep.txt" 2>/dev/null || true
+          } > "$RUNNER_TEMP/final.txt"
+          while IFS='=' read -r k v; do
+            curl -sS -o /dev/null -X POST -H "Authorization: token $TOK" -H 'Content-Type: application/json' \
+              -d "$(python3 -c 'import json,sys;print(json.dumps({"state":"success","context":"verify/"+sys.argv[1],"description":sys.argv[2]}))' "$k" "$v")" "$API/statuses/$SHA"
+          done < "$RUNNER_TEMP/final.txt"
