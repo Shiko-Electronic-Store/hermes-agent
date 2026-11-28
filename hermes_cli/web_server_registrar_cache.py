@@ -1,6 +1,12 @@
 """Never cache HTTP responses under the Kanban registrar namespace."""
-from starlette._utils import get_route_path
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
+
+
+def _app_path(scope: Scope) -> str:
+    path, root = scope["path"], scope.get("root_path", "")
+    if root and (path == root or path.startswith(root + "/")):
+        return path[len(root):]
+    return path
 
 
 class RegistrarNoStoreMiddleware:
@@ -14,7 +20,7 @@ class RegistrarNoStoreMiddleware:
         if scope["type"] != "http":
             await self.app(scope, receive, send)
             return
-        path = get_route_path(scope)
+        path = _app_path(scope)
         if path != prefix and not path.startswith(prefix + "/"):
             await self.app(scope, receive, send)
             return

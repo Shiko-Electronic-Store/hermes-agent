@@ -553,6 +553,26 @@ def test_rejects_partial_legacy_file_without_mutating_it():
         assert list(Path(directory).iterdir()) == [path]
 
 
+def test_complete_v1_fixture_is_rejected_without_mutation():
+    import sqlite3
+
+    schema = Path(__file__).resolve().parents[1] / "fixtures" / "core2_decision_v1.sql"
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "legacy.db"
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript(schema.read_text(encoding="utf-8"))
+            assert conn.execute("SELECT v FROM meta").fetchone() == ("1",)
+        finally:
+            conn.close()
+        original = path.read_bytes()
+        with raises(RegistrarDeny) as error:
+            ReceiptRepository(str(path))
+        assert error.value is not None and (error.value.status, error.value.code) == (503, "unsupported_schema")
+        assert path.read_bytes() == original
+        assert list(Path(directory).iterdir()) == [path]
+
+
 def test_entitled_second_registrar_replays_first_audit_identity():
     with tempfile.TemporaryDirectory() as path:
         svc, repo = build(path, principals=(P1, P2))
@@ -574,7 +594,9 @@ def test_revocation_namespace_evidence_and_index():
         try:
             rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
             svc.revoke(State(P1), receipt_id=rid, reference="rev-ref-1", expected=scope())
-            assert deny_status(lambda: other.register(State(P1), reference="collision", scope=scope())) == 409
+            with raises(RegistrarDeny) as conflict:
+                other.register(State(P1), reference="collision", scope=scope())
+            assert conflict.value is not None and (conflict.value.status, conflict.value.code) == (409, "binding_conflict")
             row = repo._conn.execute(
                 "SELECT evidence_ref, evidence_digest, verified_at, expires_at, binding FROM revocations"
             ).fetchone()
@@ -607,10 +629,16 @@ def test_schema_concurrent_initialization_reopen_and_reject_matrix():
                 job.result(timeout=10)
         repo = ReceiptRepository(str(path))
         assert repo._conn.execute("PRAGMA index_info(revocations_receipt_id)").fetchone()[2] == "receipt_id"
+        ddl = dict(repo._conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='table'"))
         repo.close()
         good_bytes = path.read_bytes()
+        no_approval_unique = ddl["receipts"].replace(",\n                UNIQUE (decision_issuer, decision_id)", "")
+        no_revocation_fk = ddl["revocations"].replace(" REFERENCES receipts(receipt_id)", "")
+        assert no_approval_unique != ddl["receipts"] and no_revocation_fk != ddl["revocations"]
         changes = ["DROP TABLE meta", "DELETE FROM meta", "UPDATE meta SET v='999'",
                    "DROP INDEX revocations_receipt_id; CREATE UNIQUE INDEX revocations_receipt_id ON revocations(receipt_id)",
+                   "DROP TABLE receipts; " + no_approval_unique,
+                   "DROP TABLE revocations; " + no_revocation_fk + "; CREATE INDEX revocations_receipt_id ON revocations(receipt_id)",
                    "DROP INDEX revocations_receipt_id; UPDATE meta SET v='1';" + "".join(
                        f"ALTER TABLE revocations DROP COLUMN {field};" for field in
                        ("binding", "verbatim_digest", "evidence_ref", "evidence_digest", "verified_at", "expires_at"))]

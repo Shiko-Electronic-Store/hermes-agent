@@ -303,13 +303,22 @@ def test_dashboard_namespace_no_store_after_routing():
     missing = client.get(base + "/x/unmatched")
     assert missing.status_code == 404 and missing.json() == {"detail": "Not Found"}
     assert denied.headers["cache-control"] == missing.headers["cache-control"] == "no-store"
-    assert client.get(base + "/").headers["cache-control"] == "no-store"
+    redirected = client.post(base + "/")
+    assert redirected.status_code == 307 and redirected.headers["location"].endswith(base)
+    assert redirected.headers["cache-control"] == "no-store"
     duplicate = client.get(base + "/cached/probe")
     assert duplicate.status_code == 202 and duplicate.text == "body"
     assert duplicate.headers.get_list("cache-control") == ["no-store"]
     assert duplicate.headers["x-fixture"] == "kept"
     assert "cache-control" not in client.get(base + "-other").headers
     assert "cache-control" not in client.get(base.replace("/kanban/", "/adjacent/")).headers
+
+    _, service = build_app()
+    enabled = FastAPI()
+    enabled.include_router(create_router(service), prefix=prefix)
+    enabled.add_middleware(RegistrarNoStoreMiddleware)
+    invalid = TestClient(enabled, root_path="/mounted").post(base, json={})
+    assert invalid.status_code == 422 and invalid.headers["cache-control"] == "no-store"
 
 
 def test_real_dashboard_no_store_on_auth_denial_and_hot_mount_miss():
