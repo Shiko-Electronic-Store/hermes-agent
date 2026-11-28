@@ -5,7 +5,7 @@ Reads changed paths (`git diff --name-only`) and prints one pytest target per li
 
 Rules, in order:
   * a changed `tests/**/test_*.py` runs itself; any other changed file under `tests/` (a helper, a conftest,
-    a fixture) runs its own directory (never the whole `tests/` tree);
+    a fixture) runs the nearest enclosing directory that has tests (never the whole `tests/` tree);
   * a changed non-test module `a/b/m.py` runs every `tests/**/test_m*.py` ("the module's tests");
   * `tests/acceptance/` is added when the change touches it or a module it exercises (ACCEPTANCE_TRIGGERS);
   * a change that touches this workflow, the PM toolchain, the dependency locks or test configuration, a helper
@@ -15,7 +15,7 @@ Rules, in order:
     `tests/acceptance` exists) and any other non-Python file outside the known no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES) also fall
     back to the core set; only documentation, web/UI, assets and the upstream CI files select nothing.
 Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, no base commit to
-diff against, or a needed fallback that resolves to nothing fails the job (exit 1) instead of quietly testing less. Stdout is the target list; reasons go to stderr.
+diff against, or a core fallback set that no longer resolves fails the job (exit 1) instead of quietly testing less. Stdout is the target list; reasons go to stderr.
 """
 from __future__ import annotations
 
@@ -64,6 +64,14 @@ def _has_tests(folder: Path, root: Path) -> bool:
     return any(not _excluded(str(p.relative_to(root))) for p in (root / folder).glob("**/test_*.py"))
 
 
+def _nearest_test_dir(path: str, root: Path) -> Path | None:
+    """Nearest enclosing directory below `tests/` that holds a runnable test file, or None."""
+    folder = Path(path).parent
+    while folder != Path("tests") and not _has_tests(folder, root):
+        folder = folder.parent
+    return None if folder == Path("tests") else folder
+
+
 def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
     """Return (targets, reasons) for the changed repo-relative paths; targets exist under *root*."""
     targets: set[str] = set()
@@ -87,10 +95,8 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
             add(ACCEPTANCE, "touches or feeds the acceptance suite")
         if not path.endswith(".py"):
             if path.startswith("tests/") and not _excluded(path):
-                folder = Path(path).parent
-                while folder != Path("tests") and not _has_tests(folder, root):
-                    folder = folder.parent  # nearest enclosing directory that has tests
-                if folder != Path("tests"):
+                folder = _nearest_test_dir(path, root)
+                if folder is not None:
                     add(str(folder), "changed test data -> nearest directory with tests")
                 else:
                     broad = True
@@ -109,8 +115,11 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
             elif str(Path(path).parent) == "tests":
                 broad = True  # a root helper (conftest, shared fixtures) reaches every test: never the whole tree
                 reasons.append(f"{path}: helper at the root of tests/ -> core set")
-            elif (root / path).parent.exists():
-                add(str(Path(path).parent), "changed test helper -> its directory")
+            elif (folder := _nearest_test_dir(path, root)) is not None:
+                add(str(folder), "changed test helper -> nearest directory with tests")
+            else:
+                broad = True
+                reasons.append(f"{path}: test helper with no tests around it -> core set")
             continue
         stem = Path(path).stem
         found = [str(p.relative_to(root)) for p in sorted((root / "tests").glob(f"**/test_{stem}*.py"))
@@ -122,11 +131,12 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
             python_unmapped = True
             reasons.append(f"{path}: no matching test file -> core set")
     if broad or python_unmapped:
+        missing = [core for core in CORE_TESTS if not (root / core).exists()]
+        if missing:  # checked on its own: other selected tests must not hide a fallback that no longer resolves
+            raise NoRunnableTests(f"the core fallback set is missing {', '.join(missing)}; update CORE_TESTS")
         for core in CORE_TESTS:
             add(core, "core set")
         add(ACCEPTANCE, "core set")
-        if not targets:
-            raise NoRunnableTests("this change needs tests but none of the core set exists in this checkout")
     # A directory target already runs the files inside it.
     ordered = sorted(t for t in targets if not any(t.startswith(d + "/") for d in targets))
     if len(ordered) > MAX_TARGETS:
@@ -138,7 +148,10 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
 def _changed_paths(base: str) -> list[str]:
     out = subprocess.run(["git", "diff", "--name-only", "-z", "--no-renames", base, "HEAD"], check=True,
                          capture_output=True, text=True).stdout
-    return [name for name in out.split("\0") if name]  # -z: names are never quoted or escaped
+    names = [name for name in out.split("\0") if name]  # -z: names are never quoted or escaped
+    if any("\n" in name for name in names):
+        raise ValueError("a changed path contains a newline; the target list cannot carry it")
+    return names
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -150,7 +163,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.paths is not None:
         changed = args.paths
     elif args.base:
-        changed = _changed_paths(args.base)
+        try:
+            changed = _changed_paths(args.base)
+        except (subprocess.CalledProcessError, ValueError) as error:
+            print(f"error: cannot list the changed paths: {error}", file=sys.stderr)
+            return 1
     else:
         print("error: no base commit to diff against", file=sys.stderr)
         return 1

@@ -105,10 +105,16 @@ def test_acceptance_trigger_without_the_suite_still_gets_the_core_set(tmp_path):
     assert _pick(root, "hermes_cli/new_feature.py") == sorted(changed_tests.CORE_TESTS)
 
 
-def test_a_needed_fallback_with_nothing_to_run_is_an_error(tmp_path):
+def test_a_needed_fallback_that_does_not_resolve_is_an_error(tmp_path):
     with pytest.raises(changed_tests.NoRunnableTests):
         changed_tests.select(["lonely.py"], _tree(tmp_path, "lonely.py"))
     assert changed_tests.select(["README.md"], tmp_path) == ([], [])
+
+
+def test_other_selected_tests_do_not_hide_a_missing_core_set(tmp_path):
+    root = _tree(tmp_path, "lonely.py", "tests/unit/test_a.py")
+    with pytest.raises(changed_tests.NoRunnableTests):
+        changed_tests.select(["lonely.py", "tests/unit/test_a.py"], root)
 
 
 def test_fallback_is_decided_per_changed_path(tmp_path):
@@ -142,3 +148,19 @@ def test_changed_paths_are_read_unquoted(tmp_path):
         assert changed_tests._changed_paths(base) == ["tests/caf\u00e9/test_x.py"]
     finally:
         os.chdir(cwd)
+
+
+def test_python_test_helpers_use_the_nearest_directory_with_tests(tmp_path):
+    root = _tree(tmp_path, "tests/unit/fixtures/helper.py", "tests/unit/test_consumer.py", "tests/other/test_unrelated.py")
+    assert _pick(root, "tests/unit/fixtures/helper.py", "tests/other/test_unrelated.py") == [
+        "tests/other/test_unrelated.py", "tests/unit"]
+
+
+def test_a_helper_with_no_tests_around_it_gets_the_core_set(tmp_path):
+    root = _tree(tmp_path, "tests/lonely/helper.py", *changed_tests.CORE_TESTS)
+    assert _pick(root, "tests/lonely/helper.py") == sorted(changed_tests.CORE_TESTS)
+
+
+def test_unusable_base_is_a_tidy_error(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert changed_tests.main(["--base", "deadbeef"]) == 1
