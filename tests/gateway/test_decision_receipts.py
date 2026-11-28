@@ -80,17 +80,18 @@ class FakeVerifier:
 
 
 class FakeRevocationVerifier:
-    """reference -> {rev_decision_id, rev_issuer?, target}. target=='ECHO' means the verified
-    revocation names the receipt being revoked (happy path); a fixed target exercises the
-    target-mismatch denial. Revocation decisions are distinct from approval decisions."""
-    def __init__(self, table):
+    """Fixture references name a fixed target or the first seeded approval."""
+    def __init__(self, table, repo):
         self.table = table
+        self.repo = repo
 
-    def verify_revocation(self, reference, receipt_id, expected):
+    def verify_revocation(self, reference, expected):
         t = self.table.get(reference)
         if t is None:
             raise RegistrarDeny(403, "revocation_verifier_unavailable")
-        target = receipt_id if t.get("target") == "ECHO" else t["target"]
+        target = t["target"]
+        if target == "FIRST":
+            target = self.repo._conn.execute("SELECT receipt_id FROM receipts ORDER BY rowid LIMIT 1").fetchone()[0]
         return VerifiedRevocation(
             rev_issuer=t.get("rev_issuer", "https://issuer.example"),
             rev_decision_id=t["rev_decision_id"], target_receipt_id=target,
@@ -143,11 +144,11 @@ def build(tmp_path, *, principals=(P1,), refs=None, rev_refs=None, cards=None, c
     repo = ReceiptRepository(str(Path(tmp_path) / "registrar.sqlite3"))
     refs = refs if refs is not None else {"ref-1": vd()}
     rev_refs = rev_refs if rev_refs is not None else {
-        "rev-ref-1": {"rev_decision_id": "rev-dec-1", "target": "ECHO"}}
+        "rev-ref-1": {"rev_decision_id": "rev-dec-1", "target": "FIRST"}}
     cards = cards if cards is not None else {scope().as_tuple(): REV}
     keys = [(p.key(), scope().as_tuple()) for p in principals]
     kw = dict(provenance=FakeProvenance(), entitlement=FakeEntitlement(keys),
-              verifier=FakeVerifier(refs), revocation_verifier=FakeRevocationVerifier(rev_refs),
+              verifier=FakeVerifier(refs), revocation_verifier=FakeRevocationVerifier(rev_refs, repo),
               cards=FakeCards(cards), csrf=FakeCsrf(csrf),
               clock=clock or FakeClock(), enabled=enabled)
     if adapters:
@@ -318,7 +319,7 @@ def test_revoke_with_approval_decision_denied():
     tmp_path = tempfile.mkdtemp()
     # A "revocation" whose verified decision IS the approval (same issuer+decision_id).
     rev_refs = {"rev-as-approval": {"rev_issuer": "https://issuer.example",
-                                    "rev_decision_id": "dec-1", "target": "ECHO"}}
+                                    "rev_decision_id": "dec-1", "target": "FIRST"}}
     svc, _ = build(tmp_path, rev_refs=rev_refs)
     rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
     assert deny_status(lambda: svc.revoke(State(P1), receipt_id=rid,
@@ -337,13 +338,12 @@ def test_revoke_wrong_target_denied():
 def test_revoke_same_decision_cannot_revoke_second_receipt():
     tmp_path = tempfile.mkdtemp()
     refs = {"ref-1": vd(decision_id="dec-1"), "ref-2": vd(decision_id="dec-2")}
-    fake_rev = FakeRevocationVerifier({"rev-fixed": {"rev_decision_id": "rev-dec-1",
-                                                     "target": "placeholder"}})
-    svc, _ = build(tmp_path, refs=refs, adapters={"revocation_verifier": fake_rev})
+    rev_refs = {"rev-fixed": {"rev_decision_id": "rev-dec-1", "target": "placeholder"}}
+    svc, _ = build(tmp_path, refs=refs, rev_refs=rev_refs)
     rid_a = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
     rid_b = svc.register(State(P1), reference="ref-2", scope=scope())["receipt_id"]
     # The verified revocation names receipt A only.
-    fake_rev.table["rev-fixed"]["target"] = rid_a
+    rev_refs["rev-fixed"]["target"] = rid_a
     assert svc.revoke(State(P1), receipt_id=rid_a, reference="rev-fixed", expected=scope())["revoked"]
     # Reusing it against receipt B is a target mismatch, never a silent success.
     assert deny_status(lambda: svc.revoke(State(P1), receipt_id=rid_b,
@@ -361,10 +361,15 @@ def test_repository_revoke_duplicate_other_receipt_conflict():
            "reg_provider": P1.provider, "reg_user_id": P1.user_id,
            "tenant": TENANT, "profile": PROFILE,
            "board": BOARD, "card_id": CARD, "case_action": ACTION, "card_revision": REV,
-           "created_at": NOW}
+           "created_at": NOW, "verbatim_digest": "d" * 64, "evidence_ref": "ev-r",
+           "evidence_digest": "e" * 64, "verified_at": NOW - 10, "expires_at": NOW + 3600}
     assert repo.revoke(rid_a, rev) == (True, True)
     # Same revocation decision against a different receipt: no insert, receipt_match False.
     assert repo.revoke(rid_b, rev) == (False, False)
+    for field, changed in (("evidence_ref", "new"), ("evidence_digest", "f" * 64),
+                           ("verbatim_digest", "b" * 64), ("verified_at", NOW - 9),
+                           ("expires_at", NOW + 3700)):
+        assert repo.revoke(rid_a, {**rev, field: changed}) == (False, False)
     assert repo.is_revoked(rid_a) is True and repo.is_revoked(rid_b) is False
 
 
@@ -403,12 +408,12 @@ def test_register_empty_digest_or_evidence_denied():
 def test_revoke_empty_digest_or_non_finite_denied():
     tmp_path = tempfile.mkdtemp()
     svc, _ = build(tmp_path, rev_refs={"rev-bad": {"rev_decision_id": "rev-dec-x",
-                                                   "target": "ECHO", "verbatim_digest": ""}})
+                                                   "target": "FIRST", "verbatim_digest": ""}})
     rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
     assert deny_status(lambda: svc.revoke(State(P1), receipt_id=rid,
                                           reference="rev-bad", expected=scope())) == 403
     svc2, _ = build(tempfile.mkdtemp(), rev_refs={"rev-nan": {"rev_decision_id": "rev-dec-x",
-                                                              "target": "ECHO", "verified_at": float("nan")}})
+                                                              "target": "FIRST", "verified_at": float("nan")}})
     rid2 = svc2.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
     assert deny_status(lambda: svc2.revoke(State(P1), receipt_id=rid2,
                                            reference="rev-nan", expected=scope())) == 403
@@ -530,6 +535,57 @@ def test_no_business_action_imports():
     joined = " ".join(imported)
     for forbidden in ("kanban_db", "kanban_workflow", "dispatch", "transition", "kanban"):
         assert forbidden not in joined, f"registrar must not import {forbidden}"
+
+def test_rejects_partial_legacy_file_without_mutating_it():
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "legacy.db"
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);"
+                               "INSERT INTO meta VALUES('schema_version','1');")
+        finally:
+            conn.close()
+        original = path.read_bytes()
+        assert deny_status(lambda: ReceiptRepository(str(path))) == 503
+        assert path.read_bytes() == original
+        assert list(Path(directory).iterdir()) == [path]
+
+
+def test_entitled_second_registrar_replays_first_audit_identity():
+    with tempfile.TemporaryDirectory() as path:
+        svc, repo = build(path, principals=(P1, P2))
+        try:
+            first = svc.register(State(P1), reference="ref-1", scope=scope())
+            second = svc.register(State(P2), reference="ref-1", scope=scope())
+            assert second == {**first, "created": False}
+            stored = repo.get(first["receipt_id"])
+            assert stored is not None and stored["reg_user_id"] == P1.user_id
+        finally:
+            repo.close()
+
+
+def test_revocation_namespace_evidence_and_index():
+    with tempfile.TemporaryDirectory() as path:
+        claims = {"ref-1": vd(), "collision": vd(decision_id="rev-dec-1")}
+        svc, repo = build(path, refs=claims)
+        other, other_repo = build(path, refs=claims)
+        try:
+            rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
+            svc.revoke(State(P1), receipt_id=rid, reference="rev-ref-1", expected=scope())
+            assert deny_status(lambda: other.register(State(P1), reference="collision", scope=scope())) == 409
+            row = repo._conn.execute(
+                "SELECT evidence_ref, evidence_digest, verified_at, expires_at, binding FROM revocations"
+            ).fetchone()
+            assert row[:4] == ("ev-r", "e" * 64, NOW - 10, NOW + 3600)
+            assert row[4]
+            assert ("receipt_id",) in [tuple(col[2] for col in repo._conn.execute(
+                f"PRAGMA index_info({idx[1]})")) for idx in repo._conn.execute("PRAGMA index_list(revocations)")]
+        finally:
+            other_repo.close()
+            repo.close()
+
 
 if __name__ == "__main__":
     import sys

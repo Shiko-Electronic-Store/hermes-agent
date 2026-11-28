@@ -409,6 +409,7 @@ from hermes_cli.web_server_dashboard import (
     PluginApiWebSocketGate, _plugin_api_name, _plugin_api_request_refused,
 )
 from hermes_cli.web_server_plugin_profiles import forward_secondary_plugin_request, plugin_request_scope
+from hermes_cli.web_server_registrar_cache import RegistrarNoStoreMiddleware
 
 
 @app.middleware("http")
@@ -443,6 +444,7 @@ async def _plugin_api_runtime_gate(request: Request, call_next):
 
 # The same gate for WebSocket upgrades: ``@app.middleware("http")`` passes those through untouched.
 app.add_middleware(PluginApiWebSocketGate)
+app.add_middleware(RegistrarNoStoreMiddleware)
 
 
 @app.middleware("http")
