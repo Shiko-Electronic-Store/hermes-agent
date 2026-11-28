@@ -384,13 +384,22 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
     h.tick()
     pid_a = h.spawns[0]["pid"]
     h.wait(lambda: h.status_of(pid_a).get("phase") == "started", "worker-a started")
-    paused = kb.block_task(
-        h.conn,
-        tid,
-        reason="OPERATOR PAUSE: hold for Owner decision",
-        kind="needs_input",
-        operator_pause=True,
-    )
+    reason = "OPERATOR PAUSE: hold for Owner decision"
+    if hooks.ledger_active():
+        from tests.hermes_cli.test_kanban_operator_pause_route import BROWSER_HEADERS, TASK_PATH, operator_client
+
+        # This separate child has no Kanban claim. A broader signal must not reach it.
+        with (subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"],
+                               stdin=subprocess.PIPE) as unrelated,
+              monkeypatch.context() as scoped, operator_client(scoped, kb.kanban_home()) as client):
+            response = client.patch(TASK_PATH + tid, headers=BROWSER_HEADERS,
+                                    json={"status": "blocked", "block_reason": reason})
+            assert response.status_code == 200, response.text
+            paused = response.json()["task"]["status"] == "blocked"
+            unrelated.communicate(timeout=5)
+            assert unrelated.returncode == 0
+    else:
+        paused = kb.block_task(h.conn, tid, reason=reason, kind="needs_input")
     task = kb.get_task(h.conn, tid)
     alive_after_pause = h.procs[pid_a].poll() is None
     h.check(

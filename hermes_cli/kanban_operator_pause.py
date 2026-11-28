@@ -4,22 +4,28 @@ from __future__ import annotations
 import logging
 import os
 import signal
+from pathlib import Path
 
-from hermes_cli.config import load_config_readonly
-from hermes_cli.config_backend import ConfigBackendUnavailable
+import hermes_yaml
+
+from hermes_cli.config_backend import ConfigBackendUnavailable, read_config_doc_readonly
 from hermes_cli.kanban_db import kanban_home
-from agent.runtime_scope import bind_profile_scope
+from hermes_cli.managed_scope import apply_managed_overlay
 
 _log = logging.getLogger(__name__)
 
 
+def kanban_authority_home() -> Path:
+    return kanban_home().resolve(strict=True)
+
+
 def kanban_authority_flag(key: str) -> bool:
-    # Reading does not hydrate profile credentials. The same board-owned flag is
-    # used regardless of which worker profile or model gets the next run.
+    # The profile loader may serve a worker snapshot or last-known-good YAML.
+    # Neither may arm authority after the board owner's actual file became unreadable.
     try:
-        with bind_profile_scope(str(kanban_home()), hydrate_secrets=False):
-            section = load_config_readonly().get("kanban")
-    except ConfigBackendUnavailable:
+        raw = read_config_doc_readonly(kanban_authority_home() / "config.yaml")
+        section = apply_managed_overlay(raw).get("kanban") if isinstance(raw, dict) else None
+    except (ConfigBackendUnavailable, OSError, RuntimeError, ValueError, hermes_yaml.YAMLError):
         _log.warning("kanban_authority_flag_unavailable")
         return False
     return isinstance(section, dict) and section.get(key) is True

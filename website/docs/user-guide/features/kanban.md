@@ -305,11 +305,13 @@ changes within observed history, not adversarial tail truncation without an
 independently anchored head. A separate serving principal and storage isolation
 are required before production use.
 
-With the pause control enabled on a supported Linux host, an explicit trusted
-operator `needs_input` block attempts to terminate the exact fingerprinted
-worker immediately, rather than waiting for normal cleanup. Ordinary self-blocks
-retain their grace period. If termination is unavailable, the durable block still
-denies new ledger admission; an already admitted provider call cannot be unsent.
+With the pause control enabled on a supported Linux host, a standalone task
+block from the signed-in gateway Webapp attempts to terminate the exact
+fingerprinted worker immediately and keeps the task blocked until explicit
+unblock. The request must use the same-origin browser sign-in; CLI, bulk and
+ordinary self-blocks retain their existing behavior. If termination is
+unavailable, the durable block still denies new ledger admission; an already
+admitted provider call cannot be unsent.
 
 ## Quick start
 

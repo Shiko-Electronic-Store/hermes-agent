@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Protocol
 
 from hermes_cli import kanban_db as kb
-from hermes_cli.kanban_operator_pause import kanban_authority_flag
+from hermes_cli.kanban_operator_pause import kanban_authority_flag, kanban_authority_home
 
 _BUSY_SECONDS = 0.25
 _SCHEMA_VERSION = 1
@@ -154,7 +154,7 @@ def _admission_conn(path: Path) -> sqlite3.Connection:
 
 def _private_store_path(*, create: bool = False) -> Path:
     # The board home is shared across worker profiles; their active HERMES_HOME is not.
-    directory = kb.kanban_home() / "core_authority"
+    directory = kanban_authority_home() / "core_authority"
     if create:
         directory.mkdir(mode=0o700, exist_ok=True)
     info = directory.lstat()

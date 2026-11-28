@@ -3124,7 +3124,28 @@ def edit_task(
 
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    kind: Optional[str] = None, expected_run_id: Optional[int] = None, operator_pause: bool = False,
+    kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+) -> bool:
+    """Apply the ordinary Kanban block; external callers cannot arm a worker stop."""
+    return _block_task(conn, task_id, reason=reason, kind=kind, expected_run_id=expected_run_id)
+
+
+def _operator_pause_authorized(request) -> bool:
+    from hermes_cli.dashboard_auth.middleware import _has_operator_cookie_proof
+    from hermes_cli.kanban_operator_pause import pause_enabled
+
+    return _has_operator_cookie_proof(request) and pause_enabled()
+
+
+def _operator_pause_task(conn, task_id: str, request, *, reason: Optional[str] = None) -> bool:
+    if not _operator_pause_authorized(request):
+        return False
+    return _block_task(conn, task_id, reason=reason, kind="needs_input", immediate_pause=True)
+
+
+def _block_task(
+    conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
+    kind: Optional[str] = None, expected_run_id: Optional[int] = None, immediate_pause: bool = False,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3143,12 +3164,6 @@ def block_task(
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
     pause_identity = None
-    if operator_pause and kind == "needs_input" and expected_run_id is None:
-        from hermes_cli.kanban_operator_pause import pause_enabled
-
-        immediate_pause = pause_enabled()
-    else:
-        immediate_pause = False
     with write_txn(conn):
         cur_row = conn.execute(
             "SELECT status,block_kind,block_recurrences,current_run_id,worker_pid,worker_started_at,claim_lock "
@@ -3188,8 +3203,10 @@ def block_task(
         if kind == "dependency" and _parents_satisfied(conn, task_id):
             kind = "needs_input"
             rekind_reason = "no_open_parent"
+        # A deliberate operator pause is not a worker retry loop and must
+        # stay sticky rather than be routed to automatically processed triage.
         new_status, event_kind, set_sql, params, payload = _route_block(
-            kind, reason, source_status, prev_kind=_row_get(cur_row, "block_kind"),
+            kind, reason, source_status, prev_kind=None if immediate_pause else _row_get(cur_row, "block_kind"),
             prev_recurrences=int(_row_get(cur_row, "block_recurrences") or 0),
         )
         if rekind_reason:
