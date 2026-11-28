@@ -8,35 +8,47 @@ permissions:
 jobs:
   probe:
     runs-on: zc-ci
-    timeout-minutes: 10
+    timeout-minutes: 25
+    env:
+      TOK: ${{ github.token }}
+      API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+      SHA: ${{ github.sha }}
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
           fetch-depth: 0
-      - name: env
-        env:
-          TOK: ${{ github.token }}
-          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
-          SHA: ${{ github.sha }}
+      - name: t0
+        run: echo "t0=$(date +%s)" > /tmp/probe.txt
+      - name: setup-pm
+        id: pm
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+          cache: 'false'
+          cache-python: 'false'
+          cache-node: 'false'
+      - name: after-setup
+        run: |
+          echo "t_setup=$(( $(date +%s) - $(sed -n 's/t0=//p' /tmp/probe.txt) ))s" >> /tmp/probe.txt
+          echo "hp=$HERMES_PYTHON" >> /tmp/probe.txt
+          echo "pyver=$("$HERMES_PYTHON" -c 'import sys,sqlite3;print(sys.version.split()[0],sqlite3.sqlite_version)' 2>&1|tail -1)" >> /tmp/probe.txt
+          echo "pytest=$("$HERMES_PYTHON" -m pytest --version 2>&1|tail -1)" >> /tmp/probe.txt
+      - name: run-tests
         run: |
           set +e
-          out=/tmp/probe.txt; : > $out
-          p() { echo "$1=$2" >> $out; }
-          p uname "$(uname -sr)"; p nproc "$(nproc)"; p mem "$(free -m | awk 'NR==2{print $2"M"}')"; p disk "$(df -h . | awk 'NR==2{print $4}')"
-          for t in python3 python3.11 python3.12 python3.13 pip3 uv git rg node pnpm curl sudo just; do v=$(command -v $t >/dev/null 2>&1 && ($t --version 2>&1 | head -1) || echo missing); p tool_$t "$v"; done
-          p venv "$(python3 -c 'import venv,ensurepip;print("ok")' 2>&1 | tail -1)"
-          p pytest "$(python3 -m pytest --version 2>&1 | head -1)"
-          p user "$(id -un) home=$HOME"
-          p shallow "$(git rev-parse --is-shallow-repository) $(git log --oneline | wc -l)commits"
-          p mergebase "$(git merge-base HEAD origin/release/shiko-live 2>&1 | head -c 12)"
-          p pypi "$(timeout 15 curl -sSI https://pypi.org/simple/pytest/ 2>&1 | head -1)"
-          p pipconf "$(pip3 config list 2>&1 | sed 's/=.*/=[set]/' | tr '\n' ';')"
-          p env "$(env | grep -i -E '^(PIP|UV|HTTP|HTTPS|NO_PROXY|RUNNER|CI|GITEA|FORGEJO)' | sed 's/=.*/=[set]/' | tr '\n' ' ')"
-          p opt "$(ls /opt /usr/local/bin 2>/dev/null | tr '\n' ' ' | head -c 200)"
-          p tmpfs "$(df -h /tmp | awk 'NR==2{print $4}')"
+          t=$(date +%s)
+          timeout 900 scripts/run_tests.sh tests/persistence_sqlite/core/test_sqlite_wal_reset_gate.py tests/hermes_cli/test_sqlite_runtime.py > /tmp/rt.log 2>&1
+          echo "rt_rc=$?" >> /tmp/probe.txt
+          echo "rt_time=$(( $(date +%s) - t ))s" >> /tmp/probe.txt
+          echo "rt_tail=$(tail -4 /tmp/rt.log | tr '\n' '|' | head -c 180)" >> /tmp/probe.txt
+          echo "rt_head=$(head -c 160 /tmp/rt.log | tr '\n' '|')" >> /tmp/probe.txt
+      - name: report
+        if: always()
+        run: |
           while IFS='=' read -r k v; do
             d=$(printf '%s' "$v" | head -c 140)
             curl -sS -o /dev/null -X POST -H "Authorization: token $TOK" -H 'Content-Type: application/json' \
-              -d "$(python3 -c 'import json,sys;print(json.dumps({"state":"success","context":"probe/"+sys.argv[1],"description":sys.argv[2]}))' "$k" "$d")" "$API/statuses/$SHA"
-          done < $out
+              -d "$(python3 -c 'import json,sys;print(json.dumps({"state":"success","context":"probe3/"+sys.argv[1],"description":sys.argv[2]}))' "$k" "$d")" "$API/statuses/$SHA"
+          done < /tmp/probe.txt
