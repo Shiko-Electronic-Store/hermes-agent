@@ -4,6 +4,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("forgejo_changed_tests", ROOT / ".forgejo/scripts/changed_tests.py")
 changed_tests = importlib.util.module_from_spec(_spec)
@@ -62,9 +64,27 @@ def test_heavy_trees_are_never_selected(tmp_path):
     assert _pick(root, "pkg/mod.py", "tests/docker/test_z.py") == []
 
 
-def test_result_is_capped(tmp_path, monkeypatch):
+def test_too_many_targets_fails_instead_of_testing_less(tmp_path):
     names = [f"tests/many/test_m{i:03d}.py" for i in range(changed_tests.MAX_TARGETS + 5)]
     root = _tree(tmp_path, *names)
-    targets, reasons = changed_tests.select(names, root)
-    assert len(targets) == changed_tests.MAX_TARGETS
-    assert any(reason.startswith("capped:") for reason in reasons)
+    with pytest.raises(changed_tests.TooManyTargets):
+        changed_tests.select(names, root)
+
+
+def test_tests_root_helper_never_selects_the_whole_tree(tmp_path):
+    root = _tree(tmp_path, "tests/conftest.py", "tests/e2e/test_a.py", *changed_tests.CORE_TESTS)
+    targets = _pick(root, "tests/conftest.py")
+    assert "tests" not in targets
+    assert targets == sorted(changed_tests.CORE_TESTS)
+
+
+def test_deleted_python_file_and_test_config_fall_back_to_the_core_set(tmp_path):
+    root = _tree(tmp_path, *changed_tests.CORE_TESTS)
+    core = sorted(changed_tests.CORE_TESTS)
+    assert _pick(root, "tests/hermes_cli/test_removed.py") == core
+    for name in ("pytest.ini", "tox.ini", "setup.cfg", ".python-version", "requirements-dev.txt"):
+        assert _pick(root, name) == core, name
+
+
+def test_missing_base_commit_is_an_error():
+    assert changed_tests.main([]) == 1

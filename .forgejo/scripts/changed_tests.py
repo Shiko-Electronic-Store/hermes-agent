@@ -8,11 +8,11 @@ Rules, in order:
     a fixture) runs its own directory (never the whole `tests/` tree);
   * a changed non-test module `a/b/m.py` runs every `tests/**/test_m*.py` ("the module's tests");
   * `tests/acceptance/` is added when the change touches it or a module it exercises (ACCEPTANCE_TRIGGERS);
-  * a change that touches this workflow, the PM toolchain or the dependency locks, or Python that maps to no test,
-    adds the bounded CORE_TESTS set;
+  * a change that touches this workflow, the PM toolchain, the dependency locks or test configuration, a helper
+    directly under `tests/`, a deleted Python file, or Python that maps to no test, adds the bounded CORE_TESTS set;
   * documentation, web and other non-Python changes select nothing.
-Heavy or service-backed trees (EXCLUDED_DIRS) are never selected, and the result is capped at MAX_TARGETS files.
-Stdout is the target list; the reasons go to stderr.
+Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, or no base commit to
+diff against, fails the job (exit 1) instead of quietly testing less. Stdout is the target list; reasons go to stderr.
 """
 from __future__ import annotations
 
@@ -34,9 +34,14 @@ CORE_TESTS = (
 EXCLUDED_DIRS = ("tests/e2e/", "tests/docker/", "tests/desktop/", "tests/install/", "tests/installation/",
                  "tests/integration/", "tests/manual/", "tests/evals/", "tests/perf_guards/")
 # Changes that can break any test: the toolchain, the locks, or this workflow itself.
-BROAD_PREFIXES = (".forgejo/", "pm/", "scripts/run_tests", "scripts/ci/setup_toolchain.py", ".github/actions/setup-pm/")
-BROAD_FILES = ("pyproject.toml", "uv.lock")
+BROAD_PREFIXES = (".forgejo/", "pm/", "scripts/run_tests", "scripts/ci/setup_toolchain.py", ".github/actions/setup-pm/",
+                  "requirements")
+BROAD_FILES = ("pyproject.toml", "uv.lock", "pytest.ini", "setup.cfg", "setup.py", "tox.ini", ".python-version")
 MAX_TARGETS = 150
+
+
+class TooManyTargets(Exception):
+    """The change maps to more test files than one run is allowed to take."""
 
 
 def _excluded(path: str) -> bool:
@@ -58,7 +63,10 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
     for path in sorted(set(changed)):
         if path.startswith(BROAD_PREFIXES) or path in BROAD_FILES:
             broad = True
-            reasons.append(f"{path}: toolchain, lock or workflow change -> core set")
+            reasons.append(f"{path}: toolchain, lock, test configuration or workflow change -> core set")
+        elif path.endswith(".py") and not (root / path).exists():
+            broad = True
+            reasons.append(f"{path}: deleted Python file -> core set")
         if path.startswith(ACCEPTANCE_TRIGGERS) or path.startswith(ACCEPTANCE + "/"):
             add(ACCEPTANCE, "touches or feeds the acceptance suite")
         if not path.endswith(".py"):
@@ -69,7 +77,10 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
                 reasons.append(f"{path}: heavy test tree, left to the upstream lanes")
             elif name.startswith("test_"):
                 add(path, "changed test file")
-            elif (root / path).exists() or (root / path).parent.exists():
+            elif str(Path(path).parent) == "tests":
+                broad = True  # a root helper (conftest, shared fixtures) reaches every test: never the whole tree
+                reasons.append(f"{path}: helper at the root of tests/ -> core set")
+            elif (root / path).parent.exists():
                 add(str(Path(path).parent), "changed test helper -> its directory")
             continue
         stem = Path(path).stem
@@ -87,8 +98,8 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
     # A directory target already runs the files inside it.
     ordered = sorted(t for t in targets if not any(t.startswith(d + "/") for d in targets))
     if len(ordered) > MAX_TARGETS:
-        reasons.append(f"capped: {len(ordered)} targets, keeping the first {MAX_TARGETS}")
-        ordered = ordered[:MAX_TARGETS]
+        raise TooManyTargets(f"{len(ordered)} test targets exceed the cap of {MAX_TARGETS}; "
+                             "split the change or run the tests locally")
     return ordered, reasons
 
 
@@ -109,9 +120,13 @@ def main(argv: list[str] | None = None) -> int:
     elif args.base:
         changed = _changed_paths(args.base)
     else:
-        print("no base commit: running the core set", file=sys.stderr)
-        changed = [".forgejo/"]
-    targets, reasons = select(changed, root)
+        print("error: no base commit to diff against", file=sys.stderr)
+        return 1
+    try:
+        targets, reasons = select(changed, root)
+    except TooManyTargets as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
     for line in reasons:
         print(line, file=sys.stderr)
     print(f"{len(changed)} changed path(s) -> {len(targets)} test target(s)", file=sys.stderr)

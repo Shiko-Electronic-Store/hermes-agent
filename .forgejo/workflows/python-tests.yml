@@ -27,8 +27,9 @@ jobs:
           set -eu
           base=""
           case "${BEFORE_SHA:-}" in ""|0000000000000000000000000000000000000000) ;; *) base="$BEFORE_SHA" ;; esac
-          [ -n "$base" ] || base="$(git merge-base HEAD "origin/$BASE_REF" 2>/dev/null || true)"
-          python3 .forgejo/scripts/changed_tests.py ${base:+--base "$base"} > "$RUNNER_TEMP/targets.txt"
+          [ -n "$base" ] || base="$(git merge-base HEAD "origin/$BASE_REF")"
+          [ -n "$base" ] || { echo "no merge base with origin/$BASE_REF: cannot tell what changed"; exit 1; }
+          python3 .forgejo/scripts/changed_tests.py --base "$base" > "$RUNNER_TEMP/targets.txt"
           echo "count=$(wc -l < "$RUNNER_TEMP/targets.txt")" >> "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/targets.txt"
       - name: Set up the pinned Python test environment
@@ -43,7 +44,7 @@ jobs:
       - name: Run the selected tests
         if: steps.pick.outputs.count != '0'
         env:
-          HERMES_TEST_FILE_TIMEOUT: '600'
+          HERMES_TEST_FILE_TIMEOUT: '300'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
