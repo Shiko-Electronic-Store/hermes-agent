@@ -1,0 +1,27 @@
+name: zc-ci probe
+on:
+  push:
+    branches: ['storeops/zc-ci-probe-20261128']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: zc-ci
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: env
+        run: |
+          set -u
+          uname -a; nproc; free -m | head -2; df -h . | tail -1
+          for t in python3 python3.11 python3.12 python3.13 pip pip3 uv git rg node pnpm curl sudo; do printf '%s: ' $t; (command -v $t && ($t --version 2>&1 | head -1)) || echo missing; done
+          python3 -c 'import sys,venv,ensurepip;print(sys.version)' || true
+          python3 -m pytest --version 2>&1 | head -1
+          id -un; echo HOME=$HOME; whoami
+          ls /opt /usr/local/bin 2>/dev/null | head -30
+          git log --oneline -1; git rev-parse --is-shallow-repository
+          timeout 15 curl -sSI https://pypi.org/simple/pytest/ 2>&1 | head -1 || echo no-pypi
+          pip config list 2>/dev/null; env | grep -i -E '^(PIP|UV|HTTP|HTTPS|NO_PROXY)' | sed 's/=.*/=[set]/' || true
