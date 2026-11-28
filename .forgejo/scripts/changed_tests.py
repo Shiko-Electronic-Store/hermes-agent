@@ -10,7 +10,10 @@ Rules, in order:
   * `tests/acceptance/` is added when the change touches it or a module it exercises (ACCEPTANCE_TRIGGERS);
   * a change that touches this workflow, the PM toolchain, the dependency locks or test configuration, a helper
     directly under `tests/`, a deleted Python file, or Python that maps to no test, adds the bounded CORE_TESTS set;
-  * documentation, web and other non-Python changes select nothing.
+  * a changed non-Python file under `tests/` (fixture, data) runs the nearest enclosing directory that has tests, else the core set;
+  * a Python change that still selected nothing (say, an acceptance-triggering module before `tests/acceptance`
+    exists) and any other non-Python file outside the known no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES) also fall
+    back to the core set; only documentation, web/UI, assets and the upstream CI files select nothing.
 Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, or no base commit to
 diff against, fails the job (exit 1) instead of quietly testing less. Stdout is the target list; reasons go to stderr.
 """
@@ -37,6 +40,10 @@ EXCLUDED_DIRS = ("tests/e2e/", "tests/docker/", "tests/desktop/", "tests/install
 BROAD_PREFIXES = (".forgejo/", "pm/", "scripts/run_tests", "scripts/ci/setup_toolchain.py", ".github/actions/setup-pm/",
                   "requirements")
 BROAD_FILES = ("pyproject.toml", "uv.lock", "pytest.ini", "setup.cfg", "setup.py", "tox.ini", ".python-version")
+# Changes that cannot affect a Python test: docs, web/UI sources, media and the upstream (GitHub) CI files.
+SKIP_PREFIXES = ("website/", "web/", "apps/", "ui-tui/", "tests-js/", "docs/", "assets/", "locales/", "contributors/",
+                 ".github/")
+SKIP_SUFFIXES = (".md", ".mdx", ".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico")
 MAX_TARGETS = 150
 
 
@@ -53,6 +60,7 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
     targets: set[str] = set()
     reasons: list[str] = []
     python_unmapped = False
+    python_changed = False
     broad = False
 
     def add(path: str, why: str) -> None:
@@ -70,6 +78,19 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
         if path.startswith(ACCEPTANCE_TRIGGERS) or path.startswith(ACCEPTANCE + "/"):
             add(ACCEPTANCE, "touches or feeds the acceptance suite")
         if not path.endswith(".py"):
+            if path.startswith("tests/") and not _excluded(path):
+                folder = Path(path).parent
+                while folder != Path("tests") and not any((root / folder).glob("**/test_*.py")):
+                    folder = folder.parent  # nearest enclosing directory that has tests
+                if folder != Path("tests"):
+                    add(str(folder), "changed test data -> nearest directory with tests")
+                else:
+                    broad = True
+                    reasons.append(f"{path}: test data with no tests beside it -> core set")
+            elif not (path.startswith(SKIP_PREFIXES) or path.endswith(SKIP_SUFFIXES) or path.startswith(BROAD_PREFIXES)
+                      or path in BROAD_FILES or _excluded(path)):
+                python_unmapped = True
+                reasons.append(f"{path}: not known to be test-free -> core set")
             continue
         name = Path(path).name
         if path.startswith("tests/"):
@@ -91,6 +112,10 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
         if not found and not path.startswith(ACCEPTANCE_TRIGGERS):
             python_unmapped = True
             reasons.append(f"{path}: no matching test file -> core set")
+        python_changed = True
+    if python_changed and not targets:
+        python_unmapped = True
+        reasons.append("Python changed but no test was selected -> core set")
     if broad or python_unmapped:
         for core in CORE_TESTS:
             add(core, "core set")

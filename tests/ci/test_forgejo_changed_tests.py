@@ -43,7 +43,7 @@ def test_acceptance_suite_follows_the_modules_it_exercises(tmp_path):
 
 def test_docs_and_web_changes_select_nothing(tmp_path):
     root = _tree(tmp_path, *changed_tests.CORE_TESTS)
-    assert _pick(root, "README.md", "website/docs/x.md", "web/app.tsx") == []
+    assert _pick(root, "README.md", "website/docs/x.md", "web/app.tsx", ".github/workflows/ci.yaml") == []
 
 
 def test_unmapped_python_and_workflow_changes_fall_back_to_the_core_set(tmp_path):
@@ -88,3 +88,17 @@ def test_deleted_python_file_and_test_config_fall_back_to_the_core_set(tmp_path)
 
 def test_missing_base_commit_is_an_error():
     assert changed_tests.main([]) == 1
+
+
+def test_non_python_files_are_never_silently_skipped(tmp_path):
+    root = _tree(tmp_path, "tests/unit/fixtures/case.json", "tests/unit/test_x.py", "tests/lonely/data.sql",
+                 "hermes_cli/defaults.yaml", *changed_tests.CORE_TESTS)
+    core = sorted(changed_tests.CORE_TESTS)
+    assert _pick(root, "tests/unit/fixtures/case.json") == ["tests/unit"]
+    assert _pick(root, "tests/lonely/data.sql") == core
+    assert _pick(root, "hermes_cli/defaults.yaml") == core
+
+
+def test_acceptance_trigger_without_the_suite_still_gets_the_core_set(tmp_path):
+    root = _tree(tmp_path, "hermes_cli/new_feature.py", *changed_tests.CORE_TESTS)
+    assert _pick(root, "hermes_cli/new_feature.py") == sorted(changed_tests.CORE_TESTS)
