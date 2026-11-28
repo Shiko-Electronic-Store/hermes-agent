@@ -6,7 +6,7 @@ name: python tests
 on:
   pull_request:
   push:
-    branches: ['release/shiko-live']
+    branches: ['release/shiko-live', 'release/shiko-live-0.23.5']
 permissions:
   contents: read
 jobs:
@@ -14,7 +14,7 @@ jobs:
     runs-on: zc-ci
     timeout-minutes: 30
     env:
-      BASE_REF: ${{ github.base_ref || 'release/shiko-live' }}
+      BASE_REF: ${{ github.base_ref || github.ref_name }}
       BEFORE_SHA: ${{ github.event.before }}
     steps:
       - uses: actions/checkout@v4
