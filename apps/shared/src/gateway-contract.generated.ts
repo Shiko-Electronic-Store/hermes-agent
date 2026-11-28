@@ -5436,7 +5436,8 @@ export interface CanonicalReplayEvent {
 export interface CanonicalSubmitParams {
   profile?: string | null
   session_id: string
-  text: string
+  text?: string | null
+  purpose?: 'provider_verification' | null
   submission_id?: string | null
   input_id?: string | null
   queued?: boolean

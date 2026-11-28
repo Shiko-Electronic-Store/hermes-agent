@@ -721,7 +721,8 @@ class SessionAuthority:
         return results
 
     async def submit(self, actor: SessionActor, request: Submission, *, queue_while_restarting=False,
-                     _kanban_card=None, replaces=None, supersedes=None, api_target=None, hosted=None):
+                     _kanban_card=None, replaces=None, supersedes=None, api_target=None, hosted=None,
+                     verification=None):
         """``queue_while_restarting``: the caller is an interactive client attached to a restart's
         after-turn wait, which commits the input queued for the next owner. Machine callers (a2a,
         kanban, hosted rooms) keep the plain ``runtime_draining`` refusal and retry against the next
@@ -741,10 +742,10 @@ class SessionAuthority:
             with capture_lease():  # captured bytes are held from capture until commit or refusal
                 return await self._submit(actor, request, queue_only=queue_while_restarting is True,
                                           _kanban_card=_kanban_card, replaces=replaces, supersedes=supersedes,
-                                          api_target=api_target, hosted=hosted)
+                                          api_target=api_target, hosted=hosted, verification=verification)
 
     async def _submit(self, actor, request, *, queue_only=False, _kanban_card=None, replaces=None, supersedes=None,
-                      api_target=None, hosted=None):
+                      api_target=None, hosted=None, verification=None):
         self._require_admission_open(queue_only=queue_only)
         if (request.intent != 'queue' or not {'text'} <= set(request.payload) <= {
                 'text', 'attachments', 'finite', 'unattended', 'surface', 'voice_context', 'interrupted',
@@ -769,6 +770,12 @@ class SessionAuthority:
         if _kanban_card is not None:
             payload['kanban_card_v1'] = _kanban_card
         source = self.sessions[request.ref.session_id].source
+        if verification is not None:
+            from gateway.config import Platform
+            from gateway.session_provider_verification import admission_payload
+            if source is None or source.platform != Platform.LOCAL or 'session:operator' not in actor.capabilities:
+                raise AuthorityRefusal('permission_denied')
+            payload = admission_payload(verification, request.ref, await asyncio.to_thread(admitted))
         from gateway.owner_identity import same_owner
         if source is not None and not same_owner(source.user_id, actor.subject):
             # Durable server authorization, not a client payload field. The original
@@ -1130,14 +1137,16 @@ class SessionAuthority:
                 raise AuthorityRefusal('unknown_execution')
             first = next((row for row in pending if row['status'] == 'queued'), None)
             from gateway.config import Platform
-            if live.source.platform == Platform.LOCAL:
+            from session_rules.provider_verification import VERIFICATION_MARKER
+            verifying = first is not None and VERIFICATION_MARKER in first['payload']
+            if live.source.platform == Platform.LOCAL and not verifying:
                 # A reasoning command or a model pick made while the previous turn ran lands here, at the
                 # turn boundary.
                 from gateway.session_deferred_pick import apply_deferred_pick
                 from gateway.session_setting_commands import apply_pending_reasoning
                 await apply_pending_reasoning(self, ref, live)
                 await apply_deferred_pick(self, ref, live)
-            if first is not None and live.source.platform == Platform.LOCAL:
+            if first is not None and live.source.platform == Platform.LOCAL and not verifying:
                 from gateway.session_local_recovery import restore_local_session
                 restore_local_session(self, ref.session_id)
                 if first['request_id'].startswith('hosted:'):
@@ -1348,6 +1357,10 @@ class SessionAuthority:
         from gateway.session_open import settled
         try:
             try:
+                from session_rules.provider_verification import VERIFICATION_MARKER
+                if VERIFICATION_MARKER in row['payload']:
+                    from gateway.session_provider_verification import execute
+                    return await execute(self, ref, row)
                 if review is not None and not review.request_done.is_set():
                     # A cold /refine's review shares the session id, as the resident agent's does:
                     # cancel it before the turn (its bounded wait runs off-loop). Inside the try: a

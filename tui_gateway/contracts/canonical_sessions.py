@@ -247,7 +247,8 @@ class CanonicalModelOverride(Params):
 
 
 class CanonicalSubmitParams(CanonicalSessionParams):
-    text: str
+    text: str | None = None
+    purpose: Literal['provider_verification'] | None = None
     submission_id: str | None = None
     input_id: str | None = None
     queued: bool = False

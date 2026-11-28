@@ -2312,6 +2312,18 @@ def probe_api_models(
     normalized = (base_url or "").strip().rstrip("/")
     if not normalized:
         return _probe_result(None, None, "")
+    from agent.strict_chat_transport import fetch_pinned_models, strict_chat_base_for_url
+    if (pinned := strict_chat_base_for_url(normalized)) is not None:
+        url = pinned + '/models'
+        if base_url not in (pinned, pinned + '/'):
+            return _probe_result(None, url, pinned)
+        try:
+            rows = fetch_pinned_models(pinned, api_key=api_key, timeout=timeout)
+        except Exception:
+            return _probe_result(None, url, pinned)
+        from hermes_cli.chat_catalog import note_catalog_item
+        models = [row['id'] for row in rows if isinstance(row.get('id'), str) and not note_catalog_item(row)] if rows is not None else None
+        return _probe_result(models, url, pinned)
     from providers import profile_for_host
 
     owner = profile_for_host(normalized, metadata=True)

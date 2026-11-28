@@ -22,6 +22,7 @@ from persistence.authority.admissions import (
     TranscriptRewrite,
     TurnBoundary,
     UnheldMedia,
+    VerificationExchange,
 )
 from persistence.core.errors import PermanentStoreError
 
@@ -83,10 +84,15 @@ class SQLiteAdmissionRepository:
             return _record(store.return_session_claim(self._store.holder(), epoch=epoch, admission_id=admission_id,
                                                       generation=generation, queued_owner_epoch=queued_owner_epoch))
 
+    def reserve_provider_verification(self, *, epoch: int, admission_id: str, generation: int) -> None:
+        with refused():
+            store.reserve_provider_verification(self._store.holder(), epoch=epoch,
+                                                admission_id=admission_id, generation=generation)
+
     def settle(self, *, epoch: int, admission_id: str, generation: int,
                outcome: Literal["completed", "interrupted", "rejected", "failed"],
                result: Mapping[str, Any] | None = None, transfers: Mapping[str, bool] | None = None,
-               boundary: TurnBoundary | None = None) -> AdmissionRecord:
+               boundary: TurnBoundary | VerificationExchange | None = None) -> AdmissionRecord:
         with refused():
             return _record(store.settle_session_input(
                 self._store.holder(), epoch=epoch, admission_id=admission_id, generation=generation, outcome=outcome,

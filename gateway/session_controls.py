@@ -822,6 +822,9 @@ class AuthorityConnection:
         return {**replay, 'open_requests': open_requests(stream, ref.session_id)}
 
     async def submit(self, ref, params):
+        if params.get('purpose') == 'provider_verification':
+            from gateway.session_provider_verification import submit
+            return await submit(self, ref, params)
         if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
             self._record_voice_stop(ref, params)
             return {'voice_stopped': True}

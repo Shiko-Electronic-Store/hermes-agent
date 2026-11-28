@@ -13,10 +13,11 @@ import json
 import uuid
 
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint
-from persistence.authority.admissions import raise_gate
+from persistence.authority.admissions import VerificationExchange, raise_gate
 from persistence.core.errors import AuthorityRefusal
+from session_rules.provider_verification import VERIFICATION_MARKER
 
-from ._admission_owner import authorize_admission, close_discarded_turn
+from ._admission_owner import append_verification_exchange, authorize_admission, close_discarded_turn
 from ._runtime import (
     _CANCEL_QUEUED,
     _admission,
@@ -47,6 +48,7 @@ __all__ = [
     "latest_session_admission",
     "list_session_admissions",
     "recover_session_inputs",
+    "reserve_provider_verification",
     "rehome_queued_inputs",
     "resolve_unknown_session_input",
     "retarget_local_automation",
@@ -97,12 +99,56 @@ def admit_session_input(holder, *, epoch: int, principal_id: str, session_id: st
                             request_id=request_id, replaces=replaces, supersedes=supersedes,
                             api_target=api_target, rewrite=rewrite, hosted=hosted, fold=fold)
         admission_id = uuid.uuid4().hex
+        if VERIFICATION_MARKER in payload:
+            _bind_provider_verification(conn, session_id, admission_id, payload[VERIFICATION_MARKER])
         conn.execute('''INSERT INTO session_admissions(admission_id,request_id,principal_id,
             target_session_id,lineage_json,payload_json,payload_digest,intent,status,owner_epoch)
             VALUES(?,?,?,?,?,?,?,?,'queued',?)''',
             (admission_id, request_id, principal_id, session_id, json.dumps([session_id]), encoded, digest, intent, epoch))
         return _row(_admission(conn, admission_id)), True
     return holder._execute_write(write)
+
+
+def _verification_key(stamp):
+    return 'gateway.provider_verification.case.v1.' + stamp['grant']['case_id']
+
+
+def _verification_target_is_fresh(conn, session_id):
+    from ._local import local_physical_target
+    chain = _canonical_chain(conn, local_physical_target(conn, session_id))
+    return chain == [session_id] and conn.execute(
+        'SELECT 1 FROM messages WHERE session_id=? LIMIT 1', (session_id,)).fetchone() is None
+
+
+def _bind_provider_verification(conn, session_id, admission_id, stamp):
+    # No cascading delete: retiring/recreating a chat must not rearm a spent case.
+    inserted = conn.execute('INSERT OR IGNORE INTO state_meta(key,value) VALUES(?,?)',
+                            (_verification_key(stamp), admission_id))
+    if not inserted.rowcount:
+        raise AuthorityRefusal('admission_conflict', **ADMITTED_REQUEST_CONFLICT)
+    if (stamp['session_id'] != session_id or not _verification_target_is_fresh(conn, session_id)
+            or conn.execute('SELECT 1 FROM session_admissions WHERE target_session_id=? LIMIT 1',
+                            (session_id,)).fetchone() is not None):
+        raise AuthorityRefusal('session_not_fresh')
+
+
+def reserve_provider_verification(holder, *, epoch: int, admission_id: str, generation: int) -> None:
+    """A crash after this write may have sent the request; the case can never send again."""
+    def write(conn):
+        _epoch(conn, epoch)
+        row = _admission(conn, admission_id)
+        target = row['target_session_id']
+        session = _session(conn, target)
+        stamp = json.loads(row['payload_json']).get(VERIFICATION_MARKER)
+        if (stamp is None or stamp['session_id'] != target or row['status'] != 'started'
+                or row['owner_epoch'] != epoch or row['generation'] != generation
+                or session['runtime_generation'] != generation or not _verification_target_is_fresh(conn, target)):
+            raise AuthorityRefusal('stale_generation')
+        spent = conn.execute('UPDATE state_meta SET value=? WHERE key=? AND value=?',
+                             ('spent:' + admission_id, _verification_key(stamp), admission_id))
+        if not spent.rowcount:
+            raise AuthorityRefusal('admission_conflict', **ADMITTED_REQUEST_CONFLICT)
+    holder._execute_write(write)
 
 
 def get_session_admission(holder, *, admission_id: str) -> dict | None:
@@ -233,7 +279,9 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
                 or session['runtime_generation'] != generation):
             raise AuthorityRefusal('stale_generation')
         _retire_admission_workers(conn, row, epoch)
-        if boundary is not None:
+        if isinstance(boundary, VerificationExchange):
+            append_verification_exchange(holder, conn, row, boundary.reply)
+        elif boundary is not None:
             close_discarded_turn(holder, conn, row, boundary.notice, replace_after=boundary.replace_after,
                                  display_metadata=boundary.display_metadata)
         if result is not None:

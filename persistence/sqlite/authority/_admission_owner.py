@@ -152,6 +152,26 @@ def _hosted_authorize_write(conn, epoch, guard):
         raise AuthorityRefusal('permission_denied')
 
 
+def append_verification_exchange(holder, conn, row, reply):
+    from session_rules.provider_verification import VERIFICATION_MARKER
+    from session_rules.turns import FAILED_TURN_DISPLAY_KIND
+    from ..conversation._store.messages import _append_messages_in_transaction
+    from ._admission_store import _verification_target_is_fresh
+
+    payload = json.loads(row['payload_json'])
+    target = row['target_session_id']
+    if (VERIFICATION_MARKER not in payload or payload[VERIFICATION_MARKER]['session_id'] != target
+            or not _verification_target_is_fresh(conn, target)):
+        raise AuthorityRefusal('session_not_fresh')
+    assistant = {'role': 'assistant', 'content': reply}
+    if reply is None:
+        assistant.update(content='Provider verification did not return a verified reply.',
+                         display_kind=FAILED_TURN_DISPLAY_KIND)
+    _append_messages_in_transaction(holder, conn, target, [
+        {'role': 'user', 'content': payload['text']}, assistant,
+    ])
+
+
 def close_discarded_turn(holder, conn, row, notice=None, *, replace_after=None, display_metadata=None):
     """Close a discarded ``unknown`` turn the way a failed turn is closed, on the resolution's
     own transaction.

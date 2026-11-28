@@ -78,7 +78,8 @@ def finish_result(store, *, epoch, row, response, outcome, result=None, prepared
     `transfers` are the queued steers handed to this claim; they settle in the same write.
     """
     from gateway.session_authority import admission_row
-    from persistence.authority.admissions import TurnBoundary
+    from persistence.authority.admissions import TurnBoundary, VerificationExchange
+    from session_rules.provider_verification import VERIFICATION_MARKER
     current = store.admissions.settled_result(admission_id=row['admission_id'], epoch=epoch,
                                               generation=row['generation'])
     if current.result is not None:
@@ -97,6 +98,8 @@ def finish_result(store, *, epoch, row, response, outcome, result=None, prepared
         notice, display_metadata = refusal
     boundary = None if notice is None else TurnBoundary(
         notice=notice, replace_after=row.get('transcript_mark'), display_metadata=display_metadata)
+    if VERIFICATION_MARKER in row['payload']:
+        boundary = VerificationExchange(reply=response)
     settled = store.admissions.settle(epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
                                       outcome=outcome, result=stored, transfers=transfers, boundary=boundary)
     return admission_row(settled), response

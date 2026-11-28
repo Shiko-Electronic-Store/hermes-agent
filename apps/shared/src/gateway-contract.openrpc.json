@@ -11784,8 +11784,29 @@
             "type": "string"
           },
           "text": {
-            "title": "Text",
-            "type": "string"
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Text"
+          },
+          "purpose": {
+            "anyOf": [
+              {
+                "const": "provider_verification",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Purpose"
           },
           "submission_id": {
             "anyOf": [
@@ -11941,8 +11962,7 @@
           }
         },
         "required": [
-          "session_id",
-          "text"
+          "session_id"
         ],
         "title": "CanonicalSubmitParams",
         "type": "object"
