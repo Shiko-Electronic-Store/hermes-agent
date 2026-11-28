@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """Pick the Python test files to run for a change (Forgejo workflow `python-tests`).
 
-Reads changed paths (`git diff --name-only`) and prints one pytest target per line. Only the standard library.
+Reads the changed paths (`git diff --name-only -z`) and prints one pytest target per line. Standard library only.
 
-Rules, in order:
-  * a changed `tests/**/test_*.py` runs itself; any other changed file under `tests/` (a helper, a conftest,
-    a fixture) runs the nearest enclosing directory that has tests (never the whole `tests/` tree);
+Rules:
+  * a changed `tests/**/test_*.py` runs itself; any other changed file under `tests/` (helper, conftest, fixture,
+    data) runs the nearest enclosing directory that has tests, never the whole `tests/` tree;
   * a changed non-test module `a/b/m.py` runs every `tests/**/test_m*.py` ("the module's tests");
-  * `tests/acceptance/` is added when the change touches it or a module it exercises (ACCEPTANCE_TRIGGERS);
-  * a change that touches this workflow, the PM toolchain, the dependency locks or test configuration, a helper
-    directly under `tests/`, a deleted Python file, or Python that maps to no test, adds the bounded CORE_TESTS set;
-  * a changed non-Python file under `tests/` (fixture, data) runs the nearest enclosing directory that has tests, else the core set;
-  * a Python module with no test file of its own (an acceptance-triggering one counts as covered only when
-    `tests/acceptance` has test files) and any other non-Python file outside the known no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES) also fall
-    back to the core set; only documentation, web/UI, assets and the upstream CI files select nothing.
+  * `tests/acceptance/` is added when the change touches it or a module it exercises (ACCEPTANCE_TRIGGERS) and it
+    has test files;
+  * every change that selects any test also runs the bounded CORE_TESTS set, a floor that does not depend on the
+    narrower mapping. These select the core set alone: this workflow, the PM toolchain, the dependency locks, test
+    configuration, a helper directly under `tests/`, a deleted Python file, a Python module with no test file of
+    its own, and any other non-Python file outside the no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES);
+  * documentation, web/UI, assets and the upstream (GitHub) CI files select nothing.
 Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, no base commit to
-diff against, or a core fallback set that no longer resolves fails the job (exit 1) instead of quietly testing less. Stdout is the target list; reasons go to stderr.
+diff against, or a core set that no longer resolves fails the job (exit 1) instead of quietly testing less.
+Stdout is the target list; the reasons go to stderr.
 """
 from __future__ import annotations
 
@@ -131,7 +132,7 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
         if not found and not (path.startswith(ACCEPTANCE_TRIGGERS) and acceptance_runnable):
             python_unmapped = True
             reasons.append(f"{path}: no matching test file -> core set")
-    if broad or python_unmapped:
+    if broad or python_unmapped or targets:  # any change that runs tests also runs the cheap core set
         missing = [core for core in CORE_TESTS if not (root / core).exists()]
         if missing:  # checked on its own: other selected tests must not hide a fallback that no longer resolves
             raise NoRunnableTests(f"the core fallback set is missing {', '.join(missing)}; update CORE_TESTS")
