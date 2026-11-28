@@ -147,10 +147,14 @@ _DISTRO_WAL_RESET_FIXES: dict[tuple[int, int, int], tuple[str, str]] = {
 _DPKG_QUERY = "/usr/bin/dpkg-query"
 _DPKG = "/usr/bin/dpkg"
 _PROC_SELF_MAPS = "/proc/self/maps"
+_IS_LINUX = sys.platform.startswith("linux")
 
 
 def _run_dpkg(argv: list[str]) -> Optional["subprocess.CompletedProcess[str]"]:
-    """Run one dpkg command with a clean locale and a short timeout; None when it cannot run."""
+    """Run one dpkg command with a clean locale and a short timeout; None when it cannot run.
+
+    Runs at most three times per process (the result is cached), each bounded by 5 s, so a stalled dpkg database
+    delays the first open by a bounded amount and then falls back to the conservative answer."""
     try:
         return subprocess.run(argv, capture_output=True, text=True, timeout=5, check=False,
                               env={"LC_ALL": "C", "PATH": "/usr/bin:/bin"})
@@ -185,7 +189,7 @@ def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> 
     """True only when every libsqlite3 this process has mapped is the system package, owned by dpkg, and that
     package is at or above the first version known to carry the WAL-reset backport for this upstream version.
     Anything unknown answers False (the warning and the safe WAL fallback stay on)."""
-    if not sys.platform.startswith("linux") or version not in _DISTRO_WAL_RESET_FIXES:
+    if not _IS_LINUX or version not in _DISTRO_WAL_RESET_FIXES:
         return False
     package, fixed_version = _DISTRO_WAL_RESET_FIXES[version]
     paths = _mapped_libsqlite3_paths()

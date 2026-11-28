@@ -53,7 +53,7 @@ class FakeDpkg:
 
 @pytest.fixture
 def linux_system_sqlite(monkeypatch):
-    monkeypatch.setattr(sqlite_support.sys, "platform", "linux")
+    monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
     monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: [LIB])
 
 
@@ -101,14 +101,14 @@ def test_unrunnable_dpkg_stays_vulnerable(linux_system_sqlite, monkeypatch):
 @pytest.mark.parametrize("paths", [[], None])
 def test_no_known_system_library_stays_vulnerable(monkeypatch, paths):
     """Bundled/static SQLite (``[]``) or a library replaced after loading (``None``): the package says nothing."""
-    monkeypatch.setattr(sqlite_support.sys, "platform", "linux")
+    monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
     monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: paths)
     monkeypatch.setattr(sqlite_support, "_run_dpkg", lambda argv: pytest.fail("dpkg must not be asked"))
     assert sqlite_support._distro_backport_fixes_wal_reset_uncached(V) is False
 
 
 def test_every_mapped_library_must_be_the_fixed_package(monkeypatch):
-    monkeypatch.setattr(sqlite_support.sys, "platform", "linux")
+    monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
     monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: [LIB, "/opt/app/libsqlite3.so.0"])
     fake = FakeDpkg()
     real = fake.__call__
@@ -124,9 +124,9 @@ def test_every_mapped_library_must_be_the_fixed_package(monkeypatch):
 def test_non_linux_and_unlisted_versions_never_consult_dpkg(monkeypatch):
     monkeypatch.setattr(sqlite_support, "_run_dpkg", lambda argv: pytest.fail("dpkg must not be asked"))
     monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: [LIB])
-    monkeypatch.setattr(sqlite_support.sys, "platform", "darwin")
+    monkeypatch.setattr(sqlite_support, "_IS_LINUX", False)
     assert sqlite_support._distro_backport_fixes_wal_reset_uncached(V) is False
-    monkeypatch.setattr(sqlite_support.sys, "platform", "linux")
+    monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
     assert sqlite_support._distro_backport_fixes_wal_reset_uncached((3, 45, 1)) is False
 
 
@@ -179,5 +179,29 @@ def test_public_check_skips_dpkg_when_upstream_already_fixed(monkeypatch):
 
 
 def test_real_host_probe_never_raises():
-    assert isinstance(sqlite_support._distro_backport_fixes_wal_reset_uncached((9, 9, 9)), bool)
+    """Runs the real maps + dpkg path on whatever host this is (listed version), and an unlisted version."""
+    assert isinstance(sqlite_support._distro_backport_fixes_wal_reset_uncached(V), bool)
     assert sqlite_support._distro_backport_fixes_wal_reset_uncached((9, 9, 9)) is False
+
+
+def test_probe_runs_once_per_process(linux_system_sqlite, monkeypatch):
+    fake = FakeDpkg()
+    monkeypatch.setattr(sqlite_support, "_run_dpkg", fake)
+    assert [sqlite_support._distro_backport_fixes_wal_reset(V) for _ in range(5)] == [True] * 5
+    assert len(fake.calls) == 3  # -S, -W, --compare-versions: once, then cached
+
+
+def test_duplicate_ownership_lines_for_the_same_package_are_fine(linux_system_sqlite, monkeypatch):
+    def owner(argv):
+        if argv[1] == "-S":
+            return _cp(0, f"libsqlite3-0:amd64: {argv[2]}\nlibsqlite3-0:amd64: {argv[2]}\n")
+        return FakeDpkg()(argv)
+    assert _fixed(monkeypatch, owner) is True
+
+
+def test_a_diversion_line_naming_another_owner_stays_vulnerable(linux_system_sqlite, monkeypatch):
+    def owner(argv):
+        if argv[1] == "-S":
+            return _cp(0, f"diversion by libsqlite3-fake from: {argv[2]}\nlibsqlite3-0:amd64: {argv[2]}\n")
+        return FakeDpkg()(argv)
+    assert _fixed(monkeypatch, owner) is False
