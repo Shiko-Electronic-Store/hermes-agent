@@ -21,10 +21,10 @@ from fastapi import Request
 from fastapi.responses import JSONResponse, RedirectResponse, Response
 from starlette.concurrency import run_in_threadpool
 
-from hermes_cli import webapp_sign_in
+from hermes_cli import browser_credential, webapp_sign_in
 from hermes_cli.dashboard_auth import list_interactive_providers, list_session_providers
 from hermes_cli.dashboard_auth.audit import AuditEvent, audit_log
-from hermes_cli.dashboard_auth.base import ProviderError
+from hermes_cli.dashboard_auth.base import ProviderError, Session
 from hermes_cli.dashboard_auth.cookies import (
     clear_session_cookies, clear_sso_attempt_cookie, detect_https, read_session_cookies,
     read_session_provider, read_sso_attempt_cookie, set_session_cookies,
@@ -38,6 +38,28 @@ from hermes_cli.dashboard_auth.request_utils import (
     scan_session_providers, unreachable_response)
 
 _log = logging.getLogger(__name__)
+_COOKIE_OPERATOR_PROOF = object()
+
+
+def _set_verified_cookie_session(request: Request, session: object) -> None:
+    request.state.session = session
+    generation = webapp_sign_in.sign_in_of(request)
+    if (isinstance(session, Session) and generation and webapp_sign_in.applies(request)
+            and session.provider != "session-token"):
+        request.state._kanban_cookie_proof = (_COOKIE_OPERATOR_PROOF, session, generation)
+
+
+def _has_operator_cookie_proof(request: Request) -> bool:
+    proof = getattr(request.state, "_kanban_cookie_proof", None)
+    return bool(
+        isinstance(proof, tuple) and len(proof) == 3
+        and proof[0] is _COOKIE_OPERATOR_PROOF
+        and proof[1] is getattr(request.state, "session", None)
+        and webapp_sign_in.applies(request)
+        and request.headers.get("origin")
+        and cookie_origin_is_allowed(request)
+        and browser_credential.current_if(proof[2]) is not None
+    )
 
 # Prefix-matched bypass list: auth bootstrap routes and static asset mounts. ``/assets/`` with
 # the trailing slash matches ``/assets/foo.css`` but not ``/assetsleak``.
@@ -223,7 +245,7 @@ async def _serve_refreshed(request: Request, call_next, new_session, provider: s
     """Serve the request under a just-rotated session and write the rotated cookies back. Writing
     the ROTATED RT is mandatory: Portal runs reuse detection, so replaying the stale RT would
     revoke the session."""
-    request.state.session = new_session
+    _set_verified_cookie_session(request, new_session)
     response = await call_next(request)
     set_session_cookies(
         response, access_token=new_session.access_token, refresh_token=new_session.refresh_token,
@@ -351,7 +373,7 @@ async def gated_auth_middleware(
             return _session_expired_response(request)
         return await _serve_refreshed(request, call_next, *refreshed)
 
-    request.state.session = session
+    _set_verified_cookie_session(request, session)
     response = await call_next(request)
     if not provider_hint and session.provider:
         set_session_provider_cookie(

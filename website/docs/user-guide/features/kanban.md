@@ -287,6 +287,32 @@ sandbox so the absolute paths in the worker context are reachable.
 :::
 
 
+## Dormant effect ledger and operator pause controls
+
+`kanban.effect_ledger_enabled` and `kanban.operator_pause_immediate_stop` both
+default to `false`. These keys are read from the shared Kanban home, not from
+the current worker profile. Do not enable them as part of a normal update.
+
+The dormant ledger provides a guarded execution boundary for trusted Core
+adapters. It does not intercept terminal, arbitrary tools, or provider traffic.
+Its separate `core_authority/effects.db` belongs to the shared Kanban home and
+is not part of board import/export. An unresolved non-idempotent action stays
+blocked for an operator; changing workers, models or unblocking does not reset
+its effect record. Runtime opening does not create a missing ledger; first
+bootstrap and recovery of history are separate controlled operations. Reusing a
+confirmed result requires the original provider namespace. The hash chain detects
+changes within observed history, not adversarial tail truncation without an
+independently anchored head. A separate serving principal and storage isolation
+are required before production use.
+
+With the pause control enabled on a supported Linux host, a standalone task
+block from the signed-in gateway Webapp attempts to terminate the exact
+fingerprinted worker immediately and keeps the task blocked until explicit
+unblock. The request must use the same-origin browser sign-in; CLI, bulk and
+ordinary self-blocks retain their existing behavior. If termination is
+unavailable, the durable block still denies new ledger admission; an already
+admitted provider call cannot be unsent.
+
 ## Quick start
 
 The commands below are **you** (the human) setting up the board and creating tasks. Once a task is assigned, the dispatcher spawns the assigned profile as a worker, and from there **the model drives the task through `kanban_*` tool calls, not CLI commands** — see [How workers interact with the board](#how-workers-interact-with-the-board).
