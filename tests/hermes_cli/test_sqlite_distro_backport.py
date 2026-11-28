@@ -59,6 +59,7 @@ def linux_system_sqlite(monkeypatch):
     monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
     monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: [LIB])
     monkeypatch.setattr(sqlite_support, "_python_sqlite_uses_shared_libsqlite3", lambda: True)
+    monkeypatch.setattr(sqlite_support, "_sqlite3_provider_path", lambda: LIB)
 
 
 def _fixed(monkeypatch, fake):
@@ -93,6 +94,8 @@ def test_real_dpkg_orders_ubuntu_revisions_numerically():
     FakeDpkg(status="deinstall ok config-files"),          # removed, config left behind
     FakeDpkg(version="3.47.0-1"),                          # a different upstream than the running 3.46.1
     FakeDpkg(version="3.46.10-1"),                         # prefix trap: 3.46.10 is not 3.46.1
+    FakeDpkg(version="3.46.1-10"),                         # another packaging branch that merely sorts higher
+    FakeDpkg(version="3.46.1-7+deb13u2", ge=True),         # Debian build; dpkg ordering must not vouch for it
 ])
 def test_odd_dpkg_state_stays_vulnerable(linux_system_sqlite, monkeypatch, fake):
     assert _fixed(monkeypatch, fake) is False
@@ -113,6 +116,8 @@ def test_no_known_system_library_stays_vulnerable(monkeypatch, paths):
 
 def test_every_mapped_library_must_be_the_fixed_package(monkeypatch):
     monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
+    monkeypatch.setattr(sqlite_support, "_python_sqlite_uses_shared_libsqlite3", lambda: True)
+    monkeypatch.setattr(sqlite_support, "_sqlite3_provider_path", lambda: LIB)
     monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: [LIB, "/opt/app/libsqlite3.so.0"])
     fake = FakeDpkg()
     real = fake.__call__
@@ -215,6 +220,7 @@ def test_library_replaced_between_maps_read_and_package_query_stays_vulnerable(m
     """An upgrade that finishes after the first maps read makes the new package describe a library never loaded."""
     monkeypatch.setattr(sqlite_support, "_IS_LINUX", True)
     monkeypatch.setattr(sqlite_support, "_python_sqlite_uses_shared_libsqlite3", lambda: True)
+    monkeypatch.setattr(sqlite_support, "_sqlite3_provider_path", lambda: LIB)
     reads = iter([[LIB], None])  # second read sees the mapping marked (deleted)
     monkeypatch.setattr(sqlite_support, "_mapped_libsqlite3_paths", lambda: next(reads))
     assert _fixed(monkeypatch, FakeDpkg()) is False
@@ -309,3 +315,17 @@ def test_elf_parser_swallows_overflowing_offsets(tmp_path: Path):
     hostile = tmp_path / "hostile.so"
     hostile.write_bytes(bytes(blob))
     assert sqlite_support._elf_needed_libraries(str(hostile)) is None
+
+
+@pytest.mark.parametrize("provider", [None, "/opt/sqlite/oldsqlite.so", "/usr/lib/x86_64-linux-gnu/libsqlite3.so.0.9.9"])
+def test_the_sqlite_that_underscore_sqlite3_binds_must_be_a_verified_system_library(linux_system_sqlite, monkeypatch,
+                                                                                    provider):
+    """A vulnerable copy under another file name (e.g. behind a libsqlite3.so.0 symlink) escapes the mapped-name
+    filter; the provider ``_sqlite3`` really binds must itself be one of the dpkg-verified libraries."""
+    monkeypatch.setattr(sqlite_support, "_sqlite3_provider_path", lambda: provider)
+    assert _fixed(monkeypatch, FakeDpkg()) is False
+
+
+def test_provider_path_on_this_host_is_a_real_file_or_none():
+    path = sqlite_support._sqlite3_provider_path()
+    assert path is None or os.path.isabs(path)

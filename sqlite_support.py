@@ -6,6 +6,7 @@ Opening a connection with the journal-mode policy (WAL, its DELETE fallbacks and
 from __future__ import annotations
 
 import contextlib
+import ctypes
 import functools
 import logging
 import os
@@ -139,11 +140,13 @@ def _apply_wal_companions(conn: sqlite3.Connection) -> None:
 
 
 # Distribution builds that carry the WAL-reset fix as a backport under the OLD upstream version number, so the
-# version-range test cannot see them. upstream SQLite version -> (dpkg package, first fixed package version).
-# Add a row only after the distro changelog names the fix. Ubuntu 26.04 "resolute": 3.46.1-9ubuntu0.4,
-# "Fix WAL-Reset corruption race" (LP: #2171337).
-_DISTRO_WAL_RESET_FIXES: dict[tuple[int, int, int], tuple[str, str]] = {
-    (3, 46, 1): ("libsqlite3-0", "3.46.1-9ubuntu0.4"),
+# version-range test cannot see them. upstream SQLite version -> (dpkg package, first fixed package version,
+# packaging-branch prefix the installed version must start with). The prefix keeps dpkg's cross-branch ordering from
+# vouching for a same-upstream build of another distribution (a Debian "3.46.1-10" sorts above "3.46.1-9ubuntu0.4"
+# but never took the Ubuntu patch). Add a row only after the distro changelog names the fix.
+# Ubuntu 26.04 "resolute": 3.46.1-9ubuntu0.4, "Fix WAL-Reset corruption race" (LP: #2171337).
+_DISTRO_WAL_RESET_FIXES: dict[tuple[int, int, int], tuple[str, str, str]] = {
+    (3, 46, 1): ("libsqlite3-0", "3.46.1-9ubuntu0.4", "3.46.1-9ubuntu"),
 }
 _DPKG_QUERY = "/usr/bin/dpkg-query"
 _DPKG = "/usr/bin/dpkg"
@@ -269,6 +272,34 @@ def _python_sqlite_uses_shared_libsqlite3() -> bool:
     return os.path.realpath(origin) in _mapped_object_paths()
 
 
+class _DlInfo(ctypes.Structure):
+    _fields_ = [("dli_fname", ctypes.c_char_p), ("dli_fbase", ctypes.c_void_p),
+                ("dli_sname", ctypes.c_char_p), ("dli_saddr", ctypes.c_void_p)]
+
+
+def _sqlite3_provider_path() -> Optional[str]:
+    """Real path of the shared object that provides ``sqlite3_libversion`` to Python's ``_sqlite3`` extension: the
+    symbol is resolved the way the dynamic loader scopes it for that extension (its own dependencies), then
+    ``dladdr`` names the file. This ties "which libsqlite3" to what ``_sqlite3`` really executes, whatever the
+    file is called or which other copies happen to be mapped. None when it cannot be established."""
+    try:
+        import importlib.util
+        spec = importlib.util.find_spec("_sqlite3")
+        origin = getattr(spec, "origin", None)
+        if not origin or not os.path.isabs(origin):
+            return None
+        address = ctypes.cast(getattr(ctypes.CDLL(origin), "sqlite3_libversion"), ctypes.c_void_p).value
+        dladdr = ctypes.CDLL(None).dladdr
+        dladdr.argtypes = [ctypes.c_void_p, ctypes.POINTER(_DlInfo)]
+        dladdr.restype = ctypes.c_int
+        info = _DlInfo()
+        if not address or not dladdr(address, ctypes.byref(info)) or not info.dli_fname:
+            return None
+        return os.path.realpath(os.fsdecode(info.dli_fname))
+    except (ImportError, OSError, AttributeError, ValueError, TypeError):
+        return None
+
+
 def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> bool:
     """True only when Python's ``_sqlite3`` is dynamically linked to libsqlite3, every libsqlite3 this process has
     mapped is the system package, owned by dpkg, and that package is at or above the first version known to carry
@@ -276,10 +307,13 @@ def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> 
     Anything unknown answers False (the warning and the safe WAL fallback stay on)."""
     if not _IS_LINUX or version not in _DISTRO_WAL_RESET_FIXES:
         return False
-    package, fixed_version = _DISTRO_WAL_RESET_FIXES[version]
+    package, fixed_version, branch_prefix = _DISTRO_WAL_RESET_FIXES[version]
     paths = _mapped_libsqlite3_paths()
     if not paths or not _python_sqlite_uses_shared_libsqlite3():
         return False
+    provider = _sqlite3_provider_path()
+    if provider is None or provider not in {os.path.realpath(path) for path in paths}:
+        return False  # the SQLite that _sqlite3 binds is not (only) a mapped system libsqlite3
     for path in paths:
         owner = _run_dpkg([_DPKG_QUERY, "-S", path])
         if owner is None or owner.returncode != 0:
@@ -291,7 +325,7 @@ def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> 
     if installed is None or installed.returncode != 0:
         return False
     status, _, installed_version = installed.stdout.strip().partition("|")
-    if not status.endswith(" installed") or not installed_version.startswith("%d.%d.%d-" % version):
+    if not status.endswith(" installed") or not installed_version.startswith(branch_prefix):
         return False
     compared = _run_dpkg([_DPKG, "--compare-versions", installed_version, "ge", fixed_version])
     if compared is None or compared.returncode != 0:
