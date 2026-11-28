@@ -29,7 +29,7 @@ import uuid
 from dataclasses import dataclass
 from typing import NoReturn, Optional, Protocol
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class RegistrarDeny(Exception):
@@ -150,8 +150,7 @@ class DecisionVerifier(Protocol):
 class RevocationVerifier(Protocol):
     """Resolves an opaque REVOCATION-decision reference to verified revocation facts that
     name the target receipt. Production default denies."""
-    def verify_revocation(self, reference: str, receipt_id: str,
-                          expected: Scope) -> VerifiedRevocation: ...
+    def verify_revocation(self, reference: str, expected: Scope) -> VerifiedRevocation: ...
 
 
 class CardResolver(Protocol):
@@ -196,8 +195,7 @@ class DenyVerifier:
 
 
 class DenyRevocationVerifier:
-    def verify_revocation(self, reference: str, receipt_id: str,
-                          expected: Scope) -> VerifiedRevocation:
+    def verify_revocation(self, reference: str, expected: Scope) -> VerifiedRevocation:
         _deny(403, "revocation_verifier_unavailable")
 
 
@@ -223,10 +221,17 @@ _RECEIPT_FIELDS = (
 )
 
 
-def _canonical_binding(row: dict) -> str:
-    """The entire immutable binding, canonically serialized for replay comparison."""
-    return json.dumps({k: row[k] for k in _RECEIPT_FIELDS if k not in
-                       ("receipt_id", "created_at")}, sort_keys=True, separators=(",", ":"))
+_SCOPE_FIELDS = ("tenant", "profile", "board", "card_id", "case_action", "card_revision")
+_EVIDENCE_FIELDS = ("verbatim_digest", "evidence_ref", "evidence_digest", "verified_at", "expires_at")
+_APPROVAL_BINDING = ("decision_issuer", "decision_id", "original_actor", *_SCOPE_FIELDS, *_EVIDENCE_FIELDS)
+_REVOCATION_BINDING = ("rev_issuer", "rev_decision_id", "receipt_id", *_SCOPE_FIELDS, *_EVIDENCE_FIELDS)
+_REVOCATION_FIELDS = ("revocation_row_id", *_REVOCATION_BINDING, "reg_issuer", "reg_provider",
+                      "reg_user_id", "created_at")
+
+
+def _canonical_binding(row: dict, fields: tuple[str, ...]) -> str:
+    """Verified identity only: audit actor, creation time and schema are not replay keys."""
+    return json.dumps({k: row[k] for k in fields}, sort_keys=True, separators=(",", ":"), allow_nan=False)
 
 
 class ReceiptRepository:
@@ -240,18 +245,21 @@ class ReceiptRepository:
 
     def __init__(self, path: str):
         self._lock = threading.Lock()
-        self._conn = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
         try:
-            self._conn.execute("PRAGMA journal_mode=WAL")
+            self._conn = sqlite3.connect(path, timeout=5, check_same_thread=False, isolation_level=None)
+        except sqlite3.Error:
+            _deny(503, "storage_unavailable")
+        try:
             self._conn.execute("PRAGMA foreign_keys=ON")
             self._init_schema()
+        except sqlite3.Error:
+            self._conn.close()
+            _deny(503, "storage_unavailable")
         except Exception:
             self._conn.close()  # do not leak the connection if schema init denies
             raise
 
-    def _init_schema(self):
-        self._conn.executescript(
-            """
+    _SCHEMA = """
             CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS receipts (
                 receipt_id TEXT PRIMARY KEY,
@@ -293,17 +301,45 @@ class ReceiptRepository:
                 case_action TEXT NOT NULL,
                 card_revision TEXT NOT NULL,
                 created_at REAL NOT NULL,
+                verbatim_digest TEXT NOT NULL,
+                evidence_ref TEXT NOT NULL,
+                evidence_digest TEXT NOT NULL,
+                verified_at REAL NOT NULL,
+                expires_at REAL NOT NULL,
+                binding TEXT NOT NULL,
                 UNIQUE (rev_issuer, rev_decision_id)
             );
+            CREATE INDEX revocations_receipt_id ON revocations(receipt_id);
             """
-        )
-        cur = self._conn.execute("SELECT v FROM meta WHERE k='schema_version'")
-        row = cur.fetchone()
-        if row is None:
-            self._conn.execute("INSERT INTO meta(k,v) VALUES('schema_version',?)",
-                               (str(SCHEMA_VERSION),))
-        elif int(row[0]) != SCHEMA_VERSION:
-            _deny(503, "unsupported_schema")
+
+    @staticmethod
+    def _schema_objects(conn):
+        return conn.execute("SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY name").fetchall()
+
+    def _init_schema(self):
+        # Compare SQLite's normalized DDL, including constraints and the secondary index.
+        expected = sqlite3.connect(":memory:")
+        try:
+            expected.executescript(self._SCHEMA)
+            required = self._schema_objects(expected)
+        finally:
+            expected.close()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            actual = self._schema_objects(self._conn)
+            if not actual and self._conn.execute("PRAGMA user_version").fetchone() == (0,):
+                for statement in self._SCHEMA.split(";"):
+                    if statement.strip():
+                        self._conn.execute(statement)
+                self._conn.execute("INSERT INTO meta(k,v) VALUES('schema_version',?)", (str(SCHEMA_VERSION),))
+            elif actual != required or self._conn.execute(
+                "SELECT v FROM meta WHERE k='schema_version'"
+            ).fetchone() != (str(SCHEMA_VERSION),):
+                _deny(503, "unsupported_schema")
+            self._conn.execute("COMMIT")
+        except Exception:
+            self._safe_rollback()
+            raise
 
     def close(self):
         with self._lock:
@@ -321,16 +357,20 @@ class ReceiptRepository:
         UNIQUE(decision_issuer, decision_id) is the serialization primitive: a concurrent
         identical retry replays the original; a different binding for the same key conflicts.
         """
-        binding = _canonical_binding(row)
+        binding = _canonical_binding(row, _APPROVAL_BINDING)
         with self._lock:
             try:
                 self._conn.execute("BEGIN IMMEDIATE")
             except sqlite3.Error:
                 _deny(503, "storage_unavailable")
             try:
+                key = (row["decision_issuer"], row["decision_id"])
+                if self._conn.execute("SELECT 1 FROM revocations WHERE rev_issuer=? AND rev_decision_id=?",
+                                      key).fetchone() is not None:
+                    self._conn.execute("COMMIT")
+                    return row["receipt_id"], False, False
                 cur = self._conn.execute(
-                    "SELECT receipt_id, binding FROM receipts WHERE decision_issuer=? AND decision_id=?",
-                    (row["decision_issuer"], row["decision_id"]))
+                    "SELECT receipt_id, binding FROM receipts WHERE decision_issuer=? AND decision_id=?", key)
                 existing = cur.fetchone()
                 if existing is not None:
                     receipt_id, stored_binding = existing
@@ -350,11 +390,16 @@ class ReceiptRepository:
                 self._safe_rollback()
                 raise
 
-    def get(self, receipt_id: str) -> Optional[dict]:
+    def get(self, receipt_id: str, *, scope: Scope | None = None) -> Optional[dict]:
+        predicate = "receipt_id=?"
+        params = (receipt_id,)
+        if scope is not None:
+            predicate += " AND " + " AND ".join(f"{name}=?" for name in _SCOPE_FIELDS)
+            params += scope.as_tuple()
         with self._lock:
             try:
                 cur = self._conn.execute(
-                    f"SELECT {','.join(_RECEIPT_FIELDS)} FROM receipts WHERE receipt_id=?", (receipt_id,))
+                    f"SELECT {','.join(_RECEIPT_FIELDS)} FROM receipts WHERE {predicate}", params)
                 r = cur.fetchone()
             except sqlite3.Error:
                 _deny(503, "storage_unavailable")
@@ -363,11 +408,10 @@ class ReceiptRepository:
             return dict(zip(_RECEIPT_FIELDS, r))
 
     def revoke(self, receipt_id: str, rev: dict) -> tuple:
-        """Append-only revocation. Returns (inserted, receipt_match).
+        """Append-only revocation. Returns (inserted, binding_match).
 
         UNIQUE(rev_issuer, rev_decision_id) binds one revocation decision to ONE receipt.
-        A duplicate key replays idempotently only when it names the SAME receipt; a different
-        receipt is a binding conflict (receipt_match=False), never a silent no-op success.
+        A duplicate key replays only when the target and all verified facts still match.
         """
         with self._lock:
             try:
@@ -376,12 +420,10 @@ class ReceiptRepository:
                 _deny(503, "storage_unavailable")
             try:
                 cur = self._conn.execute(
-                    "SELECT receipt_id FROM revocations WHERE rev_issuer=? AND rev_decision_id=?",
+                    "SELECT binding FROM revocations WHERE rev_issuer=? AND rev_decision_id=?",
                     (rev["rev_issuer"], rev["rev_decision_id"]))
                 existing = cur.fetchone()
-                if existing is not None:
-                    self._conn.execute("COMMIT")
-                    return False, existing[0] == receipt_id
+
                 # Defense-in-depth: a revocation key must also be disjoint from EVERY approval
                 # key in the receipts table, not just the target's, so the two decision key
                 # spaces can never overlap even if a service-layer check is bypassed.
@@ -391,15 +433,15 @@ class ReceiptRepository:
                 if clash is not None:
                     self._conn.execute("COMMIT")
                     return False, False
-                self._conn.execute(
-                    """INSERT INTO revocations(revocation_row_id,receipt_id,rev_issuer,
-                       rev_decision_id,reg_issuer,reg_provider,reg_user_id,
-                       tenant,profile,board,card_id,case_action,card_revision,created_at)
-                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (uuid.uuid4().hex, receipt_id, rev["rev_issuer"], rev["rev_decision_id"],
-                     rev["reg_issuer"], rev["reg_provider"], rev["reg_user_id"],
-                     rev["tenant"], rev["profile"], rev["board"], rev["card_id"],
-                     rev["case_action"], rev["card_revision"], rev["created_at"]))
+                row = {**rev, "receipt_id": receipt_id, "revocation_row_id": uuid.uuid4().hex}
+                binding = _canonical_binding(row, _REVOCATION_BINDING)
+                if existing is not None:
+                    self._conn.execute("COMMIT")
+                    return False, existing[0] == binding
+                columns = ",".join((*_REVOCATION_FIELDS, "binding"))
+                placeholders = ",".join("?" for _ in range(len(_REVOCATION_FIELDS) + 1))
+                self._conn.execute(f"INSERT INTO revocations({columns}) VALUES({placeholders})",
+                                   (*[row[k] for k in _REVOCATION_FIELDS], binding))
                 self._conn.execute("COMMIT")
                 return True, True
             except sqlite3.Error:
@@ -529,7 +571,7 @@ class DecisionReceiptService:
         # A revocation is a DISTINCT verified decision that NAMES this receipt. It is never
         # the approval being revoked, and any scope-entitled principal cannot revoke an
         # arbitrary receipt with an arbitrary verified decision.
-        vr = self._revocation_verifier.verify_revocation(reference, receipt_id, expected)
+        vr = self._revocation_verifier.verify_revocation(reference, expected)
         if not (vr.rev_issuer and vr.rev_decision_id and vr.target_receipt_id
                 and vr.verbatim_digest and vr.evidence_ref and vr.evidence_digest):
             _deny(403, "incomplete_verified_revocation")
@@ -546,7 +588,8 @@ class DecisionReceiptService:
                "reg_user_id": principal.user_id,
                "tenant": expected.tenant, "profile": expected.profile, "board": expected.board,
                "card_id": expected.card_id, "case_action": expected.case_action,
-               "card_revision": expected.card_revision, "created_at": now}
+               "card_revision": expected.card_revision, "created_at": now,
+               **{field: getattr(vr, field) for field in _EVIDENCE_FIELDS}}
         inserted, receipt_match = repo.revoke(receipt_id, rev)
         if not receipt_match:
             _deny(409, "revocation_binding_conflict")
@@ -562,12 +605,8 @@ class DecisionReceiptService:
         if not self._entitlement.entitled(reader_principal, expected):
             _deny(404, "not_found")
         repo = self._repo_or_deny()
-        stored = repo.get(receipt_id)
+        stored = repo.get(receipt_id, scope=expected)
         if stored is None:
-            _deny(404, "not_found")
-        stored_scope = Scope(stored["tenant"], stored["profile"], stored["board"],
-                             stored["card_id"], stored["case_action"], stored["card_revision"])
-        if stored_scope.as_tuple() != expected.as_tuple():
             _deny(404, "not_found")
         status = self._current_status(receipt_id, expected, reader_principal)
         return {"receipt_id": receipt_id, "status": status,

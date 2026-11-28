@@ -409,6 +409,7 @@ from hermes_cli.web_server_dashboard import (
     PluginApiWebSocketGate, _plugin_api_name, _plugin_api_request_refused,
 )
 from hermes_cli.web_server_plugin_profiles import forward_secondary_plugin_request, plugin_request_scope
+from hermes_cli.web_server_registrar_cache import RegistrarNoStoreMiddleware
 
 
 @app.middleware("http")
@@ -589,6 +590,8 @@ class _LocalOriginCORSMiddleware(CORSMiddleware):
 # Without this, an OPTIONS preflight from a cross-origin SPA hits the auth
 # middlewares before CORS can answer, producing 401 instead of 204 + headers.
 app.add_middleware(_LocalOriginCORSMiddleware, allow_methods=["*"], allow_headers=["*"])
+# Header-only wrapper; also covers early auth and CORS responses under the registrar path.
+app.add_middleware(RegistrarNoStoreMiddleware)
 
 
 # Authenticated-route self-test: one in-process request per minute against a

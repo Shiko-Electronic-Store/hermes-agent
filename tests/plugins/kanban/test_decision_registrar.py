@@ -84,13 +84,15 @@ class FakeCsrf:
 
 
 class FakeRevocationVerifier:
-    def verify_revocation(self, reference, receipt_id, expected):
+    target = ""
+
+    def verify_revocation(self, reference, expected):
         from gateway.decision_receipts import RegistrarDeny
         if reference != "rev-ref-1":
             raise RegistrarDeny(403, "revocation_verifier_unavailable")
         return VerifiedRevocation(
             rev_issuer="https://issuer.example", rev_decision_id="rev-dec-1",
-            target_receipt_id=receipt_id, tenant=TENANT, profile=PROFILE, board=BOARD,
+            target_receipt_id=self.target, tenant=TENANT, profile=PROFILE, board=BOARD,
             card_id=expected.card_id, case_action=expected.case_action,
             card_revision=expected.card_revision, verbatim_digest="d" * 64,
             evidence_ref="ev-r", evidence_digest="e" * 64,
@@ -204,8 +206,10 @@ def test_csrf_failure_route_403():
 
 
 def test_revocation_route():
-    client, _ = build_app()
+    client, service = build_app()
     rid = client.post("/decision-registrations", json=body()).json()["receipt_id"]
+    assert isinstance(service._revocation_verifier, FakeRevocationVerifier)
+    service._revocation_verifier.target = rid
     r = client.post(f"/decision-registrations/{rid}/revocations", json=body(reference="rev-ref-1"))
     assert r.status_code == 200, r.text
     assert r.json()["status"] == "revoked"
@@ -245,6 +249,9 @@ def test_enabled_validation_422_no_store():
 
 
 def test_uncaught_error_500_no_store():
+    import logging
+    from unittest.mock import patch
+
     class BoomService:
         def _require_enabled(self):
             pass
@@ -255,9 +262,106 @@ def test_uncaught_error_500_no_store():
     app = FastAPI()
     app.include_router(create_router(cast(DecisionReceiptService, BoomService())))
     client = TestClient(app, raise_server_exceptions=False)
-    r = client.get("/decision-registrations/x", params=qparams())
+    with patch.object(logging.Logger, "error", autospec=True) as log:
+        r = client.get("/decision-registrations/x", params=qparams())
+    assert log.call_count == 1
+    assert log.call_args.args[1:] == ("decision_registrar_internal_error",)
+    assert not log.call_args.kwargs
     assert r.status_code == 500
     assert r.headers.get("cache-control") == "no-store"
+
+
+def test_disabled_invalid_json_is_generic_no_store_404():
+    client, _ = build_app(enabled=False)
+    response = client.post("/decision-registrations", content=b"{",
+                           headers={"Content-Type": "application/json"})
+    assert response.status_code == 404
+    assert response.json() == client.get("/missing").json() == {"detail": "Not Found"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_dashboard_namespace_no_store_after_routing():
+    from starlette.responses import Response
+    from hermes_cli.web_server_registrar_cache import RegistrarNoStoreMiddleware
+
+    prefix = "/api/plugins/kanban"
+    app = FastAPI()
+    app.include_router(create_router(), prefix=prefix)
+
+    @app.get(prefix + "/decision-registrations/cached/probe")
+    def duplicate_headers():
+        response = Response("body", status_code=202)
+        response.raw_headers.extend([(b"cache-control", b"public"), (b"Cache-Control", b"max-age=5"),
+                                     (b"x-fixture", b"kept")])
+        return response
+
+    app.add_middleware(RegistrarNoStoreMiddleware)
+    client = TestClient(app, root_path="/mounted", follow_redirects=False)
+    base = "/mounted" + prefix + "/decision-registrations"
+    denied = client.delete(base)
+    assert denied.status_code == 405 and denied.headers["allow"] == "POST"
+    missing = client.get(base + "/x/unmatched")
+    assert missing.status_code == 404 and missing.json() == {"detail": "Not Found"}
+    assert denied.headers["cache-control"] == missing.headers["cache-control"] == "no-store"
+    redirected = client.post(base + "/")
+    assert redirected.status_code == 307 and redirected.headers["location"].endswith(base)
+    assert redirected.headers["cache-control"] == "no-store"
+    duplicate = client.get(base + "/cached/probe")
+    assert duplicate.status_code == 202 and duplicate.text == "body"
+    assert duplicate.headers.get_list("cache-control") == ["no-store"]
+    assert duplicate.headers["x-fixture"] == "kept"
+    assert "cache-control" not in client.get(base + "-other").headers
+    assert "cache-control" not in client.get(base.replace("/kanban/", "/adjacent/")).headers
+
+    _, service = build_app()
+    enabled = FastAPI()
+    enabled.include_router(create_router(service), prefix=prefix)
+    enabled.add_middleware(RegistrarNoStoreMiddleware)
+    invalid = TestClient(enabled, root_path="/mounted").post(base, json={})
+    assert invalid.status_code == 422 and invalid.headers["cache-control"] == "no-store"
+
+
+def test_real_dashboard_no_store_on_auth_denial_and_hot_mount_miss():
+    from hermes_cli import web_server as web
+    from hermes_cli import web_server_dashboard as dashboard
+    from unittest.mock import patch
+
+    client = TestClient(web.app)
+    path = "/api/plugins/kanban/decision-registrations/a/nonexistent/suffix"
+    denied = client.get(path)
+    assert denied.status_code == 401 and denied.headers["cache-control"] == "no-store"
+    with patch.object(web, "_plugin_api_request_refused", return_value=False), patch.object(
+        dashboard, "_try_hot_mount_plugin_api", return_value=False
+    ) as fallback:
+        missing = client.get(path, headers={web._SESSION_HEADER_NAME: web._SESSION_TOKEN})
+    fallback.assert_called_once_with("kanban")
+    assert missing.status_code == 404 and missing.json() == {"detail": "Not Found"}
+    assert missing.headers["cache-control"] == "no-store"
+
+
+def test_typed_storage_and_ordinary_denials_do_not_emit_error_log():
+    import logging
+    from unittest.mock import patch
+    from gateway.decision_receipts import RegistrarDeny
+
+    class TypedDenials:
+        def _require_enabled(self):
+            pass
+
+        def read(self, _state, *, receipt_id, expected):
+            if receipt_id == "down":
+                raise RegistrarDeny(503, "storage_unavailable")
+            raise RegistrarDeny(404, "not_found")
+
+    app = FastAPI()
+    app.include_router(create_router(cast(DecisionReceiptService, TypedDenials())))
+    client = TestClient(app)
+    with patch.object(logging.Logger, "error", autospec=True) as log:
+        unavailable = client.get("/decision-registrations/down", params=qparams())
+        absent = client.get("/decision-registrations/unknown", params=qparams())
+    assert unavailable.status_code == 503 and unavailable.json() == {"detail": "storage_unavailable"}
+    assert absent.status_code == 404
+    log.assert_not_called()
 
 
 if __name__ == "__main__":

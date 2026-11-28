@@ -17,7 +17,9 @@ separately-approved release prerequisites (trusted adapters + protected storage/
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, HTTPException, Request
+import logging
+
+from fastapi import APIRouter, HTTPException, Request
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -27,6 +29,8 @@ from pydantic import BaseModel
 from gateway.decision_receipts import (
     DecisionReceiptService, RegistrarDeny, Scope, disabled_service,
 )
+
+_log = logging.getLogger(__name__)
 
 
 class _ScopeBody(BaseModel):
@@ -58,11 +62,16 @@ class _NoStoreRoute(APIRoute):
     header inside the handler would miss them; this route wrapper covers all outcomes so a
     shared cache can never pin a denial or existence signal."""
 
+    def require_enabled(self):
+        raise NotImplementedError
+
     def get_route_handler(self):
         original = super().get_route_handler()
 
         async def handler(request: Request):
             try:
+                # FastAPI decodes JSON before running route dependencies.
+                self.require_enabled()
                 response = await original(request)
             except HTTPException as exc:
                 exc.headers = {**(exc.headers or {}), "Cache-Control": "no-store"}
@@ -72,6 +81,7 @@ class _NoStoreRoute(APIRoute):
                                     content={"detail": jsonable_encoder(exc.errors())},
                                     headers={"Cache-Control": "no-store"})
             except Exception:
+                _log.error("decision_registrar_internal_error")
                 return JSONResponse(status_code=500, content={"detail": "internal_error"},
                                     headers={"Cache-Control": "no-store"})
             response.headers["Cache-Control"] = "no-store"
@@ -82,16 +92,16 @@ class _NoStoreRoute(APIRoute):
 
 def create_router(service: DecisionReceiptService | None = None) -> APIRouter:
     # Default is DISABLED with deny adapters and no production storage (grants nothing).
-    service = service if service is not None else disabled_service()
-    router = APIRouter(route_class=_NoStoreRoute)
+    registrar = service if service is not None else disabled_service()
 
-    def _enabled():
-        # Runs as a dependency BEFORE FastAPI validates the body/query, so a disabled
-        # registrar returns a uniform 404 even for a malformed request (no 422 existence leak).
-        try:
-            service._require_enabled()
-        except RegistrarDeny as exc:
-            raise HTTPException(status_code=exc.status, detail=exc.code)
+    class RegistrarRoute(_NoStoreRoute):
+        def require_enabled(self):
+            try:
+                registrar._require_enabled()
+            except RegistrarDeny as exc:
+                raise HTTPException(status_code=exc.status, detail="Not Found" if exc.status == 404 else exc.code)
+
+    router = APIRouter(route_class=RegistrarRoute)
 
     def _guard(fn):
         try:
@@ -99,18 +109,18 @@ def create_router(service: DecisionReceiptService | None = None) -> APIRouter:
         except RegistrarDeny as exc:
             raise HTTPException(status_code=exc.status, detail=exc.code)
 
-    @router.post("/decision-registrations", dependencies=[Depends(_enabled)])
+    @router.post("/decision-registrations")
     def register(body: RegisterBody, request: Request):
         scope = _scope(body)
-        return _guard(lambda: service.register(request.state, reference=body.reference, scope=scope))
+        return _guard(lambda: registrar.register(request.state, reference=body.reference, scope=scope))
 
-    @router.post("/decision-registrations/{receipt_id}/revocations", dependencies=[Depends(_enabled)])
+    @router.post("/decision-registrations/{receipt_id}/revocations")
     def revoke(receipt_id: str, body: RevokeBody, request: Request):
         scope = _scope(body)
-        return _guard(lambda: service.revoke(request.state, receipt_id=receipt_id,
+        return _guard(lambda: registrar.revoke(request.state, receipt_id=receipt_id,
                                              reference=body.reference, expected=scope))
 
-    @router.get("/decision-registrations/{receipt_id}", dependencies=[Depends(_enabled)])
+    @router.get("/decision-registrations/{receipt_id}")
     def read(receipt_id: str, request: Request,
              tenant: str, profile: str, board: str, card_id: str,
              case_action: str, card_revision: str):
@@ -118,6 +128,6 @@ def create_router(service: DecisionReceiptService | None = None) -> APIRouter:
         # entitlement-checked server-side. Mismatch/missing returns a uniform 404. no-store
         # on every outcome (incl. errors) is applied by _NoStoreRoute.
         scope = Scope(tenant, profile, board, card_id, case_action, card_revision)
-        return _guard(lambda: service.read(request.state, receipt_id=receipt_id, expected=scope))
+        return _guard(lambda: registrar.read(request.state, receipt_id=receipt_id, expected=scope))
 
     return router

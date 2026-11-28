@@ -80,17 +80,18 @@ class FakeVerifier:
 
 
 class FakeRevocationVerifier:
-    """reference -> {rev_decision_id, rev_issuer?, target}. target=='ECHO' means the verified
-    revocation names the receipt being revoked (happy path); a fixed target exercises the
-    target-mismatch denial. Revocation decisions are distinct from approval decisions."""
-    def __init__(self, table):
+    """Fixture references name a fixed target or the first seeded approval."""
+    def __init__(self, table, repo):
         self.table = table
+        self.repo = repo
 
-    def verify_revocation(self, reference, receipt_id, expected):
+    def verify_revocation(self, reference, expected):
         t = self.table.get(reference)
         if t is None:
             raise RegistrarDeny(403, "revocation_verifier_unavailable")
-        target = receipt_id if t.get("target") == "ECHO" else t["target"]
+        target = t["target"]
+        if target == "FIRST":
+            target = self.repo._conn.execute("SELECT receipt_id FROM receipts ORDER BY rowid LIMIT 1").fetchone()[0]
         return VerifiedRevocation(
             rev_issuer=t.get("rev_issuer", "https://issuer.example"),
             rev_decision_id=t["rev_decision_id"], target_receipt_id=target,
@@ -143,11 +144,11 @@ def build(tmp_path, *, principals=(P1,), refs=None, rev_refs=None, cards=None, c
     repo = ReceiptRepository(str(Path(tmp_path) / "registrar.sqlite3"))
     refs = refs if refs is not None else {"ref-1": vd()}
     rev_refs = rev_refs if rev_refs is not None else {
-        "rev-ref-1": {"rev_decision_id": "rev-dec-1", "target": "ECHO"}}
+        "rev-ref-1": {"rev_decision_id": "rev-dec-1", "target": "FIRST"}}
     cards = cards if cards is not None else {scope().as_tuple(): REV}
     keys = [(p.key(), scope().as_tuple()) for p in principals]
     kw = dict(provenance=FakeProvenance(), entitlement=FakeEntitlement(keys),
-              verifier=FakeVerifier(refs), revocation_verifier=FakeRevocationVerifier(rev_refs),
+              verifier=FakeVerifier(refs), revocation_verifier=FakeRevocationVerifier(rev_refs, repo),
               cards=FakeCards(cards), csrf=FakeCsrf(csrf),
               clock=clock or FakeClock(), enabled=enabled)
     if adapters:
@@ -318,7 +319,7 @@ def test_revoke_with_approval_decision_denied():
     tmp_path = tempfile.mkdtemp()
     # A "revocation" whose verified decision IS the approval (same issuer+decision_id).
     rev_refs = {"rev-as-approval": {"rev_issuer": "https://issuer.example",
-                                    "rev_decision_id": "dec-1", "target": "ECHO"}}
+                                    "rev_decision_id": "dec-1", "target": "FIRST"}}
     svc, _ = build(tmp_path, rev_refs=rev_refs)
     rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
     assert deny_status(lambda: svc.revoke(State(P1), receipt_id=rid,
@@ -337,13 +338,12 @@ def test_revoke_wrong_target_denied():
 def test_revoke_same_decision_cannot_revoke_second_receipt():
     tmp_path = tempfile.mkdtemp()
     refs = {"ref-1": vd(decision_id="dec-1"), "ref-2": vd(decision_id="dec-2")}
-    fake_rev = FakeRevocationVerifier({"rev-fixed": {"rev_decision_id": "rev-dec-1",
-                                                     "target": "placeholder"}})
-    svc, _ = build(tmp_path, refs=refs, adapters={"revocation_verifier": fake_rev})
+    rev_refs = {"rev-fixed": {"rev_decision_id": "rev-dec-1", "target": "placeholder"}}
+    svc, _ = build(tmp_path, refs=refs, rev_refs=rev_refs)
     rid_a = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
     rid_b = svc.register(State(P1), reference="ref-2", scope=scope())["receipt_id"]
     # The verified revocation names receipt A only.
-    fake_rev.table["rev-fixed"]["target"] = rid_a
+    rev_refs["rev-fixed"]["target"] = rid_a
     assert svc.revoke(State(P1), receipt_id=rid_a, reference="rev-fixed", expected=scope())["revoked"]
     # Reusing it against receipt B is a target mismatch, never a silent success.
     assert deny_status(lambda: svc.revoke(State(P1), receipt_id=rid_b,
@@ -361,10 +361,15 @@ def test_repository_revoke_duplicate_other_receipt_conflict():
            "reg_provider": P1.provider, "reg_user_id": P1.user_id,
            "tenant": TENANT, "profile": PROFILE,
            "board": BOARD, "card_id": CARD, "case_action": ACTION, "card_revision": REV,
-           "created_at": NOW}
+           "created_at": NOW, "verbatim_digest": "d" * 64, "evidence_ref": "ev-r",
+           "evidence_digest": "e" * 64, "verified_at": NOW - 10, "expires_at": NOW + 3600}
     assert repo.revoke(rid_a, rev) == (True, True)
     # Same revocation decision against a different receipt: no insert, receipt_match False.
     assert repo.revoke(rid_b, rev) == (False, False)
+    for field, changed in (("evidence_ref", "new"), ("evidence_digest", "f" * 64),
+                           ("verbatim_digest", "b" * 64), ("verified_at", NOW - 9),
+                           ("expires_at", NOW + 3700)):
+        assert repo.revoke(rid_a, {**rev, field: changed}) == (False, False)
     assert repo.is_revoked(rid_a) is True and repo.is_revoked(rid_b) is False
 
 
@@ -403,12 +408,12 @@ def test_register_empty_digest_or_evidence_denied():
 def test_revoke_empty_digest_or_non_finite_denied():
     tmp_path = tempfile.mkdtemp()
     svc, _ = build(tmp_path, rev_refs={"rev-bad": {"rev_decision_id": "rev-dec-x",
-                                                   "target": "ECHO", "verbatim_digest": ""}})
+                                                   "target": "FIRST", "verbatim_digest": ""}})
     rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
     assert deny_status(lambda: svc.revoke(State(P1), receipt_id=rid,
                                           reference="rev-bad", expected=scope())) == 403
     svc2, _ = build(tempfile.mkdtemp(), rev_refs={"rev-nan": {"rev_decision_id": "rev-dec-x",
-                                                              "target": "ECHO", "verified_at": float("nan")}})
+                                                              "target": "FIRST", "verified_at": float("nan")}})
     rid2 = svc2.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
     assert deny_status(lambda: svc2.revoke(State(P1), receipt_id=rid2,
                                            reference="rev-nan", expected=scope())) == 403
@@ -530,6 +535,201 @@ def test_no_business_action_imports():
     joined = " ".join(imported)
     for forbidden in ("kanban_db", "kanban_workflow", "dispatch", "transition", "kanban"):
         assert forbidden not in joined, f"registrar must not import {forbidden}"
+
+def test_rejects_partial_legacy_file_without_mutating_it():
+    import sqlite3
+
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "legacy.db"
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript("CREATE TABLE meta(k TEXT PRIMARY KEY, v TEXT);"
+                               "INSERT INTO meta VALUES('schema_version','1');")
+        finally:
+            conn.close()
+        original = path.read_bytes()
+        assert deny_status(lambda: ReceiptRepository(str(path))) == 503
+        assert path.read_bytes() == original
+        assert list(Path(directory).iterdir()) == [path]
+
+
+def test_complete_v1_fixture_is_rejected_without_mutation():
+    import sqlite3
+
+    schema = Path(__file__).resolve().parents[1] / "fixtures" / "core2_decision_v1.sql"
+    with tempfile.TemporaryDirectory() as directory:
+        path = Path(directory) / "legacy.db"
+        conn = sqlite3.connect(path)
+        try:
+            conn.executescript(schema.read_text(encoding="utf-8"))
+            assert conn.execute("SELECT v FROM meta").fetchone() == ("1",)
+        finally:
+            conn.close()
+        original = path.read_bytes()
+        with raises(RegistrarDeny) as error:
+            ReceiptRepository(str(path))
+        assert error.value is not None and (error.value.status, error.value.code) == (503, "unsupported_schema")
+        assert path.read_bytes() == original
+        assert list(Path(directory).iterdir()) == [path]
+
+
+def test_entitled_second_registrar_replays_first_audit_identity():
+    with tempfile.TemporaryDirectory() as path:
+        svc, repo = build(path, principals=(P1, P2))
+        try:
+            first = svc.register(State(P1), reference="ref-1", scope=scope())
+            second = svc.register(State(P2), reference="ref-1", scope=scope())
+            assert second == {**first, "created": False}
+            stored = repo.get(first["receipt_id"])
+            assert stored is not None and stored["reg_user_id"] == P1.user_id
+        finally:
+            repo.close()
+
+
+def test_revocation_namespace_evidence_and_index():
+    with tempfile.TemporaryDirectory() as path:
+        claims = {"ref-1": vd(), "collision": vd(decision_id="rev-dec-1")}
+        svc, repo = build(path, refs=claims)
+        other, other_repo = build(path, refs=claims)
+        try:
+            rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
+            svc.revoke(State(P1), receipt_id=rid, reference="rev-ref-1", expected=scope())
+            with raises(RegistrarDeny) as conflict:
+                other.register(State(P1), reference="collision", scope=scope())
+            assert conflict.value is not None and (conflict.value.status, conflict.value.code) == (409, "binding_conflict")
+            row = repo._conn.execute(
+                "SELECT evidence_ref, evidence_digest, verified_at, expires_at, binding FROM revocations"
+            ).fetchone()
+            assert row[:4] == ("ev-r", "e" * 64, NOW - 10, NOW + 3600)
+            assert row[4]
+            assert ("receipt_id",) in [tuple(col[2] for col in repo._conn.execute(
+                f"PRAGMA index_info({idx[1]})")) for idx in repo._conn.execute("PRAGMA index_list(revocations)")]
+        finally:
+            other_repo.close()
+            repo.close()
+
+
+def test_schema_concurrent_initialization_reopen_and_reject_matrix():
+    import sqlite3
+    from concurrent.futures import ThreadPoolExecutor
+
+    with tempfile.TemporaryDirectory() as directory:
+        root = Path(directory)
+        path = root / "fresh.db"
+        barrier = threading.Barrier(2)
+
+        def open_new():
+            barrier.wait(timeout=5)
+            repo = ReceiptRepository(str(path))
+            repo.close()
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(open_new) for _ in range(2)]
+            for job in jobs:
+                job.result(timeout=10)
+        repo = ReceiptRepository(str(path))
+        assert repo._conn.execute("PRAGMA index_info(revocations_receipt_id)").fetchone()[2] == "receipt_id"
+        ddl = dict(repo._conn.execute("SELECT name,sql FROM sqlite_schema WHERE type='table'"))
+        repo.close()
+        good_bytes = path.read_bytes()
+        no_approval_unique = ddl["receipts"].replace(",\n                UNIQUE (decision_issuer, decision_id)", "")
+        no_revocation_fk = ddl["revocations"].replace(" REFERENCES receipts(receipt_id)", "")
+        assert no_approval_unique != ddl["receipts"] and no_revocation_fk != ddl["revocations"]
+        changes = ["DROP TABLE meta", "DELETE FROM meta", "UPDATE meta SET v='999'",
+                   "DROP INDEX revocations_receipt_id; CREATE UNIQUE INDEX revocations_receipt_id ON revocations(receipt_id)",
+                   "DROP TABLE receipts; " + no_approval_unique,
+                   "DROP TABLE revocations; " + no_revocation_fk + "; CREATE INDEX revocations_receipt_id ON revocations(receipt_id)",
+                   "DROP INDEX revocations_receipt_id; UPDATE meta SET v='1';" + "".join(
+                       f"ALTER TABLE revocations DROP COLUMN {field};" for field in
+                       ("binding", "verbatim_digest", "evidence_ref", "evidence_digest", "verified_at", "expires_at"))]
+        for index, change in enumerate(changes):
+            malformed = root / f"unsupported-{index}.db"
+            malformed.write_bytes(good_bytes)
+            db = sqlite3.connect(malformed)
+            try:
+                db.executescript(change)
+            finally:
+                db.close()
+            before = malformed.read_bytes()
+            with raises(RegistrarDeny) as error:
+                ReceiptRepository(str(malformed))
+            assert error.value is not None and (error.value.status, error.value.code) == (503, "unsupported_schema")
+            assert malformed.read_bytes() == before
+            assert sorted(p.name for p in root.glob(malformed.name + "*")) == [malformed.name]
+        with raises(RegistrarDeny) as error:
+            ReceiptRepository(str(root / "absent" / "storage.db"))
+        assert error.value is not None and (error.value.status, error.value.code) == (503, "storage_unavailable")
+
+
+def test_approval_first_crossing_revoke_and_storage_lock_fail_closed():
+    with tempfile.TemporaryDirectory() as directory:
+        refs = {"ref-1": vd(), "reserved": vd(decision_id="rev-dec-1")}
+        svc, repo = build(directory, refs=refs)
+        other, other_repo = build(directory, refs=refs)
+        try:
+            rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
+            svc.register(State(P1), reference="reserved", scope=scope())
+            with raises(RegistrarDeny) as conflict:
+                other.revoke(State(P1), receipt_id=rid, reference="rev-ref-1", expected=scope())
+            assert conflict.value is not None and (conflict.value.status, conflict.value.code) == (409, "revocation_binding_conflict")
+            assert not other_repo.is_revoked(rid)
+            other_repo._conn.execute("PRAGMA busy_timeout=20")
+            repo._conn.execute("BEGIN IMMEDIATE")
+            try:
+                with raises(RegistrarDeny) as locked:
+                    other.register(State(P1), reference="ref-1", scope=scope())
+                assert locked.value is not None and (locked.value.status, locked.value.code) == (503, "storage_unavailable")
+            finally:
+                repo._conn.rollback()
+            assert not other_repo.is_revoked(rid)
+        finally:
+            other_repo.close()
+            repo.close()
+
+
+def test_replay_binding_preserves_authoritative_fields_and_first_revocation_actor():
+    from dataclasses import replace
+
+    with tempfile.TemporaryDirectory() as directory:
+        source = vd()
+        refs = {"ref-1": source}
+        svc, repo = build(directory, principals=(P1, P2), refs=refs)
+        try:
+            rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
+            for key, value in (("original_actor", "different"), ("verbatim_digest", "b" * 64),
+                               ("evidence_ref", "other-ref"), ("evidence_digest", "f" * 64),
+                               ("verified_at", NOW - 1), ("expires_at", NOW + 1)):
+                refs["mutated"] = replace(source, **{key: value})
+                assert deny_status(lambda: svc.register(State(P2), reference="mutated", scope=scope())) == 409
+            assert deny_status(lambda: svc.register(State(P2), reference="ref-1", scope=scope(card="other"))) == 403
+            svc.revoke(State(P1), receipt_id=rid, reference="rev-ref-1", expected=scope())
+            replay = svc.revoke(State(P2), receipt_id=rid, reference="rev-ref-1", expected=scope())
+            assert replay == {"receipt_id": rid, "new_revocation": False, "revoked": True, "status": "revoked"}
+            assert repo._conn.execute("SELECT reg_issuer,reg_provider,reg_user_id,created_at FROM revocations").fetchall() == [(*P1.key(), NOW)]
+            assert svc.register(State(P2), reference="ref-1", scope=scope()) == {
+                "receipt_id": rid, "created": False, "status": "revoked",
+            }
+        finally:
+            repo.close()
+
+
+def test_entitled_scope_miss_and_absent_do_one_equivalent_lookup():
+    target = scope(card="another-card")
+    entitlement = FakeEntitlement(( (P1.key(), scope().as_tuple()), (P1.key(), target.as_tuple()) ))
+    with tempfile.TemporaryDirectory() as directory:
+        svc, repo = build(directory, adapters={"entitlement": entitlement})
+        trace = []
+        try:
+            rid = svc.register(State(P1), reference="ref-1", scope=scope())["receipt_id"]
+            repo._conn.set_trace_callback(trace.append)
+            assert deny_status(lambda: svc.read(State(P1), receipt_id=rid, expected=target)) == 404
+            assert len(trace) == 1 and "AND card_id=" in trace[0]
+            query = trace.pop()
+            assert deny_status(lambda: svc.read(State(P1), receipt_id="absent", expected=target)) == 404
+            assert trace == [query.replace(rid, "absent", 1)]
+        finally:
+            repo.close()
+
 
 if __name__ == "__main__":
     import sys
