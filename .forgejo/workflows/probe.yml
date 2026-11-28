@@ -4,6 +4,7 @@ on:
     branches: ['storeops/zc-ci-probe-20261128']
 permissions:
   contents: read
+  statuses: write
 jobs:
   probe:
     runs-on: zc-ci
@@ -14,14 +15,28 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
       - name: env
+        env:
+          TOK: ${{ github.token }}
+          API: ${{ github.server_url }}/api/v1/repos/${{ github.repository }}
+          SHA: ${{ github.sha }}
         run: |
-          set -u
-          uname -a; nproc; free -m | head -2; df -h . | tail -1
-          for t in python3 python3.11 python3.12 python3.13 pip pip3 uv git rg node pnpm curl sudo; do printf '%s: ' $t; (command -v $t && ($t --version 2>&1 | head -1)) || echo missing; done
-          python3 -c 'import sys,venv,ensurepip;print(sys.version)' || true
-          python3 -m pytest --version 2>&1 | head -1
-          id -un; echo HOME=$HOME; whoami
-          ls /opt /usr/local/bin 2>/dev/null | head -30
-          git log --oneline -1; git rev-parse --is-shallow-repository
-          timeout 15 curl -sSI https://pypi.org/simple/pytest/ 2>&1 | head -1 || echo no-pypi
-          pip config list 2>/dev/null; env | grep -i -E '^(PIP|UV|HTTP|HTTPS|NO_PROXY)' | sed 's/=.*/=[set]/' || true
+          set +e
+          out=/tmp/probe.txt; : > $out
+          p() { echo "$1=$2" >> $out; }
+          p uname "$(uname -sr)"; p nproc "$(nproc)"; p mem "$(free -m | awk 'NR==2{print $2"M"}')"; p disk "$(df -h . | awk 'NR==2{print $4}')"
+          for t in python3 python3.11 python3.12 python3.13 pip3 uv git rg node pnpm curl sudo just; do v=$(command -v $t >/dev/null 2>&1 && ($t --version 2>&1 | head -1) || echo missing); p tool_$t "$v"; done
+          p venv "$(python3 -c 'import venv,ensurepip;print("ok")' 2>&1 | tail -1)"
+          p pytest "$(python3 -m pytest --version 2>&1 | head -1)"
+          p user "$(id -un) home=$HOME"
+          p shallow "$(git rev-parse --is-shallow-repository) $(git log --oneline | wc -l)commits"
+          p mergebase "$(git merge-base HEAD origin/release/shiko-live 2>&1 | head -c 12)"
+          p pypi "$(timeout 15 curl -sSI https://pypi.org/simple/pytest/ 2>&1 | head -1)"
+          p pipconf "$(pip3 config list 2>&1 | sed 's/=.*/=[set]/' | tr '\n' ';')"
+          p env "$(env | grep -i -E '^(PIP|UV|HTTP|HTTPS|NO_PROXY|RUNNER|CI|GITEA|FORGEJO)' | sed 's/=.*/=[set]/' | tr '\n' ' ')"
+          p opt "$(ls /opt /usr/local/bin 2>/dev/null | tr '\n' ' ' | head -c 200)"
+          p tmpfs "$(df -h /tmp | awk 'NR==2{print $4}')"
+          while IFS='=' read -r k v; do
+            d=$(printf '%s' "$v" | head -c 140)
+            curl -sS -o /dev/null -X POST -H "Authorization: token $TOK" -H 'Content-Type: application/json' \
+              -d "$(python3 -c 'import json,sys;print(json.dumps({"state":"success","context":"probe/"+sys.argv[1],"description":sys.argv[2]}))' "$k" "$d")" "$API/statuses/$SHA"
+          done < $out
