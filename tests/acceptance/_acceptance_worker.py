@@ -191,7 +191,7 @@ def main() -> int:
         "run_id": run_id,
         "phase": "started",
         "task_status_at_start": task.status,
-        "ledger_enabled": hooks.is_enabled(),
+        "ledger_active": hooks.ledger_active(),
     }
     _out(status_file, rec)
     if gate:
@@ -200,7 +200,7 @@ def main() -> int:
         rec["phase"] = "gate_open"
         _out(status_file, rec)
 
-    api = hooks.export_api() if hooks.is_enabled() else None
+    api = hooks.export_api()
     rec["ledger_api"] = bool(api)
     if api is not None:
         # Bind instance methods onto a thin namespace so _ledger_step can call

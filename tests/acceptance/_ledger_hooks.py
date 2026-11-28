@@ -13,9 +13,11 @@ rewriting the scenarios:
    ``HERMES_EFFECT_LEDGER=1`` in the pytest process and in the stub worker
    so the disabled-by-default flag is on for this hermetic run only.
 
-Until a candidate module is importable, ``available()`` is false: S1.5/S1.6
-and S2.2/S2.5 (before-reap window) are strict expected failures, and S3 is
-skipped. Once the module is importable and enabled, those checks are
+Until ``ledger_active()`` is true, S1.5/S1.6 and S2.2/S2.5 (before-reap
+window) are strict expected failures, and S3 is skipped. ``ledger_active()``
+is the single predicate used by the stub worker, the expected-failure gate
+and the S3 skip: the module must be importable, the flag/probe must be on,
+and the duck-typed API must be present. Once it is true, those checks are
 required passes.
 """
 
@@ -110,7 +112,9 @@ def apply_test_flag(env: Optional[dict] = None) -> dict:
 
 
 def export_api():
-    """The loaded module if it looks usable, else None."""
+    """The loaded module if it is enabled and looks usable, else None."""
+    if not is_enabled():
+        return None
     mod = load_module()
     if mod is None:
         return None
@@ -123,3 +127,13 @@ def export_api():
     ):
         return None
     return mod
+
+
+def ledger_active() -> bool:
+    """True when the stub worker will actually follow the ledger path.
+
+    This is the only predicate the expected-failure gate, the S3 skip and
+    the worker may use. A module that is merely importable, or enabled
+    without the duck-typed API, is not enough.
+    """
+    return export_api() is not None

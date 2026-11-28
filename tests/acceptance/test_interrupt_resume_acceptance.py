@@ -185,10 +185,10 @@ class Harness:
         """Strict expected failure while the Effect Ledger is not enabled.
 
         Unexpected passes fail the test (so a silent fix or a broken check
-        cannot hide behind the xfail). Once ``hooks.is_enabled()`` is true,
+        cannot hide behind the xfail). Once ``hooks.ledger_active()`` is true,
         the assertion is required.
         """
-        if hooks.is_enabled():
+        if hooks.ledger_active():
             self.check(cid, ok, evidence)
             return
         if ok:
@@ -221,7 +221,8 @@ def harness(tmp_path, monkeypatch):
     for key in list(os.environ):
         if key.startswith("HERMES_KANBAN_"):
             monkeypatch.delenv(key, raising=False)
-    hooks.apply_test_flag()
+    # Only monkeypatch: a bare apply_test_flag() would set the var first, so
+    # teardown would restore "1" instead of unsetting it for later tests.
     monkeypatch.setenv(hooks.FLAG_ENV, "1")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HOME", str(tmp_path))
@@ -317,7 +318,7 @@ def test_s1_interrupt_after_effect_resume_on_other_worker_exactly_once(harness):
         {
             "effect_count": len(eff),
             "jobs": [(e["job_id"], e["worker"], e["model"]) for e in eff],
-            "ledger_enabled": hooks.is_enabled(),
+            "ledger_active": hooks.ledger_active(),
         },
     )
     path = h.work / "deliverables" / f"{tid}.txt"
@@ -417,7 +418,7 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
             "admission": status_a.get("admission"),
             "worker_a_complete_task": status_a.get("completed"),
             "effects_after_pause": len(h.effects()),
-            "ledger_enabled": hooks.is_enabled(),
+            "ledger_active": hooks.ledger_active(),
         },
     )
     effects_during_pause = len(h.effects())
@@ -484,24 +485,28 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
             "effect_count": len(eff),
             "by_stale_worker_after_pause": effects_during_pause,
             "jobs": [(e["job_id"], e["worker"], e["model"]) for e in eff],
-            "ledger_enabled": hooks.is_enabled(),
+            "ledger_active": hooks.ledger_active(),
         },
     )
     h.finish(f"s2_operator_pause_{stale_window}")
 
 
-@pytest.mark.skipif(
-    not hooks.available(),
-    reason="S3 needs Core's Effect Ledger (t_368c7ee8); skipped until it is importable",
-)
 @pytest.mark.parametrize(
     "idem", [True, False], ids=["provider_idem", "no_provider_idem"]
 )
 def test_s3_crash_between_provider_and_record(harness, idem):
     """Design 6.1 r4-r6: crash after the provider accepted but before record_result.
 
-    Required once the ledger module is importable (the tests turn the flag on).
+    Required once ``hooks.ledger_active()`` is true (importable, flag on,
+    duck-typed API present). The skip is in the test body so it runs after
+    the fixture has turned the test-side flag on; a collection-time skipif
+    would miss a disabled-by-default module.
     """
+    if not hooks.ledger_active():
+        pytest.skip(
+            "S3 needs Core's Effect Ledger (t_368c7ee8) importable, enabled "
+            "and exposing the hook API"
+        )
     h = harness
     h.provider_idem = idem
     tid = kb.create_task(
