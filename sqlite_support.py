@@ -163,6 +163,21 @@ def _run_dpkg(argv: list[str]) -> Optional["subprocess.CompletedProcess[str]"]:
         return None
 
 
+def _mapped_object_paths() -> set[str]:
+    """Paths of every file mapped into this process that is NOT marked ``(deleted)`` (Linux); empty when unknown."""
+    try:
+        with open(_PROC_SELF_MAPS, encoding="utf-8", errors="replace") as handle:
+            lines = handle.read().splitlines()
+    except OSError:
+        return set()
+    paths: set[str] = set()
+    for line in lines:
+        fields = line.split(None, 5)
+        if len(fields) == 6 and fields[5].startswith("/") and not fields[5].endswith(" (deleted)"):
+            paths.add(fields[5])
+    return paths
+
+
 def _mapped_libsqlite3_paths() -> Optional[list[str]]:
     """Distinct libsqlite3 shared-object paths mapped into this process (Linux). ``[]`` means SQLite is not a
     shared system library here (bundled or static). ``None`` means unknowable, or the mapped file was replaced on
@@ -231,7 +246,7 @@ def _elf_needed_libraries(path: str) -> Optional[list[str]]:
             start = strtab + offset  # type: ignore[operator]
             names.append(data[start:data.index(b"\0", start)].decode("utf-8", "replace"))
         return names
-    except (OSError, ValueError, struct.error, IndexError):
+    except (OSError, ValueError, OverflowError, struct.error, IndexError):
         return None
 
 
@@ -248,7 +263,10 @@ def _python_sqlite_uses_shared_libsqlite3() -> bool:
     if not origin or not os.path.isabs(origin) or not origin.endswith(".so"):
         return False
     needed = _elf_needed_libraries(origin)
-    return bool(needed) and any(name.startswith("libsqlite3.so") for name in needed)
+    if not needed or not any(name.startswith("libsqlite3.so") for name in needed):
+        return False
+    # The file on disk must be the one this process actually loaded (not replaced by a package upgrade since).
+    return os.path.realpath(origin) in _mapped_object_paths()
 
 
 def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> bool:
@@ -283,13 +301,23 @@ def _distro_backport_fixes_wal_reset_uncached(version: tuple[int, int, int]) -> 
     return _mapped_libsqlite3_paths() == paths
 
 
-@functools.lru_cache(maxsize=None)
+_distro_probe_lock = threading.Lock()
+_distro_probe_cache: dict[tuple[int, int, int], bool] = {}
+
+
 def _distro_backport_fixes_wal_reset(version: tuple[int, int, int]) -> bool:
-    """Cached per process: the library mapped at startup does not change under a running process."""
-    try:
-        return _distro_backport_fixes_wal_reset_uncached(version)
-    except Exception:  # health: allow BLE001 -- any probe failure keeps the conservative "vulnerable" answer
-        return False
+    """Cached per process (the library mapped at startup does not change under a running process). One probe at a
+    time: threads opening their first store together wait for one answer instead of each running dpkg."""
+    with _distro_probe_lock:
+        if version not in _distro_probe_cache:
+            try:
+                _distro_probe_cache[version] = _distro_backport_fixes_wal_reset_uncached(version)
+            except Exception:  # health: allow BLE001 -- any probe failure keeps the conservative "vulnerable" answer
+                _distro_probe_cache[version] = False
+        return _distro_probe_cache[version]
+
+
+_distro_backport_fixes_wal_reset.cache_clear = _distro_probe_cache.clear  # type: ignore[attr-defined]
 
 
 def is_sqlite_wal_reset_vulnerable(version_info: Optional[tuple] = None) -> bool:

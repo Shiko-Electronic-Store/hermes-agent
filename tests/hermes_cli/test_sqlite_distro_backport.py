@@ -8,6 +8,7 @@ dpkg, and answers "not vulnerable" only when every unknown or odd signal has bee
 from __future__ import annotations
 
 import importlib.util
+import os
 import shutil
 import struct
 import subprocess
@@ -269,12 +270,15 @@ def test_elf_needed_parser(tmp_path: Path):
 
 
 def test_python_sqlite_link_check_reads_the_extension(tmp_path: Path, monkeypatch):
-    def with_extension(path: Path):
+    def with_extension(path: Path, mapped: bool = True):
         monkeypatch.setattr(importlib.util, "find_spec", lambda name: types.SimpleNamespace(origin=str(path)))
+        monkeypatch.setattr(sqlite_support, "_mapped_object_paths",
+                            lambda: {os.path.realpath(path)} if mapped else set())
         return sqlite_support._python_sqlite_uses_shared_libsqlite3()
     linked = tmp_path / "_sqlite3.cpython-313-x86_64-linux-gnu.so"
     linked.write_bytes(_fake_elf(["libsqlite3.so.0", "libc.so.6"]))
     assert with_extension(linked) is True
+    assert with_extension(linked, mapped=False) is False   # file on disk is not the one this process loaded
     embedded = tmp_path / "_sqlite3_embedded.so"
     embedded.write_bytes(_fake_elf(["libc.so.6"]))
     assert with_extension(embedded) is False
@@ -286,3 +290,22 @@ def test_python_sqlite_link_check_reads_the_extension(tmp_path: Path, monkeypatc
 
 def test_real_interpreter_link_check_never_raises():
     assert isinstance(sqlite_support._python_sqlite_uses_shared_libsqlite3(), bool)
+
+
+def test_object_paths_skip_deleted_mappings(tmp_path: Path, monkeypatch):
+    maps = tmp_path / "maps"
+    monkeypatch.setattr(sqlite_support, "_PROC_SELF_MAPS", str(maps))
+    base = "7f0000000000-7f0000100000 r-xp 00000000 fd:00 123  "
+    maps.write_text(f"{base}/a/_sqlite3.so\n{base}/b/old.so (deleted)\n{base}[heap]\n")
+    assert sqlite_support._mapped_object_paths() == {"/a/_sqlite3.so"}
+    monkeypatch.setattr(sqlite_support, "_PROC_SELF_MAPS", str(tmp_path / "missing"))
+    assert sqlite_support._mapped_object_paths() == set()
+
+
+def test_elf_parser_swallows_overflowing_offsets(tmp_path: Path):
+    blob = bytearray(_fake_elf(["libsqlite3.so.0"]))
+    dyn_off = 64 + 2 * 56
+    struct.pack_into("<qQ", blob, dyn_off, 1, 2**64 - 1)  # DT_NEEDED name offset beyond sys.maxsize
+    hostile = tmp_path / "hostile.so"
+    hostile.write_bytes(bytes(blob))
+    assert sqlite_support._elf_needed_libraries(str(hostile)) is None
