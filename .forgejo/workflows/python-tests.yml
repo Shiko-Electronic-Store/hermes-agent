@@ -1,0 +1,59 @@
+name: python tests
+# Runs the Python tests for the areas a change touches, on the org runners (label zc-ci).
+# Which tests: .forgejo/scripts/changed_tests.py. How: the repo's own pinned PM toolchain and scripts/run_tests.sh,
+# so the interpreter and per-file isolation match upstream. No secrets, no deploy, no network beyond the pinned
+# package downloads; the upstream .github workflows are untouched.
+on:
+  pull_request:
+  push:
+    branches: ['release/shiko-live', 'release/shiko-live-0.23.5']
+permissions:
+  contents: read
+jobs:
+  python-tests:
+    runs-on: zc-ci
+    timeout-minutes: 30
+    env:
+      BASE_REF: ${{ github.base_ref || github.ref_name }}
+      BEFORE_SHA: ${{ github.event.before }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Pick the tests for this change
+        id: pick
+        run: |
+          set -eu
+          base=""
+          case "${BEFORE_SHA:-}" in ""|0000000000000000000000000000000000000000) ;; *) base="$BEFORE_SHA" ;; esac
+          [ -n "$base" ] || base="$(git merge-base HEAD "origin/$BASE_REF")" || base=""
+          [ -n "$base" ] || { echo "no merge base with origin/$BASE_REF: cannot tell what changed"; exit 1; }
+          python3 .forgejo/scripts/changed_tests.py --base "$base" > "$RUNNER_TEMP/targets.txt"
+          echo "count=$(wc -l < "$RUNNER_TEMP/targets.txt")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/targets.txt"
+      - name: Set up the pinned Python test environment
+        if: steps.pick.outputs.count != '0'
+        uses: ./.github/actions/setup-pm
+        with:
+          extras: '[]'
+          test-environment: 'true'
+          cache: 'false'
+          cache-python: 'false'
+          cache-node: 'false'
+      - name: Run the selected tests
+        if: steps.pick.outputs.count != '0'
+        env:
+          HERMES_TEST_FILE_TIMEOUT: '300'
+          OPENROUTER_API_KEY: ''
+          OPENAI_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          set -eu
+          mapfile -t targets < "$RUNNER_TEMP/targets.txt"
+          scripts/run_tests.sh "${targets[@]}"
+      - name: Check the checkout is clean
+        if: steps.pick.outputs.count != '0'
+        run: |
+          status="$(git status --porcelain=v1 --untracked-files=normal)"
+          if [ -n "$status" ]; then echo "tests left files behind:"; echo "$status"; exit 1; fi
