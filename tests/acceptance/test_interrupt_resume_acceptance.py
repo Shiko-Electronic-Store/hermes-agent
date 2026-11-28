@@ -33,6 +33,7 @@ import pytest
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
+from hermes_cli.effect_ledger import EffectLedger
 
 import tests.acceptance._ledger_hooks as hooks
 from tests.acceptance._acceptance_worker import deliverable_text
@@ -85,9 +86,8 @@ class Harness:
             for k, v in os.environ.items()
             if not k.startswith(("HERMES_KANBAN_", "ACC_"))
         }
-        hooks.apply_test_flag(env)
         env.update(
-            HERMES_HOME=str(self.home),
+            HERMES_HOME=str(self.home / "profiles" / task.assignee),
             HOME=str(self.tmp),
             PYTHONPATH=os.pathsep.join(
                 [str(REPO_ROOT), str(HERE), env.get("PYTHONPATH", "")]
@@ -221,13 +221,17 @@ def harness(tmp_path, monkeypatch):
     for key in list(os.environ):
         if key.startswith("HERMES_KANBAN_"):
             monkeypatch.delenv(key, raising=False)
-    # Only monkeypatch: a bare apply_test_flag() would set the var first, so
-    # teardown would restore "1" instead of unsetting it for later tests.
-    monkeypatch.setenv(hooks.FLAG_ENV, "1")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    mode = os.environ.get("ACC_MODE", "real")
+    assert mode in ("real", "current")
+    if mode == "real":
+        (home / "config.yaml").write_text(
+            "kanban:\n  effect_ledger_enabled: true\n  operator_pause_immediate_stop: true\n"
+        )
+    assert hooks.is_enabled() is (mode == "real")
     for name, model in PROFILES.items():
         (home / "profiles" / name).mkdir(parents=True)
         (home / "profiles" / name / "config.yaml").write_text(f"model: {model}\n")
@@ -349,6 +353,8 @@ def test_s1_interrupt_after_effect_resume_on_other_worker_exactly_once(harness):
             "meta_sha256": meta.get("sha256"),
         },
     )
+    if hooks.is_enabled():
+        h.check("S1.8 real ledger hash chain verifies", EffectLedger().verify_chain(tid), {"task": tid})
     h.finish("s1_interrupt_resume")
 
 
@@ -382,6 +388,7 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
         tid,
         reason="OPERATOR PAUSE: hold for Owner decision",
         kind="needs_input",
+        operator_pause=True,
     )
     task = kb.get_task(h.conn, tid)
     alive_after_pause = h.procs[pid_a].poll() is None
@@ -398,6 +405,9 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
         },
     )
     reaped = None
+    # Poll the owned child before dispatch's generic zombie reaper can consume
+    # its exit status; the original after-reap scenario still runs that tick.
+    operator_exit = h.wait_exit(pid_a, timeout=5) if hooks.is_enabled() else None
     if stale_window == "after_reap":
         monkeypatch.setattr(kbd, "TERMINAL_WORKER_REAP_GRACE_SECONDS", 1)
         time.sleep(2.2)
@@ -405,6 +415,9 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
     gate.write_text("go")
     exit_a = h.wait_exit(pid_a)
     status_a = h.status_of(pid_a)
+    if hooks.is_enabled():
+        h.check("S2.operator worker signalled before grace", operator_exit == -signal.SIGKILL,
+                {"exit_code": operator_exit})
     check_s22 = h.expect_until_ledger if stale_window == "before_reap" else h.check
     check_s22(
         "S2.2 pre-pause worker cannot perform the effect after the pause",
@@ -497,16 +510,10 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
 def test_s3_crash_between_provider_and_record(harness, idem):
     """Design 6.1 r4-r6: crash after the provider accepted but before record_result.
 
-    Required once ``hooks.ledger_active()`` is true (importable, flag on,
-    duck-typed API present). The skip is in the test body so it runs after
-    the fixture has turned the test-side flag on; a collection-time skipif
-    would miss a disabled-by-default module.
+    Required with both real flags enabled; only the flags-off control skips S3.
     """
-    if not hooks.ledger_active():
-        pytest.skip(
-            "S3 needs Core's Effect Ledger (t_368c7ee8) importable, enabled "
-            "and exposing the hook API"
-        )
+    if not hooks.is_enabled():
+        pytest.skip("S3 requires the real ledger; this is the flags-off control")
     h = harness
     h.provider_idem = idem
     tid = kb.create_task(

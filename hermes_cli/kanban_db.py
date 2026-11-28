@@ -3124,7 +3124,7 @@ def edit_task(
 
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    kind: Optional[str] = None, expected_run_id: Optional[int] = None, operator_pause: bool = False,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3142,9 +3142,17 @@ def block_task(
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
+    pause_identity = None
+    if operator_pause and kind == "needs_input" and expected_run_id is None:
+        from hermes_cli.kanban_operator_pause import pause_enabled
+
+        immediate_pause = pause_enabled()
+    else:
+        immediate_pause = False
     with write_txn(conn):
         cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
+            "SELECT status,block_kind,block_recurrences,current_run_id,worker_pid,worker_started_at,claim_lock "
+            "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if cur_row is None:
             return False
@@ -3208,6 +3216,13 @@ def block_task(
         )
         _append_event(conn, task_id, event_kind, payload, run_id=run_id)
         blocked_task = get_task(conn, task_id)
+        if (immediate_pause and cur_row["status"] == "running" and run_id is not None
+                and cur_row["current_run_id"] == run_id):
+            pause_identity = (cur_row["worker_pid"], cur_row["worker_started_at"], cur_row["claim_lock"])
+    if pause_identity is not None:
+        from hermes_cli.kanban_operator_pause import signal_paused_worker
+
+        signal_paused_worker(*pause_identity, host_prefix=_host_prefix())
     _fire_task_hook("kanban_task_blocked", blocked_task, task_id, run_id, reason=reason)
     return True
 

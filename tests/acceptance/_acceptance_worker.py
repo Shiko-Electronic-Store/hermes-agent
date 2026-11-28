@@ -29,6 +29,7 @@ sys.path.insert(0, str(_HERE.parent.parent))
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli.effect_ledger import EffectAuthority, EffectLedger
 
 import _ledger_hooks as hooks
 
@@ -98,30 +99,8 @@ def deliverable_text(task_id: str, job_id: str) -> str:
     return f"Shiko promo deliverable\ntask={task_id}\nprovider_job={job_id}\nstep={STEP_KEY}\n"
 
 
-def _open_ledger(api, home: Path):
-    ctor = getattr(api, "EffectLedger", None) or api.open_ledger
-    default = home / "core_authority" / "effects.db"
-    try:
-        return ctor(default)
-    except TypeError:
-        return ctor()
-
-
-def _ledger_step(api, conn, tid, run_id, me, work, provider, crash, rec) -> str | None:
-    """Follow design 6.1. Returns a job id, or None if the run must stop."""
-    ok, why = api.admit(conn, tid, run_id)
-    rec["admission"] = why
-    if not ok:
-        rec["phase"] = "admission_denied"
-        return None
-
-    key = api.effect_key(tid, STEP_KEY, PARAMS)
-    state, row = api.reconcile(key)
-    rec["reconcile"] = state
-    if state == "resumable":
-        rec["effect"] = "replayed_from_ledger"
-        return row["provider_ref"]
-
+def _ledger_step(conn, tid, run_id, me, work, provider, crash, rec) -> str | None:
+    """Only the provider is synthetic; Core owns admission, replay and recording."""
     caller = {
         "task": tid,
         "worker": me,
@@ -129,43 +108,25 @@ def _ledger_step(api, conn, tid, run_id, me, work, provider, crash, rec) -> str 
         "model": rec["model"],
         "run_id": run_id,
     }
-    if state == "ambiguous":
-        if provider.supports_idempotency:
-            job_id = provider.submit(idempotency_key=key, caller=caller)
-            api.record_result(tid, key, job_id, run_id=run_id, worker=me)
-            rec["effect"] = "resolved_via_provider_idempotency"
-            return job_id
-        mark = getattr(api, "mark_unknown", None)
-        if callable(mark):
-            mark(tid, key, run_id=run_id, worker=me)
-        else:
-            api.record_result(tid, key, None, state="unknown", run_id=run_id, worker=me)
-        kb.block_task(
-            conn,
-            tid,
-            kind="needs_input",
-            expected_run_id=run_id,
-            reason=(
-                f"OWNER-A:spend: ambiguous effect {key[:12]} (intent recorded, "
-                "no provider ref, provider has no idempotency/listing) — stop "
-                "and ask (design 6.1 r6)"
-            ),
-        )
-        rec["phase"] = "blocked_ambiguous"
-        return None
+    class Adapter:
+        supports_idempotency = provider.supports_idempotency
+        binding_id = "acceptance-local-provider"
 
-    params_digest = hashlib.sha256(api.canonical(PARAMS).encode()).hexdigest()
-    api.record_intent(tid, key, params_digest=params_digest, run_id=run_id, worker=me)
-    if crash == "before_record":
-        provider.submit(idempotency_key=key, caller=caller)
-        rec["phase"] = "effect_done_unrecorded"
-        (work / f"effect-done-{os.getpid()}").write_text("1")
-        time.sleep(600)
-        return None  # unreached; the test SIGKILLs this PID
-    job_id = provider.submit(idempotency_key=key, caller=caller)
-    api.record_result(tid, key, job_id, run_id=run_id, worker=me)
-    rec["effect"] = "performed"
-    return job_id
+        def invoke(self, idempotency_key: str) -> str:
+            ref = provider.submit(idempotency_key=idempotency_key, caller=caller)
+            if crash == "before_record":
+                rec["phase"] = "effect_done_unrecorded"
+                (work / f"effect-done-{os.getpid()}").write_text("1")
+                time.sleep(600)  # Test stops this exact subprocess before Core records result.
+            return ref
+
+    outcome = EffectLedger().execute(conn, EffectAuthority(tid, tid, run_id, kb.kanban_db_path()), step=STEP_KEY,
+                                     params=PARAMS, adapter=Adapter())
+    if outcome.provider_ref is None:
+        rec["phase"] = "admission_denied" if outcome.state == "denied" else outcome.state
+    else:
+        rec["effect"] = outcome.state
+    return outcome.provider_ref
 
 
 def main() -> int:
@@ -200,27 +161,8 @@ def main() -> int:
         rec["phase"] = "gate_open"
         _out(status_file, rec)
 
-    api = hooks.export_api()
-    rec["ledger_api"] = bool(api)
-    if api is not None:
-        # Bind instance methods onto a thin namespace so _ledger_step can call
-        # record_intent / record_result / reconcile / mark_unknown as functions.
-        inst = _open_ledger(api, Path(os.environ["HERMES_HOME"]))
-
-        class _Bound:
-            effect_key = staticmethod(api.effect_key)
-            canonical = staticmethod(
-                getattr(api, "canonical", lambda p: json.dumps(p, sort_keys=True))
-            )
-            admit = staticmethod(api.admit)
-            record_intent = inst.record_intent
-            record_result = inst.record_result
-            reconcile = inst.reconcile
-            mark_unknown = getattr(inst, "mark_unknown", None)
-
-        job_id = _ledger_step(
-            _Bound(), conn, tid, run_id, me, work, provider, crash, rec
-        )
+    if hooks.is_enabled():
+        job_id = _ledger_step(conn, tid, run_id, me, work, provider, crash, rec)
         if job_id is None:
             _out(status_file, rec)
             return 0
