@@ -11,11 +11,11 @@ Rules, in order:
   * a change that touches this workflow, the PM toolchain, the dependency locks or test configuration, a helper
     directly under `tests/`, a deleted Python file, or Python that maps to no test, adds the bounded CORE_TESTS set;
   * a changed non-Python file under `tests/` (fixture, data) runs the nearest enclosing directory that has tests, else the core set;
-  * a Python change that still selected nothing (say, an acceptance-triggering module before `tests/acceptance`
-    exists) and any other non-Python file outside the known no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES) also fall
+  * a Python module with no test file of its own (an acceptance-triggering one counts as covered only when
+    `tests/acceptance` exists) and any other non-Python file outside the known no-test trees (SKIP_PREFIXES, SKIP_SUFFIXES) also fall
     back to the core set; only documentation, web/UI, assets and the upstream CI files select nothing.
-Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, or no base commit to
-diff against, fails the job (exit 1) instead of quietly testing less. Stdout is the target list; reasons go to stderr.
+Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, no base commit to
+diff against, or a needed fallback that resolves to nothing fails the job (exit 1) instead of quietly testing less. Stdout is the target list; reasons go to stderr.
 """
 from __future__ import annotations
 
@@ -51,8 +51,17 @@ class TooManyTargets(Exception):
     """The change maps to more test files than one run is allowed to take."""
 
 
+class NoRunnableTests(Exception):
+    """The change needs tests but the fallback set resolved to nothing runnable."""
+
+
 def _excluded(path: str) -> bool:
     return path.startswith(EXCLUDED_DIRS)
+
+
+def _has_tests(folder: Path, root: Path) -> bool:
+    """True when *folder* holds a runnable (non-excluded) test file."""
+    return any(not _excluded(str(p.relative_to(root))) for p in (root / folder).glob("**/test_*.py"))
 
 
 def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
@@ -60,7 +69,6 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
     targets: set[str] = set()
     reasons: list[str] = []
     python_unmapped = False
-    python_changed = False
     broad = False
 
     def add(path: str, why: str) -> None:
@@ -80,7 +88,7 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
         if not path.endswith(".py"):
             if path.startswith("tests/") and not _excluded(path):
                 folder = Path(path).parent
-                while folder != Path("tests") and not any((root / folder).glob("**/test_*.py")):
+                while folder != Path("tests") and not _has_tests(folder, root):
                     folder = folder.parent  # nearest enclosing directory that has tests
                 if folder != Path("tests"):
                     add(str(folder), "changed test data -> nearest directory with tests")
@@ -109,17 +117,16 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
                  if not _excluded(str(p.relative_to(root)))]
         for test in found:
             add(test, f"tests of changed module {path}")
-        if not found and not path.startswith(ACCEPTANCE_TRIGGERS):
+        # Per path: a module with no test file of its own is covered only by a suite that really exists here.
+        if not found and not (path.startswith(ACCEPTANCE_TRIGGERS) and (root / ACCEPTANCE).exists()):
             python_unmapped = True
             reasons.append(f"{path}: no matching test file -> core set")
-        python_changed = True
-    if python_changed and not targets:
-        python_unmapped = True
-        reasons.append("Python changed but no test was selected -> core set")
     if broad or python_unmapped:
         for core in CORE_TESTS:
             add(core, "core set")
         add(ACCEPTANCE, "core set")
+        if not targets:
+            raise NoRunnableTests("this change needs tests but none of the core set exists in this checkout")
     # A directory target already runs the files inside it.
     ordered = sorted(t for t in targets if not any(t.startswith(d + "/") for d in targets))
     if len(ordered) > MAX_TARGETS:
@@ -129,9 +136,9 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
 
 
 def _changed_paths(base: str) -> list[str]:
-    out = subprocess.run(["git", "diff", "--name-only", "--no-renames", base, "HEAD"], check=True,
+    out = subprocess.run(["git", "diff", "--name-only", "-z", "--no-renames", base, "HEAD"], check=True,
                          capture_output=True, text=True).stdout
-    return [line for line in out.splitlines() if line]
+    return [name for name in out.split("\0") if name]  # -z: names are never quoted or escaped
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -149,7 +156,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
     try:
         targets, reasons = select(changed, root)
-    except TooManyTargets as error:
+    except (TooManyTargets, NoRunnableTests) as error:
         print(f"error: {error}", file=sys.stderr)
         return 1
     for line in reasons:

@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 from pathlib import Path
 
 import pytest
@@ -55,13 +56,13 @@ def test_unmapped_python_and_workflow_changes_fall_back_to_the_core_set(tmp_path
 
 
 def test_core_set_only_lists_tests_that_exist(tmp_path):
-    assert _pick(_tree(tmp_path, "lonely.py"), "lonely.py") == []
     assert all((ROOT / path).exists() for path in changed_tests.CORE_TESTS)
 
 
 def test_heavy_trees_are_never_selected(tmp_path):
-    root = _tree(tmp_path, "pkg/mod.py", "tests/e2e/core/test_mod.py", "tests/docker/test_z.py")
-    assert _pick(root, "pkg/mod.py", "tests/docker/test_z.py") == []
+    root = _tree(tmp_path, "pkg/mod.py", "tests/e2e/core/test_mod.py", "tests/docker/test_z.py", *changed_tests.CORE_TESTS)
+    assert _pick(root, "pkg/mod.py", "tests/docker/test_z.py") == sorted(changed_tests.CORE_TESTS)
+    assert _pick(root, "tests/e2e/data.json", "tests/docker/test_z.py") == []
 
 
 def test_too_many_targets_fails_instead_of_testing_less(tmp_path):
@@ -102,3 +103,42 @@ def test_non_python_files_are_never_silently_skipped(tmp_path):
 def test_acceptance_trigger_without_the_suite_still_gets_the_core_set(tmp_path):
     root = _tree(tmp_path, "hermes_cli/new_feature.py", *changed_tests.CORE_TESTS)
     assert _pick(root, "hermes_cli/new_feature.py") == sorted(changed_tests.CORE_TESTS)
+
+
+def test_a_needed_fallback_with_nothing_to_run_is_an_error(tmp_path):
+    with pytest.raises(changed_tests.NoRunnableTests):
+        changed_tests.select(["lonely.py"], _tree(tmp_path, "lonely.py"))
+    assert changed_tests.select(["README.md"], tmp_path) == ([], [])
+
+
+def test_fallback_is_decided_per_changed_path(tmp_path):
+    root = _tree(tmp_path, "hermes_cli/new_feature.py", "tests/unit/test_unrelated.py", *changed_tests.CORE_TESTS)
+    assert _pick(root, "hermes_cli/new_feature.py", "tests/unit/test_unrelated.py") == sorted(
+        [*changed_tests.CORE_TESTS, "tests/unit/test_unrelated.py"])
+
+
+def test_excluded_tests_do_not_make_a_directory_runnable(tmp_path):
+    root = _tree(tmp_path, "tests/e2e/data.json", "tests/e2e/test_a.py", *changed_tests.CORE_TESTS)
+    assert not changed_tests._has_tests(Path("tests/e2e"), root)
+    assert _pick(root, "tests/e2e/data.json") == []
+
+
+def test_changed_paths_are_read_unquoted(tmp_path):
+    import subprocess
+    run = lambda *a: subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *a], cwd=tmp_path, check=True,
+                                    capture_output=True)
+    run("init", "-q")
+    (tmp_path / "base").write_text("")
+    run("add", "-A")
+    run("commit", "-qm", "base")
+    base = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, capture_output=True, text=True).stdout.strip()
+    (tmp_path / "tests" / "caf\u00e9").mkdir(parents=True)
+    (tmp_path / "tests" / "caf\u00e9" / "test_x.py").write_text("")
+    run("add", "-A")
+    run("commit", "-qm", "change")
+    cwd = Path.cwd()
+    os.chdir(tmp_path)
+    try:
+        assert changed_tests._changed_paths(base) == ["tests/caf\u00e9/test_x.py"]
+    finally:
+        os.chdir(cwd)
