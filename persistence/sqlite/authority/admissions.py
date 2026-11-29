@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 from dataclasses import fields
-from typing import TYPE_CHECKING, Any, Iterable, Literal, Mapping, Sequence
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Literal, Mapping, Sequence
 
 from persistence.authority.admissions import (
     ANY_HEAD,
@@ -84,14 +84,17 @@ class SQLiteAdmissionRepository:
             return _record(store.return_session_claim(self._store.holder(), epoch=epoch, admission_id=admission_id,
                                                       generation=generation, queued_owner_epoch=queued_owner_epoch))
 
-    def provider_verification_control(self, *, epoch: int, grant: Mapping[str, str], action: str) -> dict:
+    def provider_verification_control(self, *, epoch: int, grant: Mapping[str, str], action: str,
+                                      bound_only: bool | Callable[[], bool] = False) -> dict:
         with refused():
-            return store.provider_verification_control(self._store.holder(), epoch=epoch, grant=dict(grant), action=action)
+            return store.provider_verification_control(self._store.holder(), epoch=epoch, grant=dict(grant),
+                                                       action=action, bound_only=bound_only)
 
-    def reserve_provider_verification(self, *, epoch: int, admission_id: str, generation: int) -> None:
+    def reserve_provider_verification(self, *, epoch: int, admission_id: str, generation: int,
+                                      gate: AdmissionGate = None) -> None:
         with refused():
-            store.reserve_provider_verification(self._store.holder(), epoch=epoch,
-                                                admission_id=admission_id, generation=generation)
+            store.reserve_provider_verification(self._store.holder(), epoch=epoch, admission_id=admission_id,
+                                                generation=generation, gate=gate)
 
     def settle(self, *, epoch: int, admission_id: str, generation: int,
                outcome: Literal["completed", "interrupted", "rejected", "failed"],
@@ -144,7 +147,7 @@ class SQLiteAdmissionRepository:
         with refused():
             return _record(store.resolve_unknown_session_input(
                 self._store.holder(), epoch=epoch, admission_id=admission_id, generation=generation, notice=notice,
-                _captured=None if captured is None else (captured.outcome, dict(captured.result))))
+                _captured=None if captured is None else (captured.outcome, captured.result)))
 
     def compact_api_payloads(self, *, admission_ids: Sequence[str]) -> int:
         with refused():

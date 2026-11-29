@@ -21,11 +21,10 @@ def is_viewer_input(row):
             and {'text'} <= set(row['payload']) <= LOCAL_INPUT_FIELDS | {'local_operator_v1'})
 
 
-def check_local_input(authority, ref, row, *, source=None):
+def check_local_principal(authority, ref, row, *, source=None):
+    """Check the durable principal against the current LOCAL target or its operator provenance."""
     payload = row['payload']
-    allowed = set(LOCAL_INPUT_FIELDS)
     if 'local_operator_v1' in payload:
-        allowed.add('local_operator_v1')
         if payload['local_operator_v1'] != {
                 'profile_id': authority.profile_id, 'session_id': ref.session_id,
                 'principal_id': row['principal_id']}:
@@ -34,5 +33,9 @@ def check_local_input(authority, ref, row, *, source=None):
         source = source or authority.sessions[ref.session_id].source
         if not same_owner(source.user_id, row['principal_id']):  # the rule submit() stamped by
             raise AuthorityRefusal('permission_denied')
-    if not {'text'} <= set(payload) <= allowed:
+
+
+def check_local_input(authority, ref, row, *, source=None):
+    check_local_principal(authority, ref, row, source=source)
+    if not {'text'} <= set(row['payload']) <= LOCAL_INPUT_FIELDS | {'local_operator_v1'}:
         raise AuthorityRefusal('permission_denied')

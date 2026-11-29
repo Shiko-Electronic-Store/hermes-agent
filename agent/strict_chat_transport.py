@@ -8,7 +8,8 @@ from hermes_cli.managed_scope import (STRICT_CHAT_BASE, load_managed_provider_po
                                       requires_managed_provider_policy)
 
 # This direct integration must not become a generic relay when its policy disappears.
-_REQUIRED_DIRECT_BASES = {'requesty': 'https://router.requesty.ai/v1'}
+REQUESTY_CHAT_BASE = 'https://router.requesty.ai/v1'
+_REQUIRED_DIRECT_BASES = {'requesty': REQUESTY_CHAT_BASE}
 
 
 class StrictChatTransportError(RuntimeError):
@@ -66,7 +67,7 @@ def pin_chat_base(expected: str, actual: object) -> None:
 
 
 def strict_http_client(base: str, *, api_key: str | None = None,
-                       timeout: float | httpx.Timeout = 20.0, raw_response: bool = False) -> httpx.Client:
+                       timeout: float | httpx.Timeout | None = 20.0, raw_response: bool = False) -> httpx.Client:
     host = urlsplit(base).hostname
 
     def guard(request: httpx.Request) -> None:
@@ -102,7 +103,7 @@ def fetch_pinned_models(base: str, *, api_key: str | None = None, timeout: float
         return [row for row in rows if isinstance(row, dict)] if isinstance(rows, list) else None
 
 
-def strict_openai_client(base: str, *, api_key: object, timeout: float | httpx.Timeout = 20.0,
+def strict_openai_client(base: str, *, api_key: object, timeout: float | httpx.Timeout | None = 20.0,
                          raw_response: bool = False):
     if not isinstance(api_key, str) or not api_key.strip():
         raise StrictChatTransportError('Pinned provider requires a scoped API credential')

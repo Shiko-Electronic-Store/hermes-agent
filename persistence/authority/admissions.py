@@ -276,11 +276,13 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def provider_verification_control(self, *, epoch: int, grant: Mapping[str, str], action: str) -> dict:
-        """Read or monotonically pause an authorized case in this owner's admission store."""
+    def provider_verification_control(self, *, epoch: int, grant: Mapping[str, str], action: str,
+                                      bound_only: bool | Callable[[], bool] = False) -> dict:
+        """Read or pause a case; a callable refreshes authorization and the bound-only rule in the transaction."""
         ...
 
-    def reserve_provider_verification(self, *, epoch: int, admission_id: str, generation: int) -> None:
+    def reserve_provider_verification(self, *, epoch: int, admission_id: str, generation: int,
+                                      gate: AdmissionGate = None) -> None:
         """Spend the case's single egress attempt under its started admission fence."""
         ...
 

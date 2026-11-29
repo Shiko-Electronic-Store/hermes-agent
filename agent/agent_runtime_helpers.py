@@ -1524,9 +1524,11 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
     from agent.strict_chat_transport import pin_chat_base, strict_chat_base, strict_openai_client
 
     if (pinned_base := strict_chat_base(agent.provider)) is not None:
+        from agent.process_bootstrap import ordinary_chat_timeout
+
         pin_chat_base(pinned_base, client_kwargs.get('base_url'))
-        return strict_openai_client(pinned_base, api_key=client_kwargs.get('api_key'),
-                                    timeout=client_kwargs.get('timeout') or 20.0)
+        timeout = client_kwargs['timeout'] if 'timeout' in client_kwargs else ordinary_chat_timeout()
+        return strict_openai_client(pinned_base, api_key=client_kwargs.get('api_key'), timeout=timeout)
 
     from agent.auxiliary_client import (
         _to_openai_base_url,

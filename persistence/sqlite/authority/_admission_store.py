@@ -11,11 +11,14 @@ from __future__ import annotations
 import heapq
 import json
 import uuid
+from collections.abc import Mapping
 
 from persistence.authority.vocabulary import ADMISSION_QUEUE_MAX, ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint
 from persistence.authority.admissions import VerificationExchange, raise_gate
 from persistence.core.errors import AuthorityRefusal
-from session_rules.provider_verification import VERIFICATION_MARKER, interruption_notice, verification_evidence
+from session_rules.provider_verification import (
+    VERIFICATION_MARKER, durable_verification_receipt, interruption_notice,
+)
 
 from ._admission_owner import append_verification_exchange, authorize_admission, close_discarded_turn
 from ._runtime import (
@@ -148,14 +151,17 @@ def _save_case(conn, stamp, state):
                  (_case_key(stamp), _json(state)))
 
 
-def provider_verification_control(holder, *, epoch, grant, action):
+def provider_verification_control(holder, *, epoch, grant, action, bound_only=False):
     stamp = {'grant': grant}
 
     def snapshot(conn):
         if holder._db_replaced or holder._db_file_was_replaced():
             raise AuthorityRefusal('gateway_changed')
         _epoch(conn, epoch)
+        must_be_bound = bound_only() if callable(bound_only) else bound_only
         state = _case_state(conn, stamp)
+        if must_be_bound and state['admission_id'] is None:
+            raise AuthorityRefusal('permission_denied')
         if action == 'pause' and not state['paused']:
             state['paused'] = True
             _save_case(conn, stamp, state)
@@ -192,15 +198,41 @@ def provider_verification_control(holder, *, epoch, grant, action):
             conn.rollback()
 
 
-def _record_verification_settlement(conn, row, result):
-    stamp = json.loads(row['payload_json']).get(VERIFICATION_MARKER)
-    if stamp is None or 'gateway_instance_id' not in stamp['grant']:
-        return
-    state = _case_state(conn, stamp)
-    if state['admission_id'] != row['admission_id']:
-        raise AuthorityRefusal('admission_conflict')
-    state['outcome'] = result['result']['verification']['outcome']
-    _save_case(conn, stamp, state)
+def _settle_verification(holder, conn, row, stamp, outcome, result, *, boundary=None, lost=False):
+    aid = row['admission_id']
+    state = None
+    if 'gateway_instance_id' in stamp['grant']:
+        state = _case_state(conn, stamp)
+        if state['admission_id'] != aid or state.get('outcome') is not None:
+            raise AuthorityRefusal('admission_conflict')
+        spent, paused = state['spent'], state['paused']
+    else:
+        binding = conn.execute('SELECT value FROM state_meta WHERE key=?', (_verification_key(stamp),)).fetchone()
+        if binding is None or binding[0] not in (aid, 'spent:' + aid):
+            raise AuthorityRefusal('admission_conflict')
+        spent, paused = binding[0] == 'spent:' + aid, False
+    body = result.get('result') if isinstance(result, Mapping) else None
+    body = body if isinstance(body, dict) else {}
+    reply = boundary.reply if isinstance(boundary, VerificationExchange) else body.get('final_response')
+    receipt = durable_verification_receipt(
+        row['target_session_id'], row['request_id'], spent=spent, paused=paused,
+        model=stamp['grant']['model'], nonce=stamp['nonce'], body=body, reply=reply,
+        completed=outcome == 'completed' and not body.get('failed') and not body.get('interrupted'),
+    )
+    ok = receipt['outcome'] == 'verified'
+    if outcome == 'completed' and not ok:
+        outcome = 'failed'
+    stored = {'verification': receipt, 'final_response': stamp['nonce'] if ok else '',
+              'failed': outcome == 'failed', 'completed': ok}
+    if outcome in ('interrupted', 'cancelled'):
+        stored['interrupted'] = True
+    if state is not None:
+        _save_case(conn, stamp, {**state, 'outcome': receipt['outcome']})
+    if lost or receipt['outcome'] == 'paused_not_sent':
+        close_discarded_turn(holder, conn, row, interruption_notice(reserved=spent))
+    else:
+        append_verification_exchange(holder, conn, row, stamp['nonce'] if ok else None)
+    return outcome, {'result': stored}
 
 
 def _verification_target_is_fresh(conn, session_id):
@@ -226,7 +258,7 @@ def _bind_provider_verification(conn, session_id, admission_id, stamp, request_i
     _save_case(conn, stamp, {**state, 'admission_id': admission_id, 'submission_id': request_id})
 
 
-def reserve_provider_verification(holder, *, epoch: int, admission_id: str, generation: int) -> None:
+def reserve_provider_verification(holder, *, epoch: int, admission_id: str, generation: int, gate=None) -> None:
     """A crash after this write may have sent the request; the case can never send again."""
     def write(conn):
         _epoch(conn, epoch)
@@ -241,6 +273,7 @@ def reserve_provider_verification(holder, *, epoch: int, admission_id: str, gene
         state = _case_state(conn, stamp)
         if state['paused']:
             raise AuthorityRefusal('provider_verification_paused')
+        raise_gate(gate)
         spent = conn.execute('UPDATE state_meta SET value=? WHERE key=? AND value=?',
                              ('spent:' + admission_id, _verification_key(stamp), admission_id))
         if not spent.rowcount:
@@ -377,29 +410,21 @@ def settle_session_input(holder, *, epoch: int, admission_id: str, generation: i
                 or session['runtime_generation'] != generation):
             raise AuthorityRefusal('stale_generation')
         _retire_admission_workers(conn, row, epoch)
-        if isinstance(boundary, VerificationExchange):
-            if result is None:
-                raise AuthorityRefusal('invalid_params')
-            evidence = result['result']['verification']
-            stamp = json.loads(row['payload_json']).get(VERIFICATION_MARKER)
-            if (evidence['outcome'] == 'not_sent' and stamp is not None and 'gateway_instance_id' in stamp['grant']
-                    and _case_state(conn, stamp)['paused']):
-                evidence['outcome'] = 'paused_not_sent'
-            if evidence['outcome'] == 'paused_not_sent':
-                close_discarded_turn(holder, conn, row, interruption_notice(reserved=False))
-            else:
-                append_verification_exchange(holder, conn, row, boundary.reply)
-            _record_verification_settlement(conn, row, result)
-        elif boundary is not None:
+        terminal_outcome, stored = outcome, result
+        stamp = json.loads(row['payload_json']).get(VERIFICATION_MARKER)
+        if stamp is not None:
+            terminal_outcome, stored = _settle_verification(holder, conn, row, stamp, outcome, result, boundary=boundary)
+        elif boundary is not None and not isinstance(boundary, VerificationExchange):
             close_discarded_turn(holder, conn, row, boundary.notice, replace_after=boundary.replace_after,
                                  display_metadata=boundary.display_metadata)
-        if result is not None:
-            encoded = _json(encode_result(compact_result(result, user_message=json.loads(row['payload_json']).get('text'))))
+        if stored is not None:
+            encoded = _json(encode_result(compact_result(stored, user_message=json.loads(row['payload_json']).get('text'))))
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                          (RESULT_PREFIX + admission_id, encoded))
-        conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?", (outcome, admission_id))
-        settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=outcome)
+        conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
+                     (terminal_outcome, admission_id))
+        settle_steer_transfers(conn, epoch=epoch, generation=generation, transfers=_transfers, outcome=terminal_outcome)
         conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
         return _row(_admission(conn, admission_id))
     return holder._execute_write(write)
@@ -426,20 +451,15 @@ def _settle_cancelled_verification(holder, conn, row):
     if stamp is None:
         return
     aid = row['admission_id']
-    evidence = verification_evidence(row['target_session_id'], row['request_id'])
     if 'gateway_instance_id' in stamp['grant']:
         state = _case_state(conn, stamp)
         if state['admission_id'] != aid or state['spent'] or state.get('outcome') is not None:
             raise AuthorityRefusal('admission_conflict')
-        if state['paused']:
-            evidence['outcome'] = 'paused_not_sent'
     elif conn.execute('SELECT 1 FROM state_meta WHERE key=? AND value=?',
                       (_verification_key(stamp), aid)).fetchone() is None:
         raise AuthorityRefusal('admission_conflict')
-    stored = {'result': {'interrupted': True, 'verification': evidence}}
-    _record_verification_settlement(conn, row, stored)
+    _, stored = _settle_verification(holder, conn, row, stamp, 'cancelled', None, lost=True)
     conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?)', (RESULT_PREFIX + aid, _json(encode_result(stored))))
-    close_discarded_turn(holder, conn, row, interruption_notice(reserved=False))
     conn.execute('UPDATE sessions SET runtime_revision=runtime_revision+1 WHERE id=?', (row['target_session_id'],))
 
 
@@ -603,29 +623,19 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
         if _captured is not None and has_capture:
             outcome, stored = _captured
             if outcome not in ('completed', 'interrupted', 'failed'):
-                raise AuthorityRefusal('invalid_params')
-        elif stamp is not None:
-            reserved = conn.execute('SELECT 1 FROM state_meta WHERE key=? AND value=?',
-                                    (_verification_key(stamp), 'spent:' + admission_id)).fetchone() is not None
-            stored = {'result': {'interrupted': True, 'verification': verification_evidence(
-                row['target_session_id'], row['request_id'], reserved=reserved)}}
-            if not reserved and 'gateway_instance_id' in stamp['grant'] and _case_state(conn, stamp)['paused']:
-                stored['result']['verification']['outcome'] = 'paused_not_sent'
-            notice = interruption_notice(reserved=reserved)
+                if stamp is None:
+                    raise AuthorityRefusal('invalid_params')
+                outcome, stored = 'failed', None
+            elif stamp is None:
+                stored = dict(stored)
+        if stamp is not None:
+            outcome, stored = _settle_verification(holder, conn, row, stamp, outcome, stored, lost=not has_capture)
         if stored is not None:
-            if stamp is not None:
-                _record_verification_settlement(conn, row, stored)
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                          (RESULT_PREFIX + admission_id, _json(encode_result(compact_result(
                              stored, user_message=payload.get('text'))))))
-        # ``notice`` says the turn was interrupted: never beside a captured result this resolution commits.
-        if stamp is not None:
-            if has_capture and stored is not None:
-                append_verification_exchange(holder, conn, row, stored['result'].get('final_response') or None)
-            elif notice is not None:
-                close_discarded_turn(holder, conn, row, notice)
-        else:
+        if stamp is None:
             close_discarded_turn(holder, conn, row, None if has_capture else notice)
         _retire_admission_workers(conn, row, row['owner_epoch'])
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",

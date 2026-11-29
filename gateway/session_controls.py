@@ -406,14 +406,15 @@ class AuthorityConnection:
                     result = await handlers[method](ref, params)
                     if (method in {'session.create', 'session.resume', 'session.activate'} and isinstance(result, dict)
                             and self._identity.get('verification_web_home')):
-                        from gateway.session_provider_verification import control_grant
+                        from gateway.session_provider_verification import discover_case
 
                         try:
-                            grant = control_grant(self, SessionRef(self.actor.profile_id, result.get('session_id', '')))
+                            case_id = await discover_case(
+                                self, SessionRef(self.actor.profile_id, result.get('session_id', '')))
                         except AuthorityRefusal:
                             pass
                         else:
-                            result['provider_verification_case'] = grant.case_id
+                            result['provider_verification_case'] = case_id
                     if isinstance(result, DeferredReply):  # answered off the serial dispatch
                         check_params_accepted(contract, original_params)
                         return result.start(self, rid, partial(check_result, contract))

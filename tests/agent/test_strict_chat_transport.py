@@ -14,6 +14,17 @@ BASE = 'https://router.requesty.ai/v1'
 KEY = 'synthetic-no-real-credential'
 
 
+def test_normal_requesty_preserves_sdk_timeouts_without_changing_one_shot():
+    agent = SimpleNamespace(provider='requesty')
+    ordinary_default = httpx.Timeout(connect=15, read=None, write=15, pool=10)
+    for options, expected in (({}, ordinary_default), ({'timeout': 41.0}, 41.0), ({'timeout': None}, None)):
+        with create_openai_client(agent, {'base_url': BASE, 'api_key': KEY, **options},
+                                  reason='initial', shared=False) as client:
+            assert client.timeout == expected and client.max_retries == 0
+    with strict_chat_transport.strict_openai_client(BASE, api_key=KEY, raw_response=True) as one_shot:
+        assert one_shot.timeout == 20.0 and one_shot.max_retries == 0
+
+
 @pytest.fixture
 def managed(tmp_path, monkeypatch):
     monkeypatch.setenv('HERMES_MANAGED_DIR', str(tmp_path))

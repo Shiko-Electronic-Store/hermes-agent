@@ -53,6 +53,11 @@ def retain_result(store, *, epoch, row, result):
 def prepare_result(row, response, outcome, result=None):
     """``(outcome, stored_result)``: the outcome the result's own flags imply and the compact,
     redacted copy settlement stores. Pure CPU work, safe off-loop and outside the stream lock."""
+    from session_rules.provider_verification import VERIFICATION_MARKER
+    if VERIFICATION_MARKER in (row.get('payload') or {}):
+        # Verification's transaction owns validation and allowlisting, including
+        # missing or malformed captures. No generic chat metadata is consumed here.
+        return outcome, result if isinstance(result, dict) else {}
     if result is None:
         result = {'result': {'final_response': response or '', 'messages': []}, 'usage': {}}
     value = result['result']
@@ -85,6 +90,11 @@ def finish_result(store, *, epoch, row, response, outcome, result=None, prepared
     if current.result is not None:
         return admission_row(current.record), current.result['result'].get('final_response') or ''
     outcome, stored = prepared or prepare_result(row, response, outcome, result)
+    if VERIFICATION_MARKER in row['payload']:
+        settled = store.admissions.settle(epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
+                                          outcome=outcome, result=stored, boundary=VerificationExchange(reply=response))
+        committed = admission_result(store, row['admission_id'])
+        return admission_row(settled), (committed or {}).get('result', {}).get('final_response') or ''
     # A turn the owner's restart/stop interrupted: its reason commits as a Hermes transcript notice
     # in this same write, so a viewer that reconnects after the restart reads why (#134889 GW-21);
     # the live ``message.complete.warning`` carries the same copy. A retry that finds the row
@@ -98,10 +108,10 @@ def finish_result(store, *, epoch, row, response, outcome, result=None, prepared
         notice, display_metadata = refusal
     boundary = None if notice is None else TurnBoundary(
         notice=notice, replace_after=row.get('transcript_mark'), display_metadata=display_metadata)
-    if VERIFICATION_MARKER in row['payload']:
-        boundary = VerificationExchange(reply=response)
+
     settled = store.admissions.settle(epoch=epoch, admission_id=row['admission_id'], generation=row['generation'],
                                       outcome=outcome, result=stored, transfers=transfers, boundary=boundary)
+
     return admission_row(settled), response
 
 

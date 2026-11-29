@@ -7,9 +7,9 @@ import pytest
 
 from gateway.session_contract import SessionRef
 from gateway.session_provider_verification import VerificationGrant, admission_payload
-from persistence.authority.admissions import QueuedReplacement, VerificationExchange
+from persistence.authority.admissions import CapturedResult, QueuedReplacement, VerificationExchange
 from persistence.core.errors import AuthorityRefusal
-from session_rules.provider_verification import interruption_notice, verification_evidence
+from session_rules.provider_verification import VERIFICATION_MARKER, interruption_notice, verification_evidence
 from tests.fixtures.storage_seed import seed_session
 from tests.fixtures.storage_holder import reclaim_tombstones
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
@@ -178,3 +178,150 @@ def test_verification_replace_cannot_win_against_explicit_cancel(tmp_path):
     status = store.admissions.provider_verification_control(epoch=epoch, grant=asdict(grant), action='status')
     assert status['outcome'] == 'not_sent' and not status['paused']
     assert status['receipt']['admission_id'] == row.admission_id
+
+
+@pytest.mark.parametrize('case', ['ordinary', 'ordinary-capture', 'unpaused', 'paused', 'reserved',
+                                  'reserved-unsent', 'unattributed-with-echo', 'verified-with-mismatch', 'verified'])
+def test_same_owner_unknown_resolution_preserves_exact_settlement(tmp_path, case):
+    store = storage_handle(tmp_path / 'case')
+    sid, submission_id = 'fixture-session', 'original'
+    seed_session(store, sid, source='gui')
+    epoch = store.runtime.begin_epoch(instance_id='a' * 32)
+    grant = VerificationGrant('fixture/case', 'fixture', 'operator', sid, 'requesty', 'lab/model', 'a' * 32)
+    verification = not case.startswith('ordinary')
+    payload = admission_payload(grant, SessionRef('fixture', sid), None) if verification else {'text': 'ordinary chat'}
+    row, created = store.admissions.admit(epoch=epoch, principal_id=grant.subject, session_id=sid,
+                                          request_id=submission_id, payload=payload)
+    assert created
+    aid = row.admission_id
+    claim = store.admissions.claim(epoch=epoch, session_id=sid)
+    assert claim.admission_id == aid
+    identity = dict(epoch=epoch, admission_id=aid, generation=claim.generation)
+    attributed = case in {'verified-with-mismatch', 'verified'}
+    sent = case in {'reserved', 'reserved-unsent', 'unattributed-with-echo'} or attributed
+    if sent:
+        store.admissions.reserve_provider_verification(**identity)
+    if case in {'paused', 'reserved'}:
+        store.admissions.provider_verification_control(epoch=epoch, grant=asdict(grant), action='pause')
+    notice = 'Ordinary interruption notice.'
+    captured = None
+    reply = ''
+    if verification:
+        evidence = verification_evidence(sid, submission_id, reserved=sent and case != 'reserved-unsent')
+        if attributed or case == 'unattributed-with-echo':
+            stamp = payload[VERIFICATION_MARKER]
+            assert isinstance(stamp, dict)
+            nonce = stamp['nonce']
+            reply = 'wrong-captured-text' if case == 'verified-with-mismatch' else nonce
+            evidence.update(outcome='verified' if attributed else 'unattributed', http_status=200,
+                            served_model=grant.model, nonce_match=True, request_id='req_fixture',
+                            cost_present=attributed, cost_usd=0 if attributed else None)
+        captured = CapturedResult('completed' if attributed else 'failed', {'result': {
+            'verification': evidence, 'final_response': reply, 'verification_cleanup_complete': attributed,
+        }})
+    elif case == 'ordinary-capture':
+        captured = CapturedResult('completed', {'result': {'final_response': 'Ordinary captured answer.'}})
+    assert store.admissions.mark_unknown(**identity) == 'unknown'
+    with pytest.raises(AuthorityRefusal, match='^stale_generation$'):
+        store.admissions.resolve_unknown(**{**identity, 'generation': claim.generation + 1}, captured=captured, notice=notice)
+    settled = store.admissions.resolve_unknown(**identity, captured=captured, notice=notice)
+    assert store.admissions.resolve_unknown(**identity, captured=captured, notice=notice) == settled
+    assert (settled.status, settled.generation) == ('terminal', claim.generation)
+    assert store.admissions.claim(epoch=epoch, session_id=sid) is None
+    transcript = [m.as_wire_row() for m in store.messages.read_transcript(sid)]
+    saved = store.admissions.settled_result(admission_id=aid)
+    if case == 'ordinary':
+        assert settled.outcome == 'interrupted' and saved is None
+        assert [m['content'] for m in transcript] == [notice]
+    elif case == 'ordinary-capture':
+        assert captured is not None and saved is not None
+        assert settled.outcome == 'completed' and saved.result == captured.result
+        assert transcript == []
+    else:
+        expected = {'paused': 'paused_not_sent', 'reserved': 'ambiguous', 'reserved-unsent': 'ambiguous', 'unpaused': 'not_sent',
+                    'unattributed-with-echo': 'unattributed', 'verified-with-mismatch': 'unattributed',
+                    'verified': 'verified'}[case]
+        status = store.admissions.provider_verification_control(epoch=epoch, grant=asdict(grant), action='status')
+        assert status['phase'] == 'settled' and status['outcome'] == expected
+        assert ('trace' in status) == sent
+        assert saved.result['result']['verification']['outcome'] == expected
+        assert settled.outcome == ('completed' if case == 'verified' else 'failed')
+        if case == 'paused':
+            assert [m['content'] for m in transcript] == [interruption_notice(reserved=False)]
+            assert captured is not None
+            assert captured.result['result']['verification']['outcome'] == 'not_sent'
+        else:
+            assert [m['role'] for m in transcript] == ['user', 'assistant']
+            if case == 'verified':
+                assert transcript[-1]['content'] == saved.result['result']['final_response'] == reply
+            else:
+                assert transcript[-1].get('display_kind') == 'failed_turn'
+                assert not saved.result['result'].get('final_response')
+
+
+@pytest.mark.parametrize('broken', [
+    'outcome', 'http_status', 'served_model', 'request_id', 'nonce_match', 'cost_present', 'cost_usd',
+    'session_id', 'submission_id', 'trace', 'cleanup', 'negative-cost', 'boolean-cost', 'infinite-cost',
+    'malformed-body', 'missing-boundary', 'unspent', 'paused', 'valid',
+])
+def test_marker_terminalizes_allowlisted_evidence_and_releases_fifo(tmp_path, broken):
+    store = storage_handle(tmp_path / 'case')
+    sid, submission_id = 'fixture-session', 'verification-input'
+    seed_session(store, sid, source='gui')
+    epoch = store.runtime.begin_epoch(instance_id='a' * 32)
+    grant = VerificationGrant('fixture/case', 'fixture', 'operator', sid, 'requesty', 'lab/model', 'a' * 32)
+    payload = admission_payload(grant, SessionRef('fixture', sid), None)
+    stamp = payload[VERIFICATION_MARKER]
+    assert isinstance(stamp, dict)
+    nonce = stamp['nonce']
+    admitted, _ = store.admissions.admit(epoch=epoch, principal_id=grant.subject, session_id=sid,
+                                         request_id=submission_id, payload=payload)
+    claim = store.admissions.claim(epoch=epoch, session_id=sid)
+    assert claim.admission_id == admitted.admission_id
+    identity = dict(epoch=epoch, admission_id=admitted.admission_id, generation=claim.generation)
+    spent = broken not in {'unspent', 'paused'}
+    if spent:
+        store.admissions.reserve_provider_verification(**identity)
+    if broken == 'paused':
+        store.admissions.provider_verification_control(epoch=epoch, grant=asdict(grant), action='pause')
+    following, _ = store.admissions.admit(epoch=epoch, principal_id=grant.subject, session_id=sid,
+                                           request_id='next', payload={'text': 'ordinary queued input'})
+    expected = verification_evidence(sid, submission_id, reserved=spent)
+    observation = {**expected, 'outcome': 'verified', 'http_status': 200, 'served_model': grant.model,
+                   'request_id': 'req_Synthetic', 'nonce_match': True, 'cost_present': True, 'cost_usd': 0}
+    invalid = {'http_status': '200', 'served_model': 'wrong-model', 'request_id': 'unsafe/credential',
+               'nonce_match': 'true', 'cost_present': False, 'cost_usd': None, 'session_id': 'wrong-session',
+               'submission_id': 'wrong-request', 'trace': 'wrong-trace'}
+    raw = {'verification': {**observation, 'completion_id': 'unvetted', 'extra': 'do-not-store'},
+           'final_response': nonce, 'verification_cleanup_complete': broken != 'cleanup',
+           'messages': [{'content': 'do-not-store'}], 'warning': 'do-not-store'}
+    if broken in invalid:
+        raw['verification'][broken] = invalid[broken]
+    elif broken == 'outcome':
+        raw['verification'].pop('outcome')
+    elif broken.endswith('-cost'):
+        raw['verification']['cost_usd'] = {'negative-cost': -1, 'boolean-cost': True, 'infinite-cost': float('inf')}[broken]
+    if broken == 'missing-boundary':
+        settled = store.admissions.settle(**identity, outcome='completed', result={'result': {'final_response': nonce}})
+    else:
+        store.admissions.mark_unknown(**identity)
+        captured = CapturedResult('completed', {'result': [] if broken == 'malformed-body' else raw})
+        settled = store.admissions.resolve_unknown(**identity, captured=captured)
+        assert store.admissions.resolve_unknown(**identity, captured=captured) == settled
+    saved = store.admissions.settled_result(admission_id=admitted.admission_id)
+    assert saved is not None
+    receipt = saved.result['result']['verification']
+    if broken in {'valid', 'cleanup'}:
+        expected = {**observation, 'outcome': 'verified' if broken == 'valid' else 'unattributed'}
+    elif broken == 'paused':
+        expected['outcome'] = 'paused_not_sent'
+    assert receipt == expected
+    assert saved.result['result']['final_response'] == (nonce if broken == 'valid' else '')
+    assert not {'messages', 'warning', 'verification_cleanup_complete'} & saved.result['result'].keys()
+    assert (settled.status, settled.outcome) == ('terminal', 'completed' if broken == 'valid' else 'failed')
+    assert store.admissions.provider_verification_control(epoch=epoch, grant=asdict(grant), action='status')[
+        'outcome'] == receipt['outcome']
+    transcript = [item.as_wire_row() for item in store.messages.read_transcript(sid)]
+    assert (transcript[-1]['content'] == nonce) == (broken == 'valid')
+    assert (transcript[-1].get('display_kind') == 'failed_turn') == (broken != 'valid')
+    assert store.admissions.claim(epoch=epoch, session_id=sid).admission_id == following.admission_id

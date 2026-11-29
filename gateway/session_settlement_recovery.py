@@ -38,6 +38,15 @@ async def recover_failed_settlement(authority, row):
 
 
 def completion_payload(row, settled, response, captured):
+    from session_rules.provider_verification import VERIFICATION_MARKER
+
+    stamp = (row.get('payload') or {}).get(VERIFICATION_MARKER)
+    if stamp is not None:
+        committed = (captured or {}).get('result', {})
+        verified = settled['outcome'] == 'completed' and committed.get('verification', {}).get('outcome') == 'verified'
+        response = committed.get('final_response') or '' if verified else ''
+        # Do not let generic streaming/preview metadata restore discarded text.
+        captured = None
     # ``status`` is the message.complete contract's TurnStatus: the Desktop
     # extends a Stopped bubble to the persisted partial only on 'interrupted'.
     complete = {
@@ -83,7 +92,7 @@ def completion_payload(row, settled, response, captured):
     # prompt (``user-<submission_id>``), which the queued admission ack could not name.
     # A local viewer's turn end recorded the session-cumulative stats (``session_usage.publish_usage``):
     # main's TUI read ``message.complete.usage`` for its status bar and ``/usage`` totals.
-    if isinstance((captured or {}).get('session_usage'), dict):
+    if captured and isinstance(captured.get('session_usage'), dict):
         from gateway.session_usage import tui_usage
         complete['usage'] = tui_usage(captured['session_usage'])
     if isinstance(captured_result.get('persisted_turn'), dict):
@@ -100,7 +109,9 @@ def _publish_completion(authority, live, ref, row, settled, response, captured):
     except Exception:
         logger.exception('Terminal control cleanup failed for admission %s', row['admission_id'])
     complete = completion_payload(row, settled, response, captured)
-    notice = owner_stop_notice(captured, settled['outcome'], row)
+    from session_rules.provider_verification import VERIFICATION_MARKER
+    notice = (None if VERIFICATION_MARKER in (row.get('payload') or {})
+              else owner_stop_notice(captured, settled['outcome'], row))
     if notice and not complete.get('warning'):
         # ``warning`` is the slot every surface already renders on message.complete (Ink activity
         # line, Desktop toast), so a turn the owner's stop cut short says why (#134889 F1).
@@ -165,7 +176,8 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
     ``(settled, response)`` before publication, so a publish failure is not a lost commit.
     The caller publishes idle ``session.info`` on the loop afterwards (bot receipt wakeups are tasks).
     """
-    from gateway.session_results import finish_result, prepare_result
+    from gateway.session_results import admission_result, finish_result, prepare_result
+    from session_rules.provider_verification import VERIFICATION_MARKER
     # Compaction, redaction and outcome flags are CPU-only.
     prepared = prepare_result(row, response, outcome, captured)
     admission_id = row['admission_id']
@@ -178,6 +190,8 @@ def commit_and_publish(authority, live, ref, row, response, outcome, captured, s
         settlement['settled'], settlement['response'] = finish_result(
             authority_persistence(authority), epoch=authority.epoch, row=row, response=response, outcome=outcome,
             result=captured, prepared=prepared, transfers=transfers)
+        if VERIFICATION_MARKER in row['payload']:
+            captured = admission_result(authority_persistence(authority), admission_id)
         with live.event_stream.lock:
             live.settling.pop(admission_id, None)
             _publish_completion(authority, live, ref, row, settlement['settled'], settlement['response'], captured)
