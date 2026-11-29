@@ -3085,6 +3085,8 @@ def _build_cli_parser():
 
     from hermes_cli.send_cmd import register_send_subparser
     register_send_subparser(subparsers)
+    from hermes_cli.reviewer_admission_cmd import register_reviewer_admission_subparser
+    register_reviewer_admission_subparser(subparsers)
 
     build_login_parser(subparsers, cmd_login=cmd_login)
     build_logout_parser(subparsers, cmd_logout=cmd_logout)
