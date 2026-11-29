@@ -1,8 +1,9 @@
 """Explicit-store review admission CLI; no ambient routing or automatic retries."""
 
 import argparse
-from contextlib import closing
+from contextlib import closing, contextmanager
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -159,6 +160,7 @@ _FIXED_ERRORS = {
     ),
     "packet_unreadable": "reviewer-admission: cannot read packet file",
     "store_unreadable": "reviewer-admission: admission store cannot be read",
+    "unexpected_error": "reviewer-admission: unexpected error",
 }
 
 
@@ -267,6 +269,32 @@ def _public_receipt(receipt, store=None, write=False):
     return result
 
 
+_SDK_LOGGER_NAMES = (
+    "openai", "openai._base_client", "openai._http_client",
+    "httpx", "httpcore", "httpcore.http11", "httpcore.connection",
+)
+
+
+@contextmanager
+def _quiet_sdk_logging():
+    """Keep OpenAI/httpx debug output off stderr for one dispatch attempt."""
+    previous = os.environ.pop("OPENAI_LOG", None)
+    saved = []
+    for name in _SDK_LOGGER_NAMES:
+        logger = logging.getLogger(name)
+        saved.append((logger, logger.level))
+        logger.setLevel(logging.WARNING)
+    try:
+        yield
+    finally:
+        for logger, level in saved:
+            logger.setLevel(level)
+        if previous is None:
+            os.environ.pop("OPENAI_LOG", None)
+        else:
+            os.environ["OPENAI_LOG"] = previous
+
+
 def _single_attempt_complete(session):
     # Explicit route configuration is independent of profiles and ordinary chat.
     # Each route entry pins account_id/model/base_url and names an api_key_env.
@@ -289,19 +317,20 @@ def _single_attempt_complete(session):
 
     # Unsupported binary text fails before opening a client; digesting stays byte-exact.
     content = session.packet.decode("utf-8")
-    import httpx
-    from openai import OpenAI
+    with _quiet_sdk_logging():
+        import httpx
+        from openai import OpenAI
 
-    with httpx.Client(follow_redirects=False, trust_env=False, timeout=60.0) as http_client:
-        with OpenAI(
-            api_key=api_key, base_url=base_url, max_retries=0, timeout=60.0,
-            organization="", project="", http_client=http_client,
-        ) as client:
-            return client.chat.completions.create(
-                model=session.route.model,
-                messages=[{"role": "user", "content": content}],
-                max_tokens=session.max_tokens,
-            )
+        with httpx.Client(follow_redirects=False, trust_env=False, timeout=60.0) as http_client:
+            with OpenAI(
+                api_key=api_key, base_url=base_url, max_retries=0, timeout=60.0,
+                organization="", project="", http_client=http_client,
+            ) as client:
+                return client.chat.completions.create(
+                    model=session.route.model,
+                    messages=[{"role": "user", "content": content}],
+                    max_tokens=session.max_tokens,
+                )
 
 
 def trusted_review_transport(session: ReviewSession, *, complete=None) -> ReviewResult:
@@ -409,6 +438,8 @@ def cmd_reviewer_admission(args, *, transport=None):
         return _reject("packet_unreadable", store, type(exc).__name__)
     except sqlite3.Error as exc:
         return _reject("store_unreadable", store, type(exc).__name__)
+    except Exception as exc:
+        return _reject("unexpected_error", store, type(exc).__name__)
     print(json.dumps(result, indent=2))
     return 0
 
@@ -422,16 +453,24 @@ def _attach_sanitizing_error(parser):
         parser.exit(2, f"{parser.prog}: error: {_sanitize_argparse_message(message)}\n")
 
     parser.error = error
+    # Unrecognized leftovers are otherwise reported by the top-level hermes
+    # parser. Fail here so the hook stays on this subparser only.
+    original = parser.parse_known_args
+
+    def parse_known_args(args=None, namespace=None):
+        namespace, extras = original(args, namespace)
+        if extras:
+            parser.error("unrecognized arguments: " + " ".join(str(item) for item in extras))
+        return namespace, extras
+
+    parser.parse_known_args = parse_known_args
 
 
-def register_reviewer_admission_subparser(subparsers, root_parser=None):
+def register_reviewer_admission_subparser(subparsers):
     parser = subparsers.add_parser(
         "reviewer-admission", help="Explicit opt-in private reviewer admission", allow_abbrev=False,
     )
     _attach_sanitizing_error(parser)
-    if root_parser is not None:
-        # Leftover/unrecognized arguments are reported by the top-level parser.
-        _attach_sanitizing_error(root_parser)
     commands = parser.add_subparsers(dest="admission_command", required=True)
     for name in ("issue", "revoke", "status", "dispatch"):
         command = commands.add_parser(name, allow_abbrev=False)

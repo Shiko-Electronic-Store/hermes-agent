@@ -48,7 +48,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.packet_path = Path(self.temp.name) / "packet.bin"
         self.packet_path.write_bytes(self.packet)
         self.parser = argparse.ArgumentParser()
-        cmd.register_reviewer_admission_subparser(self.parser.add_subparsers(dest="command"), root_parser=self.parser)
+        cmd.register_reviewer_admission_subparser(self.parser.add_subparsers(dest="command"))
         self.transport = Mock(return_value=ReviewResult("Synthetic review", "served-primary"))
         complete_patch = patch.object(
             cmd, "_single_attempt_complete", side_effect=AssertionError("unmocked completion"),
@@ -531,6 +531,37 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.assertFalse(self.store.exists())
         self.complete.assert_not_called()
 
+    def test_other_command_argparse_errors_are_not_sanitized(self):
+        root = argparse.ArgumentParser(prog="hermes")
+        subparsers = root.add_subparsers(dest="command")
+        other = subparsers.add_parser("send")
+        other.add_argument("message")
+        cmd.register_reviewer_admission_subparser(subparsers)
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit) as raised:
+            root.parse_args(["send", "hello", "--not-a-real-reviewer-admission-flag"])
+        self.assertEqual(raised.exception.code, 2)
+        text = err.getvalue()
+        self.assertIn("not-a-real-reviewer-admission-flag", text)
+        self.assertNotIn("invalid or unrecognized arguments", text)
+        secret_argv = self.argv("status") + ["--api-key=synthetic-parse-secret"]
+        err = io.StringIO()
+        with redirect_stderr(err), self.assertRaises(SystemExit):
+            self.parser.parse_args(secret_argv)
+        self.assertNotIn("synthetic-parse-secret", err.getvalue())
+
+    def test_unexpected_error_uses_catalog_and_drops_secret(self):
+        secret = 'api_key="prefix"synthetic-concat-secret'
+        self.issue()
+        with patch.object(cmd, "get_case_receipts", side_effect=ValueError("case_id=" + secret)):
+            rc, out, err = self.run_cli("status", grant_id=None, case_id="case-synthetic")
+        self.assertEqual((rc, out), (1, ""))
+        self.assertIn("unexpected error", err)
+        self.assertNotIn("admission denied", err)
+        self.assertNotIn(secret, err)
+        self.assertNotIn("synthetic-concat-secret", err)
+        self.assertNotIn("case_id=", err)
+
     def test_missing_packet_is_reported_without_dispatching(self):
         for action in ("issue", "dispatch"):
             rc, out, err = self.run_cli(
@@ -662,6 +693,76 @@ class TrustedReviewTransportTests(NoNetworkTests):
                     cmd.trusted_review_transport(replace(self.session, packet=b"\xff"))
         openai.OpenAI.assert_not_called()
         httpx.Client.assert_not_called()
+
+
+    def test_sdk_debug_logging_does_not_leak_request_body(self):
+        try:
+            import logging
+            import httpx
+            from openai import OpenAI  # noqa: F401
+        except ImportError:
+            self.skipTest("openai and httpx are required for the real-SDK logging regression")
+        secret = 'api_key="prefix"synthetic-concat-secret'
+        session = replace(self.session, packet=secret.encode("utf-8"))
+        completion = {
+            "id": "chatcmpl-synthetic",
+            "object": "chat.completion",
+            "created": 0,
+            "model": "primary",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Synthetic review"},
+                "finish_reason": "stop",
+            }],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
+        }
+
+        def handler(request):
+            return httpx.Response(200, json=completion, request=request)
+
+        class MockedClient(httpx.Client):
+            def __init__(self, *args, **kwargs):
+                kwargs["transport"] = httpx.MockTransport(handler)
+                super().__init__(*args, **kwargs)
+
+        out, err = io.StringIO(), io.StringIO()
+        openai_logger = logging.getLogger("openai")
+        httpx_logger = logging.getLogger("httpx")
+        previous_levels = (openai_logger.level, httpx_logger.level)
+        openai_logger.setLevel(logging.DEBUG)
+        httpx_logger.setLevel(logging.DEBUG)
+        handler_out = logging.StreamHandler(err)
+        handler_out.setLevel(logging.DEBUG)
+        for name in ("openai", "httpx", "httpcore"):
+            logging.getLogger(name).addHandler(handler_out)
+        restored = {}
+        try:
+            with patch.object(httpx, "Client", MockedClient):
+                with patch.dict(cmd.os.environ, {**self.route_env(), "OPENAI_LOG": "debug"}, clear=False):
+                    with redirect_stdout(out), redirect_stderr(err):
+                        result = cmd.trusted_review_transport(session)
+                    restored["openai_log"] = cmd.os.environ.get("OPENAI_LOG")
+                    restored["openai_level"] = openai_logger.level
+                    restored["httpx_level"] = httpx_logger.level
+        finally:
+            for name in ("openai", "httpx", "httpcore"):
+                logging.getLogger(name).removeHandler(handler_out)
+            openai_logger.setLevel(previous_levels[0])
+            httpx_logger.setLevel(previous_levels[1])
+        self.assertEqual(result, ReviewResult("Synthetic review", "primary"))
+        combined = out.getvalue() + err.getvalue()
+        self.assertNotIn(secret, combined)
+        self.assertNotIn("synthetic-concat-secret", combined)
+        self.assertNotIn("synthetic-credential", combined)
+        self.assertNotIn("Building HTTP request", combined)
+        self.assertNotIn("HTTP Request: POST", combined)
+        self.assertNotIn(secret.encode("utf-8").decode("utf-8"), combined)
+        lowered = combined.lower()
+        self.assertNotIn('"content"', lowered)
+        self.assertEqual(restored["openai_log"], "debug")
+        self.assertEqual(restored["openai_level"], logging.DEBUG)
+        self.assertEqual(restored["httpx_level"], logging.DEBUG)
+
 
 
 if __name__ == "__main__":
