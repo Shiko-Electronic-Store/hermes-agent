@@ -59,7 +59,7 @@ _FLAG = re.compile(
 
 def _redact_following_value(value, start):
     """Redact a quoted or unquoted value that begins at start; return (text, end)."""
-    if start < len(value) and value[start] in "\"'":
+    if start < len(value) and value[start] in "\"'`":
         end = _end_of_quoted(value, start)
         return value[start] + "[redacted]" + value[start], end
     token = re.match(r"\S+", value[start:])
@@ -71,6 +71,8 @@ def _sanitize_string(value):
         return value
     # Redact an Authorization header through the end of the line, including Digest params.
     value = re.sub(r"(?i)(authorization\s*[:=])[^\n]*", r"\1 [redacted]", value)
+    # Redact URL userinfo (user:pass@) in receipt, status, and stderr strings.
+    value = re.sub(r"(?i)(https?://[^/@\s]+):([^@/\s]+)@", r"\1:[redacted]@", value)
     pieces = []
     cursor = 0
     for match in _ASSIGNMENT.finditer(value):

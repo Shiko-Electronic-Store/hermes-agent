@@ -287,7 +287,9 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                 "{\"api_key\": \"synthetic-json-secret\"}\n"
                 "{\"Authorization\": \"Bearer xyz-secret\"}\n"
                 "Authorization=Bearer synthetic-eq-bearer\n"
-                "Authorization=Basic synthetic-eq-basic"
+                "Authorization=Basic synthetic-eq-basic\n"
+                "password: `synthetic backtick password`\n"
+                "https://user:synthetic-url-secret@example.invalid"
             ),
         })
         with closing(sqlite3.connect(self.store)) as conn, conn:
@@ -312,7 +314,8 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                                "synthetic-digest-secret", "synthetic-bare-token",
                                "apostrophe's secret", "xyz-secret",
                                "synthetic-eq-bearer", "synthetic-eq-basic",
-                               "c3ludGhldGljOnNlY3JldA==", "Synthetic packet"):
+                               "c3ludGhldGljOnNlY3JldA==", "Synthetic packet",
+                               "synthetic backtick password", "synthetic-url-secret"):
                     self.assertNotIn(secret.lower(), lowered)
                 def reject_secret_keys(value):
                     if isinstance(value, dict):
@@ -358,6 +361,28 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.assertEqual((rc, out), (3, ""))
         self.assertNotIn("synthetic-request-secret", err.lower())
         self.transport.assert_called_once()
+        # Backtick-quoted values and URL userinfo must not leak on failure or reconcile.
+        for request_id in (
+            "password: `synthetic-backtick-secret`",
+            "https://user:synthetic-url-secret@example.invalid",
+        ):
+            self.issue()
+            rc, out, err = self.run_cli(
+                "dispatch", transport=Mock(side_effect=RuntimeError("synthetic timeout")),
+                request_id=request_id,
+            )
+            self.assertEqual((rc, out), (1, ""))
+            lowered = err.lower()
+            self.assertNotIn("synthetic-backtick-secret", lowered)
+            self.assertNotIn("synthetic-url-secret", lowered)
+            rc, out, err = self.run_cli(
+                "dispatch", transport=Mock(side_effect=AssertionError("must not resend")),
+                request_id=request_id,
+            )
+            self.assertEqual((rc, out), (3, ""))
+            lowered = err.lower()
+            self.assertNotIn("synthetic-backtick-secret", lowered)
+            self.assertNotIn("synthetic-url-secret", lowered)
         # Argparse conversion and usage errors must be sanitized too.
         for argv in (
             self.argv("issue", max_tokens="api_key=synthetic-parse-secret"),
