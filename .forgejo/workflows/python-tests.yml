@@ -1,0 +1,70 @@
+name: python tests
+# Runs the Python tests for the areas a change touches, on the org runners (label zc-ci).
+# Which tests: .forgejo/scripts/changed_tests.py. How: this tree's pinned uv lockfile and scripts/run_tests.sh,
+# so the interpreter and per-file isolation match .github/workflows/tests.yml. No secrets, no deploy,
+# no network beyond the pinned package downloads.
+on:
+  pull_request:
+  push:
+    branches: ['main']
+permissions:
+  contents: read
+jobs:
+  python-tests:
+    runs-on: zc-ci
+    timeout-minutes: 30
+    env:
+      BASE_REF: ${{ github.base_ref || 'main' }}
+      BEFORE_SHA: ${{ github.event.before }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Pick the tests for this change
+        id: pick
+        run: |
+          set -eu
+          base=""
+          case "${BEFORE_SHA:-}" in ""|0000000000000000000000000000000000000000) ;; *) base="$BEFORE_SHA" ;; esac
+          [ -n "$base" ] || base="$(git merge-base HEAD "origin/$BASE_REF")" || base=""
+          [ -n "$base" ] || { echo "no merge base with origin/$BASE_REF: cannot tell what changed"; exit 1; }
+          python3 .forgejo/scripts/changed_tests.py --base "$base" > "$RUNNER_TEMP/targets.txt"
+          echo "count=$(wc -l < "$RUNNER_TEMP/targets.txt")" >> "$GITHUB_OUTPUT"
+          cat "$RUNNER_TEMP/targets.txt"
+      # main has no .github/actions/setup-pm or pm/lock.json (those live on
+      # release/shiko-live). Use this tree's pinned uv + lockfile, same as
+      # .github/workflows/tests.yml, so the runner still matches CI.
+      - name: Install uv
+        if: steps.pick.outputs.count != '0'
+        uses: astral-sh/setup-uv@fac544c07dec837d0ccb6301d7b5580bf5edae39 # 8.2.0
+        with:
+          version: "0.9.28"
+          enable-cache: false
+          cache-dependency-glob: |
+            pyproject.toml
+            uv.lock
+      - name: Set up Python 3.11
+        if: steps.pick.outputs.count != '0'
+        run: uv python install 3.11
+      - name: Install locked test dependencies
+        if: steps.pick.outputs.count != '0'
+        uses: ./.github/actions/retry
+        with:
+          command: uv sync --locked --python 3.11 --extra all --extra dev --extra anthropic --extra mistral --extra fal --extra modal --extra daytona --extra hindsight --extra parallel-web
+      - name: Run the selected tests
+        if: steps.pick.outputs.count != '0'
+        env:
+          HERMES_TEST_FILE_TIMEOUT: '300'
+          OPENROUTER_API_KEY: ''
+          OPENAI_API_KEY: ''
+          NOUS_API_KEY: ''
+        run: |
+          set -eu
+          mapfile -t targets < "$RUNNER_TEMP/targets.txt"
+          scripts/run_tests.sh "${targets[@]}"
+      - name: Check the checkout is clean
+        if: steps.pick.outputs.count != '0'
+        run: |
+          status="$(git status --porcelain=v1 --untracked-files=normal)"
+          if [ -n "$status" ]; then echo "tests left files behind:"; echo "$status"; exit 1; fi

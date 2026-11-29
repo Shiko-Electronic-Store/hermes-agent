@@ -14,10 +14,14 @@ name: CI
 # Do not add ``secrets: inherit`` or GitHub App credentials here. Trusted
 # main-only automation uses protected environments in its own workflows.
 
+# This GitHub-oriented orchestrator cannot run on this Forgejo: it needs
+# ubuntu-latest and a web of reusable workflows, and the check failed in 0s
+# with no test log (PR 11, run 65). The native CI here is
+# .forgejo/workflows/python-tests.yml. Auto pull_request/push triggers are
+# disabled so that phantom failure cannot keep a Forgejo PR red. Manual
+# dispatch is kept.
 on:
-  pull_request:
-  push:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
