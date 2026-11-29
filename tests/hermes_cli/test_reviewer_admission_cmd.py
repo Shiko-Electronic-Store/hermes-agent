@@ -363,12 +363,16 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             self.argv("issue", max_tokens="api_key=synthetic-parse-secret"),
             self.argv("issue", expires_at="api_key=synthetic-parse-secret"),
             self.argv("status") + ["--api-key=synthetic-parse-secret"],
+            self.argv("status") + ["--api-key", "synthetic-parse-secret"],
+            self.argv("status") + ["--access-token", "synthetic-parse-secret"],
+            self.argv("status") + ["--api-key=leading synthetic-parse-secret"],
         ):
             errbuf = io.StringIO()
             with redirect_stderr(errbuf), self.assertRaises(SystemExit) as raised:
                 self.parser.parse_args(argv)
             self.assertEqual(raised.exception.code, 2)
-            self.assertNotIn("synthetic-parse-secret", errbuf.getvalue().lower())
+            err = errbuf.getvalue().lower()
+            self.assertNotIn("synthetic-parse-secret", err)
 
     def test_default_transport_calls_mocked_complete_and_uses_response_model(self):
         self.issue()

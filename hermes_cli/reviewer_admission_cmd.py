@@ -52,6 +52,49 @@ def _end_of_quoted(value, start):
     return len(value)
 
 
+_FLAG = re.compile(
+    r"(?i)(--?" + _CREDENTIAL_NAME.pattern[len("(?i)"):] + r")(?=\s)"
+)
+_UNRECOGNIZED_ARGUMENTS = re.compile(r"(?i)(unrecognized arguments:\s*)(.*)$")
+
+
+def _redact_following_value(value, start):
+    """Redact a quoted or unquoted value that begins at start; return (text, end)."""
+    if start < len(value) and value[start] in "\"'":
+        end = _end_of_quoted(value, start)
+        return value[start] + "[redacted]" + value[start], end
+    token = re.match(r"\S+", value[start:])
+    return "[redacted]", start + (len(token.group(0)) if token else 0)
+
+
+def _redact_cli_payload(payload):
+    """Redact argv values in an unrecognized-arguments payload; keep flag names."""
+    pieces = []
+    index = 0
+    length = len(payload)
+    while index < length:
+        if payload[index].isspace():
+            start = index
+            while index < length and payload[index].isspace():
+                index += 1
+            pieces.append(payload[start:index])
+            continue
+        if payload[index] in "\"'":
+            redacted, index = _redact_following_value(payload, index)
+            pieces.append(redacted)
+            continue
+        token = re.match(r"\S+", payload[index:]).group(0)
+        if token.startswith("-") and "=" in token:
+            name, _sep, _value = token.partition("=")
+            pieces.append(name + "=[redacted]")
+        elif token.startswith("-"):
+            pieces.append(token)
+        else:
+            pieces.append("[redacted]")
+        index += len(token)
+    return "".join(pieces)
+
+
 def _sanitize_string(value):
     if not isinstance(value, str):
         return value
@@ -64,17 +107,34 @@ def _sanitize_string(value):
         if match.start() < cursor:
             continue
         pieces.append(value[cursor:match.end()])
-        index = match.end()
-        if index < len(value) and value[index] in "\"'":
-            end = _end_of_quoted(value, index)
-            pieces.append(value[index] + "[redacted]" + value[index])
-            cursor = end
-        else:
-            token = re.match(r"\S+", value[index:])
-            pieces.append("[redacted]")
-            cursor = index + (len(token.group(0)) if token else 0)
+        redacted, cursor = _redact_following_value(value, match.end())
+        pieces.append(redacted)
+    pieces.append(value[cursor:])
+    value = "".join(pieces)
+    # Space-delimited CLI flags: --api-key VALUE / --access-token 'quoted value'
+    pieces = []
+    cursor = 0
+    for match in _FLAG.finditer(value):
+        if match.start() < cursor:
+            continue
+        space = re.match(r"\s+", value[match.end():])
+        if not space:
+            continue
+        index = match.end() + space.end()
+        pieces.append(value[cursor:index])
+        redacted, cursor = _redact_following_value(value, index)
+        pieces.append(redacted)
     pieces.append(value[cursor:])
     return "".join(pieces)
+
+
+def _sanitize_argparse_message(message):
+    """Sanitize argparse errors and redact every value in unrecognized-arguments payloads."""
+    text = _sanitize_string(str(message))
+    match = _UNRECOGNIZED_ARGUMENTS.search(text)
+    if not match:
+        return text
+    return text[:match.start(2)] + _redact_cli_payload(match.group(2))
 
 def _safe_fields(value, keys):
     # Do not recursively print unknown blobs, even under an otherwise known key.
@@ -246,7 +306,7 @@ def _attach_sanitizing_error(parser):
 
     def error(message):
         parser.print_usage(sys.stderr)
-        parser.exit(2, f"{parser.prog}: error: {_sanitize_string(str(message))}\n")
+        parser.exit(2, f"{parser.prog}: error: {_sanitize_argparse_message(message)}\n")
 
     parser.error = error
 
