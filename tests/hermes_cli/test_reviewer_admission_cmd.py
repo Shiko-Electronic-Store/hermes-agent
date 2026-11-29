@@ -121,15 +121,28 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.assertEqual((rc, err), (0, ""))
         receipt = json.loads(out)
         self.assertEqual(receipt["packet_digest"], digest)
-        for key in ("grant_id", "request_id", "case_id", "reviewer_principal",
-                    "author_principal", "route_id", "account_id", "model", "session_id",
-                    "claimed_at", "text", "served_model", "timestamp"):
+        self.assertEqual(receipt["grant_id"], self.grant_id)
+        for key in ("grant_id", "packet_digest", "session_id", "claimed_at", "timestamp"):
             self.assertIn(key, receipt)
+        for key in ("text", "served_model", "request_id", "case_id", "reviewer_principal",
+                    "author_principal", "route_id", "account_id", "model"):
+            self.assertNotIn(key, receipt)
+        self.assertTrue(receipt["text_present"])
+        self.assertEqual(receipt["text_chars"], len("Synthetic review"))
+        self.assertTrue(receipt["receipt_written"])
+        stored = get_claim(self.grant_id, store_path=self.store)["receipt"]
+        self.assertEqual(stored["text"], "Synthetic review")
+        self.assertEqual(stored["served_model"], "served-primary")
+        artifact = cmd._receipt_artifact_path(self.store, receipt["grant_id"], receipt["session_id"])
+        self.assertEqual(oct(artifact.stat().st_mode & 0o777), "0o600")
+        self.assertEqual(json.loads(artifact.read_text())["text"], "Synthetic review")
         self.transport.assert_called_once()
         rc, out, err = self.run_cli("status", case_id="case-synthetic")
         self.assertEqual((rc, err), (0, ""))
-        self.assertEqual(json.loads(out)["receipt"], receipt)
-        self.assertEqual(json.loads(out)["receipts"], [receipt])
+        status = json.loads(out)
+        self.assertEqual(status["receipt"], receipt)
+        self.assertEqual(status["receipts"], [receipt])
+        self.assertEqual(status["receipt_count"], 1)
         self.complete.assert_not_called()
 
     def test_missing_store_is_default_off_for_all_read_and_dispatch_paths(self):
@@ -141,26 +154,26 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                 rc, out, err = self.run_cli(action, transport=self.transport, **overrides)
                 self.assertEqual(rc, 1)
                 self.assertEqual(out, "")
-                self.assertIn("admission store unavailable; issue a grant first", err)
+                self.assertIn("admission denied", err)
                 self.assertFalse(self.store.exists())
         self.transport.assert_not_called()
         self.complete.assert_not_called()
 
     def test_issue_refuses_author_reviewer_expiry_and_invalid_token_limits(self):
-        for overrides, message in (
-            ({"reviewer": "author-synthetic"}, "independent"),
-            ({"expires_at": time.time() - 1}, "future"),
-            ({"expires_in": -60}, "future"),
-            ({"expires_in": 0}, "future"),
-            ({"expires_at": "nan"}, "finite"),
-            ({"expires_in": "inf"}, "finite"),
-            ({"max_tokens": 0}, "positive integer"),
-            ({"reviewer": " reviewer-synthetic"}, "canonical"),
+        for overrides in (
+            {"reviewer": "author-synthetic"},
+            {"expires_at": time.time() - 1},
+            {"expires_in": -60},
+            {"expires_in": 0},
+            {"expires_at": "nan"},
+            {"expires_in": "inf"},
+            {"max_tokens": 0},
+            {"reviewer": " reviewer-synthetic"},
         ):
             with self.subTest(overrides=overrides):
                 rc, out, err = self.run_cli("issue", **overrides)
                 self.assertEqual((rc, out), (1, ""))
-                self.assertIn(message, err)
+                self.assertIn("admission denied", err)
         self.complete.assert_not_called()
 
     def test_absolute_expiry_and_default_token_limit(self):
@@ -198,7 +211,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         )
         rc, out, err = self.run_cli("dispatch", transport=self.transport)
         self.assertEqual((rc, out), (1, ""))
-        self.assertIn("revoked or expired", err)
+        self.assertIn("admission denied", err)
         self.transport.assert_not_called()
 
     def test_unknown_grant_refused_by_revoke_and_status(self):
@@ -207,7 +220,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             with self.subTest(action=action):
                 rc, out, err = self.run_cli(action, grant_id="unknown-grant")
                 self.assertEqual((rc, out), (1, ""))
-                self.assertIn("unknown grant", err)
+                self.assertIn("admission denied", err)
 
     def test_completed_dispatch_returns_original_receipt_without_resending(self):
         self.issue()
@@ -218,7 +231,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             self.assertEqual(self.run_cli("dispatch", transport=forbidden), (0, original, ""))
         rc, out, err = self.run_cli("dispatch", transport=forbidden, request_id="other-request")
         self.assertEqual((rc, out), (1, ""))
-        self.assertIn("different request", err)
+        self.assertIn("admission denied", err)
         forbidden.assert_not_called()
         self.transport.assert_called_once()
 
@@ -232,13 +245,17 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         for request_id in ("request-original", "request-new-wake"):
             rc, out, err = self.run_cli("dispatch", transport=self.transport, request_id=request_id)
             self.assertEqual((rc, out), (3, ""))
-            self.assertIn("request-original", err)
+            self.assertNotIn("request-original", err)
             self.assertIn("reconciliation required", err)
         self.transport.assert_called_once()
         rc, out, err = self.run_cli("status")
         self.assertEqual((rc, err), (0, ""))
-        self.assertEqual(json.loads(out)["claim"]["request_id"], "request-original")
-        self.assertIsNone(json.loads(out)["receipt"])
+        status = json.loads(out)
+        self.assertIsNotNone(status["claim"])
+        self.assertNotIn("request_id", status["claim"])
+        self.assertIsNone(status["receipt"])
+        self.assertEqual(status["grant"]["state"], "claimed")
+        self.assertEqual(get_claim(self.grant_id, store_path=self.store)["request_id"], "request-original")
 
     def test_request_identifier_cannot_move_to_another_grant(self):
         self.issue()
@@ -246,7 +263,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.issue()
         rc, out, err = self.run_cli("dispatch", transport=self.transport)
         self.assertEqual((rc, out), (1, ""))
-        self.assertIn("already belongs to another grant", err)
+        self.assertIn("admission denied", err)
         self.transport.assert_called_once()
 
     def test_revoke_blocks_new_dispatch_and_retains_completed_receipts(self):
@@ -255,7 +272,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             self.assertEqual(self.run_cli("revoke")[0], 0)
         rc, out, err = self.run_cli("dispatch", transport=self.transport)
         self.assertEqual((rc, out), (1, ""))
-        self.assertIn("revoked", err)
+        self.assertIn("admission denied", err)
         self.transport.assert_not_called()
         self.issue()
         rc, original, err = self.run_cli("dispatch", transport=self.transport)
@@ -265,6 +282,45 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.assertEqual((rc, err), (0, ""))
         self.assertEqual(json.loads(out)["receipt"], json.loads(original))
         self.assertIsNotNone(json.loads(out)["grant"]["revoked_at"])
+
+    def test_allowlist_output_never_echoes_secrets_from_any_input_path(self):
+        secrets = (
+            'api_key="prefix"synthetic-concat-secret',
+            "password: `synthetic-backtick-secret`",
+            "https://user:alpha:synthetic-colon-secret@example.invalid",
+        )
+        for index, secret in enumerate(secrets):
+            with self.subTest(secret=secret):
+                request_id = f"request-allowlist-{index}"
+                rc, out, err = self.run_cli(
+                    "issue", case_id=secret, route_id=secret,
+                    account_id=secret, model=secret,
+                )
+                self.assertEqual(rc, 0, err)
+                for blob in (out, err):
+                    self.assertNotIn(secret, blob)
+                grant_id = json.loads(out)["grant_id"]
+                self.grant_id = grant_id
+                transport = Mock(return_value=ReviewResult(secret, secret))
+                rc, out, err = self.run_cli(
+                    "dispatch", transport=transport, request_id=request_id,
+                    case_id=secret, route_id=secret, account_id=secret, model=secret,
+                )
+                self.assertEqual(rc, 0, err)
+                for blob in (out, err):
+                    self.assertNotIn(secret, blob)
+                receipt = json.loads(out)
+                self.assertNotIn("text", receipt)
+                self.assertTrue(receipt["text_present"])
+                self.assertEqual(receipt["text_chars"], len(secret))
+                stored = get_claim(grant_id, store_path=self.store)["receipt"]
+                self.assertEqual(stored["text"], secret)
+                rc, out, err = self.run_cli("status", case_id=secret)
+                self.assertEqual((rc, err), (0, ""))
+                self.assertNotIn(secret, out)
+                debug_log = Path(str(self.store) + ".debug.log")
+                if debug_log.is_file():
+                    self.assertEqual(oct(debug_log.stat().st_mode & 0o777), "0o600")
 
     def test_status_and_dispatch_strip_unknown_secret_fields_and_nested_blobs(self):
         self.issue()
@@ -290,7 +346,8 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                 "Authorization=Basic synthetic-eq-basic\n"
                 "password: `synthetic backtick password`\n"
                 "https://user:synthetic-url-secret@example.invalid\n"
-                "https://user:alpha:synthetic-colon-secret@example.invalid"
+                "https://user:alpha:synthetic-colon-secret@example.invalid\n"
+                "api_key=\"prefix\"synthetic-concat-secret"
             ),
         })
         with closing(sqlite3.connect(self.store)) as conn, conn:
@@ -317,7 +374,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                                "synthetic-eq-bearer", "synthetic-eq-basic",
                                "c3ludGhldGljOnNlY3JldA==", "Synthetic packet",
                                "synthetic backtick password", "synthetic-url-secret",
-                               "synthetic-colon-secret"):
+                               "synthetic-colon-secret", "synthetic-concat-secret"):
                     self.assertNotIn(secret.lower(), lowered)
                 def reject_secret_keys(value):
                     if isinstance(value, dict):
@@ -329,24 +386,17 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                         for inner in value:
                             reject_secret_keys(inner)
                 reject_secret_keys(json.loads(out))
-                self.assertIn("[redacted]", lowered)
-                self.assertIn("authorization: [redacted]", lowered)
-                self.assertIn("api_key=[redacted]", lowered)
-                self.assertIn("token=[redacted]", lowered)
-                def collect_text(value):
-                    found = []
+                def reject_text_key(value):
                     if isinstance(value, dict):
-                        if type(value.get("text")) is str:
-                            found.append(value["text"])
+                        self.assertNotIn("text", value)
+                        self.assertNotIn("served_model", value)
                         for inner in value.values():
-                            found.extend(collect_text(inner))
+                            reject_text_key(inner)
                     elif isinstance(value, list):
                         for inner in value:
-                            found.extend(collect_text(inner))
-                    return found
-                self.assertTrue(any(
-                    '"api_key": "[redacted]"' in body for body in collect_text(json.loads(out))
-                ))
+                            reject_text_key(inner)
+                reject_text_key(json.loads(out))
+                self.assertNotIn("synthetic review", out.lower())
         # Use a valid unclaimed grant so the failure and reconciliation
         # paths actually run (an unknown grant is refused before transport).
         self.issue()
@@ -368,6 +418,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             "password: `synthetic-backtick-secret`",
             "https://user:synthetic-url-secret@example.invalid",
             "https://user:alpha:synthetic-colon-secret@example.invalid",
+            'api_key="prefix"synthetic-concat-secret',
         ):
             self.issue()
             rc, out, err = self.run_cli(
@@ -380,6 +431,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             self.assertNotIn("synthetic-url-secret", lowered)
             self.assertNotIn("synthetic-colon-secret", lowered)
             self.assertNotIn("alpha:synthetic", lowered)
+            self.assertNotIn("synthetic-concat-secret", lowered)
             rc, out, err = self.run_cli(
                 "dispatch", transport=Mock(side_effect=AssertionError("must not resend")),
                 request_id=request_id,
@@ -390,6 +442,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             self.assertNotIn("synthetic-url-secret", lowered)
             self.assertNotIn("synthetic-colon-secret", lowered)
             self.assertNotIn("alpha:synthetic", lowered)
+            self.assertNotIn("synthetic-concat-secret", lowered)
         # Argparse conversion and usage errors must be sanitized too.
         for argv in (
             self.argv("issue", max_tokens="api_key=synthetic-parse-secret"),
@@ -404,6 +457,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             self.argv("issue") + ["--included=api_key=leading synthetic-parse-secret"],
             self.argv("issue") + ["--included=api_key=leading\nsynthetic-parse-secret"],
             self.argv("status") + ["--help=api_key=leading synthetic-parse-secret"],
+            self.argv("status") + ['--api-key="prefix"synthetic-parse-secret'],
         ):
             errbuf = io.StringIO()
             with redirect_stderr(errbuf), self.assertRaises(SystemExit) as raised:
@@ -418,7 +472,12 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.complete.return_value = response(model="actual-response-model")
         rc, out, err = self.run_cli("dispatch")
         self.assertEqual((rc, err), (0, ""))
-        self.assertEqual(json.loads(out)["served_model"], "actual-response-model")
+        self.assertNotIn("served_model", json.loads(out))
+        self.assertNotIn("actual-response-model", out)
+        self.assertEqual(
+            get_claim(self.grant_id, store_path=self.store)["receipt"]["served_model"],
+            "actual-response-model",
+        )
         self.complete.assert_called_once()
 
     def test_fallback_and_ineligible_routes_cannot_be_expressed(self):
@@ -468,7 +527,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             self.parser.parse_args(["reviewer-admission"])
         rc, out, err = self.run_cli("status", grant_id=None)
         self.assertEqual((rc, out), (1, ""))
-        self.assertIn("--grant-id and/or --case-id", err)
+        self.assertIn("admission denied", err)
         self.assertFalse(self.store.exists())
         self.complete.assert_not_called()
 

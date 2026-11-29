@@ -141,6 +141,132 @@ def _safe_fields(value, keys):
     return result
 
 
+_PUBLIC_ID_KEYS = ("grant_id", "packet_digest", "session_id")
+_PUBLIC_NUMERIC_KEYS = (
+    "max_tokens", "tools_allowed", "fallback_allowed", "parent_allowed",
+    "expires_at", "revoked_at", "claimed_at", "timestamp",
+)
+_HEX_ID = re.compile(r"^[A-Fa-f0-9]{32,64}$")
+_FIXED_ERRORS = {
+    "admission_denied": "reviewer-admission: admission denied",
+    "reconciliation_required": (
+        "reviewer-admission: reconciliation required; inspect status and "
+        "reconcile any unresolved claim; no automatic resend"
+    ),
+    "dispatch_failed": (
+        "reviewer-admission: dispatch failed; inspect status and "
+        "reconcile any unresolved claim; no automatic resend"
+    ),
+    "packet_unreadable": "reviewer-admission: cannot read packet file",
+    "store_unreadable": "reviewer-admission: admission store cannot be read",
+}
+
+
+def _is_public_id(value):
+    return type(value) is str and _HEX_ID.fullmatch(value) is not None
+
+
+def _public_fields(value):
+    """Allowlist-only projection: generated ids and numeric fields, never free-form text."""
+    result = {}
+    if not isinstance(value, dict):
+        return result
+    for key in _PUBLIC_ID_KEYS:
+        item = value.get(key)
+        if _is_public_id(item):
+            result[key] = item
+    for key in _PUBLIC_NUMERIC_KEYS:
+        if key not in value:
+            continue
+        item = value[key]
+        if item is None or type(item) in (int, float, bool):
+            result[key] = item
+    return result
+
+
+def _grant_state(grant, claim):
+    if grant and grant.get("revoked_at") is not None:
+        return "revoked"
+    receipt = None if not claim else claim.get("receipt")
+    if receipt:
+        return "completed"
+    if claim is not None:
+        return "claimed"
+    return "issued"
+
+
+def _debug_log(store, event, detail=""):
+    """Append operator detail to a 600 sibling log; never print it."""
+    if store is None:
+        return
+    path = Path(str(store) + ".debug.log")
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            line = event if not detail else event + " " + _sanitize_string(str(detail))
+            os.write(fd, (line.rstrip() + "\n").encode("utf-8", "replace"))
+        finally:
+            os.close(fd)
+    except OSError:
+        return
+
+
+def _reject(code, store=None, detail=""):
+    _debug_log(store, code, detail)
+    print(_FIXED_ERRORS[code], file=sys.stderr)
+    return 3 if code == "reconciliation_required" else 1
+
+
+def _receipt_artifact_path(store, grant_id, session_id):
+    if store is None or not _is_public_id(grant_id) or not _is_public_id(session_id):
+        return None
+    return Path(str(store) + ".receipts") / f"{grant_id}-{session_id}.json"
+
+
+def _write_receipt_artifact(store, receipt):
+    grant_id = receipt.get("grant_id")
+    session_id = receipt.get("session_id")
+    path = _receipt_artifact_path(store, grant_id, session_id)
+    if path is None:
+        return False
+    directory = path.parent
+    directory.mkdir(mode=0o700, exist_ok=True)
+    try:
+        os.chmod(directory, 0o700)
+    except OSError:
+        pass
+    payload = {
+        "grant_id": grant_id,
+        "session_id": session_id,
+        "text": receipt.get("text"),
+        "served_model": receipt.get("served_model"),
+    }
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, (json.dumps(payload, indent=2) + "\n").encode("utf-8"))
+    finally:
+        os.close(fd)
+    return True
+
+
+def _public_receipt(receipt, store=None, write=False):
+    if not receipt:
+        return None
+    result = _public_fields(receipt)
+    text = receipt.get("text")
+    result["text_present"] = type(text) is str
+    if type(text) is str:
+        result["text_chars"] = len(text)
+    if write and store is not None:
+        result["receipt_written"] = _write_receipt_artifact(store, receipt)
+    else:
+        path = _receipt_artifact_path(store, receipt.get("grant_id"), receipt.get("session_id"))
+        result["receipt_written"] = bool(path and path.is_file())
+    return result
+
+
 def _single_attempt_complete(session):
     # Explicit route configuration is independent of profiles and ordinary chat.
     # Each route entry pins account_id/model/base_url and names an api_key_env.
@@ -216,19 +342,24 @@ def _status(args):
             ).fetchone()
         if row is None:
             raise AdmissionDenied("unknown grant")
-        result["grant"] = _safe_fields(dict(row), _GRANT_KEYS)
-        result["claim"] = None if claim is None else _safe_fields(claim, _RECEIPT_KEYS)
+        grant = dict(row)
+        result["grant"] = _public_fields(grant)
+        result["grant"]["state"] = _grant_state(grant, claim)
+        result["claim"] = None if claim is None else _public_fields(claim)
         receipt = None if claim is None else claim.get("receipt")
-        result["receipt"] = None if receipt is None else _safe_fields(receipt, _RECEIPT_KEYS)
+        result["receipt"] = _public_receipt(receipt, store=args.store, write=False)
     if args.case_id is not None:
-        result["receipts"] = [
-            _safe_fields(receipt, _RECEIPT_KEYS)
+        receipts = [
+            _public_receipt(receipt, store=args.store, write=False)
             for receipt in get_case_receipts(args.case_id, store_path=args.store)
         ]
+        result["receipts"] = receipts
+        result["receipt_count"] = len(receipts)
     return result
 
 
 def cmd_reviewer_admission(args, *, transport=None):
+    store = getattr(args, "store", None)
     try:
         if args.admission_command == "issue":
             packet = Path(args.packet).read_bytes()
@@ -238,10 +369,12 @@ def cmd_reviewer_admission(args, *, transport=None):
                 reviewer_principal=args.reviewer, author_principal=args.author,
                 route=_route(args), expires_at=expires_at, max_tokens=args.max_tokens,
             )
-            result = {"grant_id": grant_id, "packet_digest": packet_digest(packet)}
+            result = _public_fields({"grant_id": grant_id, "packet_digest": packet_digest(packet)})
         elif args.admission_command == "revoke":
             revoke_grant(args.grant_id, store_path=args.store)
-            result = {"grant_id": args.grant_id, "revoked": True}
+            result = {"revoked": True}
+            if _is_public_id(args.grant_id):
+                result["grant_id"] = args.grant_id
         elif args.admission_command == "status":
             if args.grant_id is None and args.case_id is None:
                 raise AdmissionDenied("status requires --grant-id and/or --case-id")
@@ -262,29 +395,20 @@ def cmd_reviewer_admission(args, *, transport=None):
                 raise
             except AdmissionDenied:
                 raise
-            except Exception:
+            except Exception as exc:
                 # Provider errors can embed credentials or request bodies. Never echo them.
-                print(
-                    f"reviewer-admission: dispatch failed for request {_sanitize_string(args.request_id)}; "
-                    "inspect status and reconcile any unresolved claim; no automatic resend",
-                    file=sys.stderr,
-                )
-                return 1
-            result = _safe_fields(receipt, _RECEIPT_KEYS)
+                return _reject("dispatch_failed", store, type(exc).__name__)
+            result = _public_receipt(receipt, store=args.store, write=True)
         else:
             raise AdmissionDenied("unknown admission command")
     except ReconciliationRequired as exc:
-        print(f"reviewer-admission: {_sanitize_string(str(exc))}", file=sys.stderr)
-        return 3
+        return _reject("reconciliation_required", store, type(exc).__name__)
     except AdmissionDenied as exc:
-        print(f"reviewer-admission: {_sanitize_string(str(exc))}", file=sys.stderr)
-        return 1
-    except OSError:
-        print("reviewer-admission: cannot read packet file", file=sys.stderr)
-        return 1
-    except sqlite3.Error:
-        print("reviewer-admission: admission store cannot be read", file=sys.stderr)
-        return 1
+        return _reject("admission_denied", store, type(exc).__name__)
+    except OSError as exc:
+        return _reject("packet_unreadable", store, type(exc).__name__)
+    except sqlite3.Error as exc:
+        return _reject("store_unreadable", store, type(exc).__name__)
     print(json.dumps(result, indent=2))
     return 0
 
