@@ -28,15 +28,26 @@ _RECEIPT_KEYS = (
     "author_principal", "route_id", "account_id", "model", "session_id",
     "claimed_at", "text", "served_model", "timestamp",
 )
+_CREDENTIAL_NAME = r"(?:api[_-]?key|access[_-]?token|secret|password)"
 _SECRET_IN_TEXT = (
-    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"),
-    re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*)\S+"),
+    # Authorization: Bearer|Basic|Digest <token>
+    (re.compile(r"(?i)(authorization\s*:\s*\S+\s+)\S+"), r"\1[redacted]"),
+    # password: "multi word secret" or api_key='value'
+    (re.compile(r"(?i)((?:" + _CREDENTIAL_NAME + r")\s*[:=]\s*)([\"'])([^\"']*)\2"),
+     r"\1\2[redacted]\2"),
+    # {"api_key": "value"}
+    (re.compile(r"(?i)(([\"'])(?:" + _CREDENTIAL_NAME + r")\2\s*:\s*)([\"'])([^\"']*)\3"),
+     r"\1\3[redacted]\3"),
+    # api_key=unquoted-value
+    (re.compile(r"(?i)((?:" + _CREDENTIAL_NAME + r")\s*[:=]\s*)(?!\[redacted\])\S+"),
+     r"\1[redacted]"),
 )
 
-
 def _sanitize_string(value):
-    for pattern in _SECRET_IN_TEXT:
-        value = pattern.sub(r"\1[redacted]", value)
+    if not isinstance(value, str):
+        return value
+    for pattern, replacement in _SECRET_IN_TEXT:
+        value = pattern.sub(replacement, value)
     return value
 
 
@@ -180,7 +191,7 @@ def cmd_reviewer_admission(args, *, transport=None):
             except Exception:
                 # Provider errors can embed credentials or request bodies. Never echo them.
                 print(
-                    f"reviewer-admission: dispatch failed for request {args.request_id}; "
+                    f"reviewer-admission: dispatch failed for request {_sanitize_string(args.request_id)}; "
                     "inspect status and reconcile any unresolved claim; no automatic resend",
                     file=sys.stderr,
                 )
@@ -189,10 +200,10 @@ def cmd_reviewer_admission(args, *, transport=None):
         else:
             raise AdmissionDenied("unknown admission command")
     except ReconciliationRequired as exc:
-        print(f"reviewer-admission: {exc}", file=sys.stderr)
+        print(f"reviewer-admission: {_sanitize_string(str(exc))}", file=sys.stderr)
         return 3
     except AdmissionDenied as exc:
-        print(f"reviewer-admission: {exc}", file=sys.stderr)
+        print(f"reviewer-admission: {_sanitize_string(str(exc))}", file=sys.stderr)
         return 1
     except OSError:
         print("reviewer-admission: cannot read packet file", file=sys.stderr)

@@ -277,8 +277,11 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             "packet": self.packet.decode("latin-1"), "blob": {"secret": "synthetic-blob"},
             "text": (
                 "Authorization: Bearer synthetic-secret\n"
+                "Authorization: Basic c3ludGhldGljOnNlY3JldA==\n"
                 "api_key=synthetic-inline-key\n"
-                "password: synthetic-password"
+                "password: synthetic-password\n"
+                "password: \"synthetic quoted password\"\n"
+                "{\"api_key\": \"synthetic-json-secret\"}"
             ),
         })
         with closing(sqlite3.connect(self.store)) as conn, conn:
@@ -299,15 +302,43 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                 for secret in ("synthetic-key", "synthetic-token", "synthetic-auth",
                                "synthetic-env", "synthetic-blob", "synthetic-secret",
                                "synthetic-inline-key", "synthetic-password",
-                               "Synthetic packet"):
+                               "synthetic quoted password", "synthetic-json-secret",
+                               "c3ludGhldGljOnNlY3JldA==", "Synthetic packet"):
                     self.assertNotIn(secret.lower(), lowered)
-                for key in ('"api_key":', '"token":', '"authorization":', '"packet":',
-                            '"env":', '"blob":'):
-                    self.assertNotIn(key, lowered)
+                def reject_secret_keys(value):
+                    if isinstance(value, dict):
+                        for key in ("api_key", "token", "Authorization", "packet", "env", "blob"):
+                            self.assertNotIn(key, value)
+                        for inner in value.values():
+                            reject_secret_keys(inner)
+                    elif isinstance(value, list):
+                        for inner in value:
+                            reject_secret_keys(inner)
+                reject_secret_keys(json.loads(out))
                 self.assertIn("[redacted]", lowered)
-                # prefixes may remain, but the secret values must not
                 self.assertIn("authorization: bearer [redacted]", lowered)
+                self.assertIn("authorization: basic [redacted]", lowered)
                 self.assertIn("api_key=[redacted]", lowered)
+                def collect_text(value):
+                    found = []
+                    if isinstance(value, dict):
+                        if type(value.get("text")) is str:
+                            found.append(value["text"])
+                        for inner in value.values():
+                            found.extend(collect_text(inner))
+                    elif isinstance(value, list):
+                        for inner in value:
+                            found.extend(collect_text(inner))
+                    return found
+                self.assertTrue(any(
+                    '"api_key": "[redacted]"' in body for body in collect_text(json.loads(out))
+                ))
+        rc, out, err = self.run_cli(
+            "dispatch", transport=Mock(side_effect=RuntimeError("synthetic timeout")),
+            request_id="api_key=synthetic-request-secret", grant_id="unknown-grant",
+        )
+        self.assertEqual((rc, out), (1, ""))
+        self.assertNotIn("synthetic-request-secret", err.lower())
         self.transport.assert_called_once()
 
     def test_default_transport_calls_mocked_complete_and_uses_response_model(self):
