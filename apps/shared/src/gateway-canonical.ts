@@ -4,6 +4,8 @@ import type { CanonicalCreateParams } from './gateway-contract.generated.js'
 import { type GatewayText, gatewayText } from './gateway-text.js'
 import { randomUuid } from './session-http-mutations.js'
 
+export type { VerificationControlParams, VerificationControlResult } from './gateway-contract.generated.js'
+
 export interface SharedControl { session_id: string; execution_generation: number; prompt_id: string }
 export const sharedControlParams = (prompt?: { sharedControl?: SharedControl } | null) => prompt?.sharedControl ?? {}
 

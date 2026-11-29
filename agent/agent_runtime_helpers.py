@@ -1469,6 +1469,15 @@ def _ensure_route_client_headers(client_kwargs: dict, provider: str) -> None:
 
 
 def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: bool) -> Any:
+    from agent.strict_chat_transport import pin_chat_base, strict_chat_base, strict_openai_client
+
+    if (pinned_base := strict_chat_base(agent.provider)) is not None:
+        from agent.process_bootstrap import ordinary_chat_timeout
+
+        pin_chat_base(pinned_base, client_kwargs.get('base_url'))
+        timeout = client_kwargs['timeout'] if 'timeout' in client_kwargs else ordinary_chat_timeout()
+        return strict_openai_client(pinned_base, api_key=client_kwargs.get('api_key'), timeout=timeout)
+
     from agent.auxiliary_client import (
         _to_openai_base_url,
         _validate_base_url,

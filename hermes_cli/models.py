@@ -1585,8 +1585,19 @@ def probe_profile_catalog(normalized: str, profile, api_key: Optional[str], base
     list; a raising catalog override degrades like a None return — fallback_models, not an empty picker."""
     live = None
     if api_key:
+        from agent.strict_chat_transport import StrictChatTransportError, pin_chat_base, strict_chat_base
+
         try:
-            live = profile.fetch_models(api_key=api_key, base_url=base_url)
+            pinned = strict_chat_base(normalized)
+            if pinned is not None:
+                pin_chat_base(pinned, base_url)
+        except StrictChatTransportError:
+            return merge_profile_catalog(normalized, profile, None)
+        try:
+            if pinned is None:
+                live = profile.fetch_models(api_key=api_key, base_url=base_url)
+            else:
+                live = probe_api_models(api_key, pinned)['models']
         except Exception:
             live = None
     return merge_profile_catalog(normalized, profile, live)
@@ -1726,12 +1737,22 @@ def provider_model_ids(provider: Optional[str], *, force_refresh: bool = False) 
         return _ollama_local_catalog(force_refresh)
 
     normalized = normalize_provider(provider)
+    from agent.strict_chat_transport import StrictChatTransportError, pin_chat_base, strict_chat_base
+
+    relay = _configured_relay_base_url(provider or "")
+    try:
+        pinned = strict_chat_base(normalized)
+        if pinned and relay:
+            pin_chat_base(pinned, relay)
+    except StrictChatTransportError:
+        return _static_catalog(normalized, None)
+    if pinned:
+        return _chat_catalog_rows(_profile_live_catalog(normalized) or _static_catalog(normalized, None))
     # A configured `model.base_url` relay is TERMINAL for live catalog egress: the picker must
     # list what the configured endpoint serves and must never touch the vendor host (#121387).
     # A failed or empty probe degrades to the local curated list — falling through to the
     # canonical fetchers would send the provider credential to exactly the host the user
     # deliberately routed away from, recreating the bug on the failure path.
-    relay = _configured_relay_base_url(provider or "")
     if relay and normalized not in _RELAY_AWARE_CATALOG_FETCHERS:
         relayed = _relay_model_catalog(normalized, relay)
         if relayed:
@@ -2305,6 +2326,22 @@ def probe_api_models(
     normalized = (base_url or "").strip().rstrip("/")
     if not normalized:
         return _probe_result(None, None, "")
+    from agent.strict_chat_transport import StrictChatTransportError, fetch_pinned_models, strict_chat_base_for_url
+    try:
+        pinned = strict_chat_base_for_url(normalized)
+    except StrictChatTransportError:
+        return _probe_result(None, None, normalized)
+    if pinned is not None:
+        url = pinned + '/models'
+        if base_url not in (pinned, pinned + '/'):
+            return _probe_result(None, url, pinned)
+        try:
+            rows = fetch_pinned_models(pinned, api_key=api_key, timeout=timeout)
+        except Exception:
+            return _probe_result(None, url, pinned)
+        from hermes_cli.chat_catalog import note_catalog_item
+        models = [row['id'] for row in rows if isinstance(row.get('id'), str) and not note_catalog_item(row)] if rows is not None else None
+        return _probe_result(models, url, pinned)
     from providers import profile_for_host
 
     owner = profile_for_host(normalized, metadata=True)

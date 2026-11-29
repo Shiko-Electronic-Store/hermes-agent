@@ -41,6 +41,7 @@ import { $retainedTodosBySession } from '@/store/todos'
 import { openSessionInNewWindow } from '@/store/windows'
 
 import { PreviewStatusRow } from './preview-row'
+import { $requestyVerificationCases, RequestyVerification } from './requesty-verification'
 import { SessionControlSections } from './session-control'
 import { useSessionValue } from './session-control-utils'
 import { StatusItemRow } from './status-row'
@@ -129,6 +130,7 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
   const busy = useStore(useSessionView().$busy)
   const previews = useSessionSlice($previewStatusBySession, sessionId)
   const controlEntry = useSessionValue($sessionControlBySession, sessionId)
+  const verificationCase = useSessionValue($requestyVerificationCases, sessionId)
 
   const surfaceId = useComposerSurfaceId()
   const scrollSessionId = sessionId ?? surfaceId
@@ -248,6 +250,9 @@ export function ComposerStatusStack({ onSubmit, queue, sessionId }: ComposerStat
       controlEntry.snapshot?.heartbeat)
   )
 
+  if (sessionId && verificationCase) {
+    sections.push({ key: 'requesty-verification', node: <RequestyVerification caseId={verificationCase} key={`${sessionId}:${verificationCase}`} sessionId={sessionId} /> })
+  }
   if (sessionId && controlEntry && hasControlContent) {
     sections.push({
       key: 'session-control',

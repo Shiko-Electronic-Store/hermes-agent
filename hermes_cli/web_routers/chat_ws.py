@@ -691,6 +691,13 @@ async def gateway_ws(ws: WebSocket) -> None:
             return
         ws.scope['hermes.session_authority'] = served
         identity = {**identity, 'profile_id': served.profile_id, 'instance_id': served.instance_id}
+        if (getattr(ws.app.state, 'ui_surface', None) == 'webapp'
+                and ws.query_params.get('native_dial') == 'browser'
+                and getattr(ws.state, 'signed_in_gateway_ticket', False)):
+            from hermes_cli.web_session_sockets import admission_of
+            if (generation := admission_of(ws)) is not None:
+                identity['verification_web_home'] = served.profile_id
+                identity['verification_browser_generation'] = generation
     # The socket runs in the served profile's scope, as a native ticket's does (``gateway/run_api.py``):
     # legacy handlers (billing, usage, subscription) read that profile's secrets with no scope of
     # their own, and a multiplexed gateway refuses an unscoped read.

@@ -4,7 +4,8 @@ Reuse upstream authority-only value shapes; these overrides do not widen METHODS
 """
 from typing import Literal
 
-from pydantic import RootModel
+from pydantic import Field, RootModel
+from session_rules.provider_verification import VERIFICATION_SUBMISSION_ID
 
 from .base import JsonValue, Params, Result
 from .common import CanonicalClientIdentity, ProfileParams, TranscriptMessage
@@ -149,6 +150,7 @@ class CanonicalSnapshotInfo(SessionInventoryFields):
 
 
 class CanonicalSnapshot(Result):
+    provider_verification_case: str | None = None
     session_id: str
     stored_session_id: str
     messages: list[TranscriptMessage]
@@ -245,7 +247,7 @@ class CanonicalModelOverride(Params):
     reasoning: str | None = None
 
 
-class CanonicalSubmitParams(CanonicalSessionParams):
+class CanonicalChatSubmitParams(CanonicalSessionParams):
     text: str
     submission_id: str | None = None
     input_id: str | None = None
@@ -271,6 +273,66 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     # The submitter answers the clarify tool's whole batch in one ``clarify`` server request (main's
     # batch panel); without it the turn's viewers get one ``clarify.request`` card per question.
     clarify_batch: bool = False
+
+
+class CanonicalVerificationModel(Params):
+    provider: str
+    model: str
+
+
+class CanonicalVerificationSubmitParams(CanonicalSessionParams):
+    profile: str | None = Field(default=None, min_length=1)
+    purpose: Literal['provider_verification']
+    submission_id: str = Field(min_length=1, max_length=128, pattern=VERIFICATION_SUBMISSION_ID)
+    model_override: CanonicalVerificationModel
+
+
+class VerificationControlParams(Params):
+    action: Literal['status', 'pause']
+    session_id: str = Field(min_length=1)
+    case_id: str = Field(pattern=r'^[A-Za-z0-9_/-]{1,128}$')
+
+
+class VerificationControlCase(Result):
+    case_id: str
+    session_id: str
+    paused: bool
+
+
+class VerificationControlReceipt(Result):
+    admission_id: str
+    submission_id: str
+    status: Literal['queued', 'started', 'unknown', 'terminal']
+
+
+class VerificationUnbound(VerificationControlCase):
+    phase: Literal['unbound']
+
+
+class VerificationBoundUnsent(VerificationControlCase):
+    phase: Literal['bound_unsent']
+    receipt: VerificationControlReceipt
+
+
+class VerificationReservedOutstanding(VerificationControlCase):
+    phase: Literal['reserved_outstanding']
+    receipt: VerificationControlReceipt
+    trace: str
+
+
+class VerificationSettled(VerificationControlCase):
+    phase: Literal['settled']
+    receipt: VerificationControlReceipt
+    outcome: Literal['paused_not_sent', 'not_sent', 'ambiguous', 'verified', 'unattributed', 'upstream_error']
+    trace: str | None = None
+
+
+class VerificationControlResult(RootModel):
+    root: VerificationUnbound | VerificationBoundUnsent | VerificationReservedOutstanding | VerificationSettled
+
+
+class CanonicalSubmitParams(RootModel):
+    root: CanonicalChatSubmitParams | CanonicalVerificationSubmitParams
 
 
 class CanonicalVoiceStopped(Result):
@@ -369,6 +431,7 @@ for _name, _params, _result in (
     ('session.redirect', CanonicalCorrectionParams, CanonicalCorrectionResult),
     ('session.events.since', CanonicalEventsParams, CanonicalEventsResult),
     ('prompt.submit', CanonicalSubmitParams, CanonicalSubmitResult),
+    ('session.provider_verification.control', VerificationControlParams, VerificationControlResult),
     ('approval.respond', CanonicalApprovalParams, PromptResponseResult),
 ):
     canonical_method(_name, params=_params, result=_result)

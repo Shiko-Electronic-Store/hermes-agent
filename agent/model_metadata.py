@@ -1022,9 +1022,19 @@ def _parse_models_payload(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def fetch_endpoint_model_metadata(base_url: str, api_key: str = "", force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     """Model metadata from an OpenAI-compatible ``/models`` endpoint (cached per base URL)."""
+    from agent.strict_chat_transport import StrictChatTransportError, strict_chat_base_for_url
+
     normalized = _normalize_base_url(base_url)
     if not normalized or base_url_host_matches(normalized, "openrouter.ai"):
         return {}
+    try:
+        pinned_base = strict_chat_base_for_url(normalized)
+    except StrictChatTransportError:
+        return {}
+    if pinned_base is not None:
+        if base_url not in (pinned_base, pinned_base + '/'):
+            return {}
+        return _fetch_pinned_endpoint_metadata(pinned_base, api_key, force_refresh)
     local = is_local_endpoint(normalized)
     api_key = probe_api_key(api_key, normalized)  # resolved before the memo, so the slot is the sending account's
     memo_key = probe_memo_key(normalized, api_key)
@@ -1078,6 +1088,21 @@ def fetch_endpoint_model_metadata(base_url: str, api_key: str = "", force_refres
     if last_error:
         logger.debug("Failed to fetch model metadata from %s/models: %s", normalized, last_error)
     return _remember_endpoint_models(memo_key, {})
+
+
+def _fetch_pinned_endpoint_metadata(base: str, api_key: str, force_refresh: bool) -> dict[str, dict[str, Any]]:
+    from agent.strict_chat_transport import fetch_pinned_models
+
+    memo_key = probe_memo_key(base, api_key)
+    if not force_refresh and time.time() - _endpoint_model_metadata_cache_time.get(memo_key, 0) < _ENDPOINT_MODEL_CACHE_TTL:
+        return _endpoint_model_metadata_cache.get(memo_key, {})
+    models = {}
+    try:
+        if (rows := fetch_pinned_models(base, api_key=api_key or None)) is not None:
+            models = _parse_models_payload({'data': rows})
+    except Exception:
+        logger.debug('Pinned endpoint metadata unavailable')
+    return _remember_endpoint_models(memo_key, models)
 
 
 def _resolve_endpoint_context_length(model: str, base_url: str, api_key: str = "") -> Optional[int]:

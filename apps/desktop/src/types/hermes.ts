@@ -816,6 +816,7 @@ export interface SessionMessagesResponse {
 }
 
 export interface SessionResumeResult {
+  provider_verification_case?: string | null
   /** Present when the backend found a fresh crash-interrupted turn and
    *  scheduled its automatic continuation; the turn arrives as a normal
    *  message.start stream right after this resume. */
