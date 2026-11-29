@@ -48,7 +48,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.packet_path = Path(self.temp.name) / "packet.bin"
         self.packet_path.write_bytes(self.packet)
         self.parser = argparse.ArgumentParser()
-        cmd.register_reviewer_admission_subparser(self.parser.add_subparsers(dest="command"))
+        cmd.register_reviewer_admission_subparser(self.parser.add_subparsers(dest="command"), root_parser=self.parser)
         self.transport = Mock(return_value=ReviewResult("Synthetic review", "served-primary"))
         complete_patch = patch.object(
             cmd, "_single_attempt_complete", side_effect=AssertionError("unmocked completion"),
@@ -362,6 +362,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         for argv in (
             self.argv("issue", max_tokens="api_key=synthetic-parse-secret"),
             self.argv("issue", expires_at="api_key=synthetic-parse-secret"),
+            self.argv("status") + ["--api-key=synthetic-parse-secret"],
         ):
             errbuf = io.StringIO()
             with redirect_stderr(errbuf), self.assertRaises(SystemExit) as raised:

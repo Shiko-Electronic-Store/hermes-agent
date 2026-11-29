@@ -251,11 +251,14 @@ def _attach_sanitizing_error(parser):
     parser.error = error
 
 
-def register_reviewer_admission_subparser(subparsers):
+def register_reviewer_admission_subparser(subparsers, root_parser=None):
     parser = subparsers.add_parser(
         "reviewer-admission", help="Explicit opt-in private reviewer admission", allow_abbrev=False,
     )
     _attach_sanitizing_error(parser)
+    if root_parser is not None:
+        # Leftover/unrecognized arguments are reported by the top-level parser.
+        _attach_sanitizing_error(root_parser)
     commands = parser.add_subparsers(dest="admission_command", required=True)
     for name in ("issue", "revoke", "status", "dispatch"):
         command = commands.add_parser(name, allow_abbrev=False)
