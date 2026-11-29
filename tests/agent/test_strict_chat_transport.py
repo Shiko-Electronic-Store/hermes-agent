@@ -98,4 +98,59 @@ def test_invalid_policy_retains_pins_without_reviving_grant(managed, tmp_path, m
         assert load_managed_provider_policy() == {'strict_chat_bases': {'requesty': BASE}}
     assert strict_chat_transport.strict_chat_base('unrelated-fixture') is None
     policy.write_text('{"strict_chat_bases": {}}', encoding='utf-8')
-    assert strict_chat_transport.strict_chat_base('requesty') is None
+    with pytest.raises(StrictChatTransportError):
+        strict_chat_transport.strict_chat_base('requesty')
+
+
+@pytest.mark.parametrize('policy', [None, 'strict_chat_bases: [', '{}',
+                                    'strict_chat_bases: {requesty: https://invalid.test/v1}'])
+def test_cold_policy_never_builds_generic_requesty_client(tmp_path, monkeypatch, policy):
+    monkeypatch.setenv('HERMES_MANAGED_DIR', str(tmp_path))
+    if policy is not None:
+        (tmp_path / 'provider-policy.yaml').write_text(policy, encoding='utf-8')
+    built = []
+    monkeypatch.setattr(process_bootstrap, 'OpenAI', lambda **kwargs: built.append(kwargs))
+    agent = SimpleNamespace(provider='requesty', _client_log_context=lambda: '',
+                            _build_keepalive_http_client=lambda *args, **kwargs: None)
+    with pytest.raises(StrictChatTransportError, match='administrator-managed'):
+        create_openai_client(agent, {'base_url': BASE, 'api_key': KEY}, reason='initial', shared=False)
+    assert built == []
+    agent.provider = 'ordinary-fixture'
+    create_openai_client(agent, {'base_url': 'https://ordinary.invalid/v1', 'api_key': KEY},
+                         reason='initial', shared=False)
+    assert len(built) == 1
+
+
+@pytest.mark.parametrize('base,relay', [(BASE, ''), ('https://foreign.invalid/v1', ''),
+                                       (BASE, 'https://foreign.invalid/v1')])
+def test_picker_binds_provider_before_exposing_catalog_credential(managed, monkeypatch, base, relay):
+    from hermes_cli import models
+    import providers
+    from providers.base import ProviderProfile
+
+    class FixtureProvider(ProviderProfile):
+        def fetch_models(self, **kwargs):
+            pytest.fail('credential was handed to provider catalog hook')
+
+    profile = FixtureProvider(name='requesty', auth_type='api_key', base_url=BASE,
+                              fallback_models=('fixture/curated',))
+    monkeypatch.setattr(providers, 'get_provider_profile', lambda name: profile)
+    monkeypatch.setattr(models, 'normalize_provider', lambda name: name)
+    monkeypatch.setattr(models, '_get_model_config_dict', lambda: {'provider': 'requesty', 'base_url': relay})
+    monkeypatch.setattr(models, '_api_key_credentials', lambda name: (KEY, base))
+    construct = httpx.Client.__init__
+    observed = []
+
+    def respond(request):
+        observed.append((str(request.url), request.headers.get('Authorization')))
+        return httpx.Response(200, json={'data': [{'id': 'fixture/live'}]})
+
+    def offline(self, *args, **kwargs):
+        kwargs['transport'] = httpx.MockTransport(respond)
+        construct(self, *args, **kwargs)
+
+    monkeypatch.setattr(httpx.Client, '__init__', offline)
+    rows = models.provider_model_ids('requesty')
+    allowed = base == BASE and not relay
+    assert observed == ([(BASE + '/models', f'Bearer {KEY}')] if allowed else [])
+    assert ('fixture/live' in rows) == allowed

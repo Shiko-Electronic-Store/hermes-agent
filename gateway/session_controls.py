@@ -825,6 +825,8 @@ class AuthorityConnection:
         if params.get('purpose') == 'provider_verification':
             from gateway.session_provider_verification import submit
             return await submit(self, ref, params)
+        if not isinstance(params.get('text'), str):
+            raise AuthorityRefusal('invalid_params')
         if self._voice_stop_replay(ref, params) or await self._typed_voice_stop(ref, params):
             self._record_voice_stop(ref, params)
             return {'voice_stopped': True}

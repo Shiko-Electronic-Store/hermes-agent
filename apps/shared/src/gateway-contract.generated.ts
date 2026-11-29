@@ -5433,11 +5433,11 @@ export interface CanonicalReplayEvent {
   execution_generation?: number | null
   admission_id?: string | null
 }
-export interface CanonicalSubmitParams {
+export type CanonicalSubmitParams = CanonicalChatSubmitParams | CanonicalVerificationSubmitParams
+export interface CanonicalChatSubmitParams {
   profile?: string | null
   session_id: string
-  text?: string | null
-  purpose?: 'provider_verification' | null
+  text: string
   submission_id?: string | null
   input_id?: string | null
   queued?: boolean
@@ -5469,6 +5469,17 @@ export interface CanonicalModelOverride {
   model: string
   provider?: string | null
   reasoning?: string | null
+}
+export interface CanonicalVerificationSubmitParams {
+  profile?: string | null
+  session_id: string
+  purpose: 'provider_verification'
+  submission_id: string
+  model_override: CanonicalVerificationModel
+}
+export interface CanonicalVerificationModel {
+  provider: string
+  model: string
 }
 /** ``prompt.submit``: the admission receipt, or ``{voice_stopped: true}``. */
 export type CanonicalSubmitResult = AdmissionStatus | CanonicalVoiceStopped

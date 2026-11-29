@@ -1023,12 +1023,16 @@ def _parse_models_payload(payload: dict[str, Any]) -> dict[str, dict[str, Any]]:
 
 def fetch_endpoint_model_metadata(base_url: str, api_key: str = "", force_refresh: bool = False) -> dict[str, dict[str, Any]]:
     """Model metadata from an OpenAI-compatible ``/models`` endpoint (cached per base URL)."""
-    from agent.strict_chat_transport import strict_chat_base_for_url
+    from agent.strict_chat_transport import StrictChatTransportError, strict_chat_base_for_url
 
     normalized = _normalize_base_url(base_url)
     if not normalized or base_url_host_matches(normalized, "openrouter.ai"):
         return {}
-    if (pinned_base := strict_chat_base_for_url(normalized)) is not None:
+    try:
+        pinned_base = strict_chat_base_for_url(normalized)
+    except StrictChatTransportError:
+        return {}
+    if pinned_base is not None:
         if base_url not in (pinned_base, pinned_base + '/'):
             return {}
         return _fetch_pinned_endpoint_metadata(pinned_base, api_key, force_refresh)

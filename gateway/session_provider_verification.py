@@ -13,7 +13,7 @@ from gateway.session_persistence import authority_persistence
 from hermes_cli.managed_scope import load_managed_provider_policy
 from hermes_constants import profile_name_for_home
 from persistence.core.errors import AuthorityRefusal
-from session_rules.provider_verification import VERIFICATION_MARKER
+from session_rules.provider_verification import VERIFICATION_MARKER, verification_evidence
 
 
 @dataclass(frozen=True)
@@ -156,14 +156,14 @@ def _check(authority, ref, row, evidence):
 
 
 async def execute(authority, ref, row):
-    evidence = dict(session_id=ref.session_id, submission_id=row['request_id'], trace=ref.session_id,
-                    http_status=None, request_id=None, completion_id=None, served_model=None,
-                    nonce_match=False, cost_present=False, cost_usd=None, outcome='not_sent')
+    evidence = verification_evidence(ref.session_id, row['request_id'])
     try:
         reply = await asyncio.to_thread(_check, authority, ref, row, evidence)
     except Exception:
         # SDK/provider errors can contain secrets or response bodies. Publish only the safe ledger.
         reply = None
     ok = evidence['outcome'] == 'verified'
-    authority.pending_results[row['admission_id']] = {'result': {'verification': evidence}}
+    authority.pending_results[row['admission_id']] = {
+        'result': {'verification': evidence, 'final_response': reply or '', 'failed': not ok},
+    }
     return reply, 'completed' if ok else 'failed'

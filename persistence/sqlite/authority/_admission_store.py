@@ -465,18 +465,32 @@ def resolve_unknown_session_input(holder, *, epoch: int, admission_id: str, gene
             return _row(row)
         if type(generation) is not int or row['status'] != 'unknown' or row['generation'] != generation:
             raise AuthorityRefusal('stale_generation')
-        outcome = 'interrupted'
-        if _captured is not None and row['owner_epoch'] == epoch:
+        outcome, stored = 'interrupted', None
+        payload = json.loads(row['payload_json'])
+        stamp = payload.get(VERIFICATION_MARKER)
+        has_capture = _captured is not None and row['owner_epoch'] == epoch
+        if _captured is not None and has_capture:
             outcome, stored = _captured
             if outcome not in ('completed', 'interrupted', 'failed'):
                 raise AuthorityRefusal('invalid_params')
+        elif stamp is not None:
+            from session_rules.provider_verification import verification_evidence
+
+            reserved = conn.execute('SELECT 1 FROM state_meta WHERE key=? AND value=?',
+                                    (_verification_key(stamp), 'spent:' + admission_id)).fetchone() is not None
+            stored = {'result': {'interrupted': True, 'verification': verification_evidence(
+                row['target_session_id'], row['request_id'], reserved=reserved)}}
+        if stored is not None:
             conn.execute('INSERT INTO state_meta(key,value) VALUES(?,?) '
                          'ON CONFLICT(key) DO UPDATE SET value=excluded.value',
                          (RESULT_PREFIX + admission_id, _json(encode_result(compact_result(
-                             stored, user_message=json.loads(row['payload_json']).get('text'))))))
+                             stored, user_message=payload.get('text'))))))
         # ``notice`` says the turn was interrupted: never beside a captured result this resolution commits.
-        close_discarded_turn(holder, conn, row, None if (
-            _captured is not None and row['owner_epoch'] == epoch) else notice)
+        if stamp is not None:
+            if has_capture and stored is not None:
+                append_verification_exchange(holder, conn, row, stored['result'].get('final_response') or None)
+        else:
+            close_discarded_turn(holder, conn, row, None if has_capture else notice)
         _retire_admission_workers(conn, row, row['owner_epoch'])
         conn.execute("UPDATE session_admissions SET status='terminal',outcome=? WHERE admission_id=?",
                      (outcome, admission_id))

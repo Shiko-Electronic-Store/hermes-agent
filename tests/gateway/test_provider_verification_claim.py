@@ -11,7 +11,8 @@ from tests.fixtures.storage_seed import seed_session
 from tests.gateway.fixtures.storage_handles import close_storage_handles, storage_handle
 
 
-def test_case_binding_and_post_reservation_survive_new_owner(tmp_path):
+@pytest.mark.parametrize('reserved', [False, True])
+def test_case_binding_and_post_reservation_survive_new_owner(tmp_path, reserved):
     store = storage_handle(tmp_path / 'isolated')
     sid = 'fixture-session'
     seed_session(store, sid, source='gui')
@@ -35,11 +36,12 @@ def test_case_binding_and_post_reservation_survive_new_owner(tmp_path):
     admitted, created = next(item for item in results if isinstance(item, tuple))
     assert created
     claim = store.admissions.claim(epoch=epoch, session_id=sid)
-    store.admissions.reserve_provider_verification(epoch=epoch, admission_id=claim.admission_id,
-                                                  generation=claim.generation)
-    with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+    if reserved:
         store.admissions.reserve_provider_verification(epoch=epoch, admission_id=claim.admission_id,
                                                       generation=claim.generation)
+        with pytest.raises(AuthorityRefusal, match='admission_conflict'):
+            store.admissions.reserve_provider_verification(epoch=epoch, admission_id=claim.admission_id,
+                                                          generation=claim.generation)
 
     replacement = storage_handle(tmp_path / 'isolated')
     new_epoch = replacement.runtime.begin_epoch(instance_id='two')
@@ -53,3 +55,12 @@ def test_case_binding_and_post_reservation_survive_new_owner(tmp_path):
                                      request_id='third', payload=payload)
     with pytest.raises(AuthorityRefusal, match='unknown_execution'):
         replacement.admissions.claim(epoch=new_epoch, session_id=sid)
+    for _ in range(2):
+        resolved = replacement.admissions.resolve_unknown(epoch=new_epoch, admission_id=claim.admission_id,
+                                                         generation=claim.generation)
+        assert (resolved.status, resolved.outcome) == ('terminal', 'interrupted')
+        receipt = replacement.admissions.settled_result(admission_id=claim.admission_id).result['result']['verification']
+        assert receipt == {'session_id': sid, 'submission_id': admitted.request_id, 'trace': sid,
+                           'http_status': None, 'request_id': None, 'completion_id': None, 'served_model': None,
+                           'nonce_match': False, 'cost_present': False, 'cost_usd': None,
+                           'outcome': 'ambiguous' if reserved else 'not_sent'}

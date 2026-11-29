@@ -6,6 +6,9 @@ import httpx
 from agent import process_bootstrap
 from hermes_cli.managed_scope import STRICT_CHAT_BASE, load_managed_provider_policy
 
+# This direct integration must not become a generic relay when its policy disappears.
+_REQUIRED_DIRECT_BASES = {'requesty': 'https://router.requesty.ai/v1'}
+
 
 class StrictChatTransportError(RuntimeError):
     """A pinned route cannot use an alternate client or destination."""
@@ -19,6 +22,9 @@ def _managed_bases() -> dict:
 def strict_chat_base(provider: str | None) -> str | None:
     """Read only administrator-owned configuration, never merged profile YAML."""
     bases = _managed_bases()
+    required = _REQUIRED_DIRECT_BASES.get(provider or '')
+    if required is not None and bases.get(provider) != required:
+        raise StrictChatTransportError('Direct provider requires an exact administrator-managed HTTPS route')
     if provider not in bases:
         return None
     return _validate_strict_base(bases[provider])
@@ -26,13 +32,14 @@ def strict_chat_base(provider: str | None) -> str | None:
 
 def strict_chat_base_for_url(url: str) -> str | None:
     """Base for metadata callers which only know the effective endpoint."""
-    bases = _managed_bases()
-    if not bases:
-        return None
     try:
         host = urlsplit(url).hostname
     except ValueError:
         return None
+    for provider, base in _REQUIRED_DIRECT_BASES.items():
+        if host == urlsplit(base).hostname:
+            return strict_chat_base(provider)
+    bases = _managed_bases()
     for base in bases.values():
         if host and host == urlsplit(base).hostname:
             return _validate_strict_base(base)

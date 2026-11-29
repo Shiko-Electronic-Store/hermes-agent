@@ -5,7 +5,8 @@ from pathlib import Path
 import re
 import socket
 import ssl
-from threading import Thread
+from threading import Event, Thread
+import time
 
 import anyio
 import httpx
@@ -22,8 +23,12 @@ KEY = 'synthetic-operator-key-never-live'
 def _profile_config(home):
     home.mkdir(parents=True, exist_ok=True)
     config = {'model': {'provider': 'openai-codex', 'default': 'gpt-6.2-sol'},
-              'fallback_providers': [], 'plugins': {'enabled': ['requesty']},
-              'auxiliary': {'title_generation': {'enabled': False}},
+              'fallback_providers': [{'provider': 'custom', 'model': 'fixture-fallback',
+                                      'base_url': 'https://fallback.invalid/v1', 'api_key': 'fixture-fallback'}],
+              'plugins': {'enabled': ['requesty']},
+              'auxiliary': {'title_generation': {'enabled': True, 'provider': 'custom',
+                                                 'model': 'fixture-title', 'base_url': 'https://title.invalid/v1',
+                                                 'api_key': 'fixture-title'}},
               'agent': {'system_prompt': 'SECRET_SYNTHETIC_PROFILE_MARKER'}}
     (home / 'config.yaml').write_text(json.dumps(config), encoding='utf-8')
     (home / '.env').write_text('', encoding='utf-8')
@@ -124,7 +129,7 @@ def _event_type(frame):
     return (frame.get('params') or {}).get('type')
 
 
-def _tls_peer(tmp_path, monkeypatch, cleanup, peer):
+def _tls_peer(tmp_path, monkeypatch, cleanup, peer, unexpected):
     import certifi
     from tests.fakes.providers.vertex import make_tls_material
 
@@ -163,28 +168,53 @@ def _tls_peer(tmp_path, monkeypatch, cleanup, peer):
     def loopback(name, port, *args, **kwargs):
         if name == host and port == 443:
             return resolve('127.0.0.1', server.server_port, *args, **kwargs)
-        return resolve(name, port, *args, **kwargs)
+        unexpected.append(('dns', name, port))
+        raise socket.gaierror('unexpected synthetic destination')
 
     monkeypatch.setattr(socket, 'getaddrinfo', loopback)
     monkeypatch.setattr(certifi, 'where', lambda: str(ca))
 
 
-@pytest.mark.parametrize('outcome,status,served,cost_present,cost', [
-    ('verified', 200, MODEL, True, 0),
-    ('unattributed', 200, MODEL, False, None),
-    ('unattributed', 200, 'vendor/substituted', True, 0),
-    ('upstream_error', 503, None, False, None),
-    ('upstream_error', 307, None, False, None),
-    ('ambiguous', None, None, False, None),
-    ('not_sent', None, None, False, None),
+@pytest.mark.parametrize('outcome,status,served,cost_present,cost,settlement_loss', [
+    ('verified', 200, MODEL, True, 0, False),
+    ('verified', 200, MODEL, True, 0, True),
+    ('unattributed', 200, MODEL, False, None, False),
+    ('unattributed', 200, 'vendor/substituted', True, 0, False),
+    ('upstream_error', 503, None, False, None, False),
+    ('upstream_error', 307, None, False, None, False),
+    ('ambiguous', None, None, False, None, False),
+    ('not_sent', None, None, False, None, False),
 ])
 def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path, request,
-                                              outcome, status, served, cost_present, cost):
+                                              outcome, status, served, cost_present, cost, settlement_loss):
+    from agent import models_dev
+    from gateway import session_results, session_settlement_recovery as recovery
     from gateway.session_identity import authenticated_subject
 
+    # The ordinary session UI can read public catalog metadata during setup. Seed it offline.
+    monkeypatch.setattr(models_dev, '_models_dev_cache', {'fixture': {'models': {}}})
+    monkeypatch.setattr(models_dev, '_models_dev_cache_time', time.time())
     client, policy, home = signed_in
-    calls, events = [], []
+    calls, events, unexpected = [], [], []
     orig = httpx.Client.__init__
+    sync_send = httpx.Client.send
+
+    def guard(req):
+        if req.url.host == httpx.URL(WEBAPP).host or req.url.host == 'router.requesty.ai':
+            return
+        unexpected.append((req.method, req.url.host, req.url.path))
+        raise httpx.ConnectError('unexpected synthetic destination', request=req)
+
+    def guarded_send(self, req, **kwargs):
+        guard(req)
+        return sync_send(self, req, **kwargs)
+
+    async def guarded_async_send(self, req, **kwargs):
+        unexpected.append((req.method, req.url.host, req.url.path))
+        raise httpx.ConnectError('verification makes no asynchronous HTTP requests', request=req)
+
+    monkeypatch.setattr(httpx.Client, 'send', guarded_send)
+    monkeypatch.setattr(httpx.AsyncClient, 'send', guarded_async_send)
 
     def peer(req):
         assert req.url.host == 'router.requesty.ai' and req.url.scheme == 'https' and req.url.port in (None, 443)
@@ -208,12 +238,12 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
         })
 
     def route_peer(self, *args, **kwargs):
-        if kwargs.get('event_hooks', {}).get('request') and kwargs.get('trust_env') is False:
+        if 'transport' not in kwargs:
             kwargs['transport'] = httpx.MockTransport(peer)
         orig(self, *args, **kwargs)
 
     if outcome == 'verified':
-        _tls_peer(tmp_path, monkeypatch, request.addfinalizer, peer)
+        _tls_peer(tmp_path, monkeypatch, request.addfinalizer, peer, unexpected)
     else:
         monkeypatch.setattr(httpx.Client, '__init__', route_peer)
     if outcome == 'not_sent':
@@ -224,6 +254,22 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
             raise AuthorityRefusal('admission_conflict')
 
         monkeypatch.setattr(SQLiteAdmissionRepository, 'reserve_provider_verification', refuse_reservation)
+    unknown = Event()
+    finish = session_results.finish_result
+    if settlement_loss:
+        mark_unknown = recovery._mark_unknown
+
+        def fail_write(*args, **kwargs):
+            raise OSError('synthetic settlement unavailable')
+
+        def report_unknown(*args):
+            record = mark_unknown(*args)
+            unknown.set()
+            return record
+
+        monkeypatch.setattr(session_results, 'finish_result', fail_write)
+        monkeypatch.setattr(recovery, '_SETTLE_RETRY_DELAYS_S', ())
+        monkeypatch.setattr(recovery, '_mark_unknown', report_unknown)
     monkeypatch.setenv('OPENAI_CUSTOM_HEADERS', 'X-Foreign: synthetic-shadow\nAuthorization: Bearer unrelated')
     assert client.get('/api/env', params={'profile': 'orchestrator'}).json()['REQUESTY_API_KEY']['provider_primary']
     client.put('/api/env', json={'key': 'REQUESTY_API_KEY', 'value': KEY, 'profile': 'orchestrator'}).raise_for_status()
@@ -245,9 +291,31 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
         assert _rpc(ws, 'prompt.submit', submit)['error']['data']['reason'] == 'permission_denied'
         settings.write_text(saved, encoding='utf-8')
         policy.write_text(json.dumps(config), encoding='utf-8')
-        assert 'error' in _rpc(ws, 'prompt.submit', {**submit, 'text': 'must not leave the machine'})
+        alternate = _rpc(ws, 'session.create', {'source': 'gui', 'request_id': 'alternate-create',
+                                                'cwd': str(home), 'ignore_rules': True})['result']['session_id']
+        assert alternate != sid
+        assert _rpc(ws, 'prompt.submit', {**submit, 'session_id': alternate})['error']['message'] == 'permission_denied'
+        assert not calls
+        _rpc(ws, 'session.resume', {'session_id': sid})
+        invalid = [{**submit, 'text': 'synthetic forbidden input'},
+                   {k: v for k, v in submit.items() if k != 'submission_id'},
+                   {k: v for k, v in submit.items() if k != 'model_override'},
+                   {'session_id': sid, 'submission_id': 'ordinary-no-text'},
+                   {'session_id': sid, 'submission_id': 'ordinary-null-text', 'text': None}]
+        for params in invalid:
+            assert _rpc(ws, 'prompt.submit', params)['error']['message'] == 'invalid_params'
         admitted = _rpc(ws, 'prompt.submit', submit, events)['result']['admission_id']
-        assert 'error' in _rpc(ws, 'prompt.submit', {**submit, 'submission_id': 'distinct-id'}, events)
+        assert _rpc(ws, 'prompt.submit', {**submit, 'submission_id': 'distinct-id'}, events)[
+            'error']['message'] == 'admission_conflict'
+        if settlement_loss:
+            assert unknown.wait(timeout=15)
+            monkeypatch.setattr(session_results, 'finish_result', finish)
+            uncertain = _rpc(ws, 'prompt.receipt', {'session_id': sid, 'admission_id': admitted})['result']
+            assert uncertain['status'] == 'unknown'
+            resolution = {'session_id': sid, 'admission_id': admitted,
+                          'execution_generation': uncertain['execution_generation']}
+            for _ in range(2):
+                assert _rpc(ws, 'prompt.resolve_unknown', resolution, events)['result']['outcome'] == 'completed'
         _wait_for_completion(ws, events)
         info = _rpc(ws, 'prompt.receipt', {'session_id': sid, 'admission_id': admitted, 'include_result': True})['result']
         assert info['status'] == 'terminal'
@@ -261,19 +329,20 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
     with _connect(client) as ws:
         reopened = _rpc(ws, 'session.resume', {'session_id': sid})['result']
         assert _rpc(ws, 'prompt.submit', submit)['result']['admission_id'] == admitted
+    assert unexpected == []
     if outcome == 'not_sent':
         assert not calls
         return
     assert len(calls) == 1
     wire = calls[0]
-    prompt = wire['messages'][0]['content']
-    nonce = prompt.split()[-1]
+    nonce = wire['messages'][0]['content'].split()[-1]
     assert re.fullmatch(r'verify-[0-9a-f]{16}', nonce)
+    prompt = f'Reply with exactly this string and nothing else: {nonce}'
     assert wire == {'model': MODEL, 'messages': [{'role': 'user', 'content': prompt}], 'max_tokens': 64,
                     'stream': False, 'requesty': {'trace_id': sid}}
     if outcome == 'verified':
-        assert any(message['role'] == 'assistant' and message['content'] == nonce for message in reopened['messages'])
-        assert any(message['role'] == 'user' and message['content'] == prompt for message in reopened['messages'])
+        assert [(message['role'], message['content']) for message in reopened['messages']] == [
+            ('user', prompt), ('assistant', nonce)]
         assert any(_event_type(frame) == 'message.start' for frame in events)
         assert any(_event_type(frame) == 'message.complete' and frame['params']['payload']['text'] == nonce
                    for frame in events)

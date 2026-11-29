@@ -246,9 +246,8 @@ class CanonicalModelOverride(Params):
     reasoning: str | None = None
 
 
-class CanonicalSubmitParams(CanonicalSessionParams):
-    text: str | None = None
-    purpose: Literal['provider_verification'] | None = None
+class CanonicalChatSubmitParams(CanonicalSessionParams):
+    text: str
     submission_id: str | None = None
     input_id: str | None = None
     queued: bool = False
@@ -273,6 +272,21 @@ class CanonicalSubmitParams(CanonicalSessionParams):
     # The submitter answers the clarify tool's whole batch in one ``clarify`` server request (main's
     # batch panel); without it the turn's viewers get one ``clarify.request`` card per question.
     clarify_batch: bool = False
+
+
+class CanonicalVerificationModel(Params):
+    provider: str
+    model: str
+
+
+class CanonicalVerificationSubmitParams(CanonicalSessionParams):
+    purpose: Literal['provider_verification']
+    submission_id: str
+    model_override: CanonicalVerificationModel
+
+
+class CanonicalSubmitParams(RootModel):
+    root: CanonicalChatSubmitParams | CanonicalVerificationSubmitParams
 
 
 class CanonicalVoiceStopped(Result):
