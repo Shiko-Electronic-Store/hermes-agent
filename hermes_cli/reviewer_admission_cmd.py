@@ -55,7 +55,6 @@ def _end_of_quoted(value, start):
 _FLAG = re.compile(
     r"(?i)(--?" + _CREDENTIAL_NAME.pattern[len("(?i)"):] + r")(?=\s)"
 )
-_UNRECOGNIZED_ARGUMENTS = re.compile(r"(?i)(unrecognized arguments:\s*)(.*)$")
 
 
 def _redact_following_value(value, start):
@@ -65,34 +64,6 @@ def _redact_following_value(value, start):
         return value[start] + "[redacted]" + value[start], end
     token = re.match(r"\S+", value[start:])
     return "[redacted]", start + (len(token.group(0)) if token else 0)
-
-
-def _redact_cli_payload(payload):
-    """Redact argv values in an unrecognized-arguments payload; keep flag names."""
-    pieces = []
-    index = 0
-    length = len(payload)
-    while index < length:
-        if payload[index].isspace():
-            start = index
-            while index < length and payload[index].isspace():
-                index += 1
-            pieces.append(payload[start:index])
-            continue
-        if payload[index] in "\"'":
-            redacted, index = _redact_following_value(payload, index)
-            pieces.append(redacted)
-            continue
-        token = re.match(r"\S+", payload[index:]).group(0)
-        if token.startswith("-") and "=" in token:
-            name, _sep, _value = token.partition("=")
-            pieces.append(name + "=[redacted]")
-        elif token.startswith("-"):
-            pieces.append(token)
-        else:
-            pieces.append("[redacted]")
-        index += len(token)
-    return "".join(pieces)
 
 
 def _sanitize_string(value):
@@ -129,12 +100,16 @@ def _sanitize_string(value):
 
 
 def _sanitize_argparse_message(message):
-    """Sanitize argparse errors and redact every value in unrecognized-arguments payloads."""
-    text = _sanitize_string(str(message))
-    match = _UNRECOGNIZED_ARGUMENTS.search(text)
-    if not match:
-        return text
-    return text[:match.start(2)] + _redact_cli_payload(match.group(2))
+    """Drop argparse value payloads so delimiter and newline variants cannot leak secrets."""
+    text = str(message)
+    # Do not echo unrecognized tokens, conversion values, or invalid choices.
+    # Token-level redaction kept growing with each delimiter variant (spaces,
+    # newlines, dash-leading continuations).
+    text = re.sub(r"(?is)unrecognized arguments:.*", "unrecognized arguments", text)
+    text = re.sub(r"(?is)(invalid\s+\S+\s+value:)\s*.*", r"\1 [redacted]", text)
+    text = re.sub(r"(?is)(invalid choice:)\s*.*", r"\1 [redacted]", text)
+    return _sanitize_string(text)
+
 
 def _safe_fields(value, keys):
     # Do not recursively print unknown blobs, even under an otherwise known key.
