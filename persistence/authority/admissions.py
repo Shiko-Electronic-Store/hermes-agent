@@ -276,6 +276,10 @@ class AdmissionRepository(Protocol):
         """
         ...
 
+    def provider_verification_control(self, *, epoch: int, grant: Mapping[str, str], action: str) -> dict:
+        """Read or monotonically pause an authorized case in this owner's admission store."""
+        ...
+
     def reserve_provider_verification(self, *, epoch: int, admission_id: str, generation: int) -> None:
         """Spend the case's single egress attempt under its started admission fence."""
         ...

@@ -212,7 +212,7 @@ class SessionAuthority:
         # reset while that turn's admission is started, so the drain runs it once the turn settles.
         self.deferred_resets = {}
 
-    def authorize(self, actor, ref, capability):
+    def authorize(self, actor, ref, capability, *, attached_only=False):
         """Every handler calls this first, so a later ``self.sessions[ref.session_id]`` is
         safe: a deleted/evicted live entry surfaces here as ``not_found``, not as a KeyError
         deeper in the handler."""
@@ -223,6 +223,8 @@ class SessionAuthority:
         if capability not in actor.capabilities:
             raise AuthorityRefusal('permission_denied')
         if ref.session_id not in self.sessions:
+            if attached_only:
+                raise AuthorityRefusal('permission_denied')
             store = authority_persistence(self)
             row = store.sessions.get(ref.session_id)
             if row is None:
@@ -248,7 +250,8 @@ class SessionAuthority:
                 and not same_owner(source.user_id, actor.subject) and 'session:operator' not in actor.capabilities):
             raise AuthorityRefusal('permission_denied')
         from gateway.session_retirement import touch_restored
-        touch_restored(self, ref.session_id)  # a rename or a read brought a retired one back
+        if not attached_only:
+            touch_restored(self, ref.session_id)  # a rename or a read brought a retired one back
 
     def _require_admission_open(self, *, queue_only=False):
         """``queue_only``: the caller only COMMITS a queued row (never claims or runs it). A restart's

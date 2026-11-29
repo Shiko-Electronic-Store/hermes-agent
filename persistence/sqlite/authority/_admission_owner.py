@@ -23,6 +23,7 @@ from ._runtime import (
     _row,
     load_result,
     replacement_binding,
+    require_ordinary_queued_input,
     retire_replaced_input,
     settle_steer_transfers,
     terminal_api_admissions,
@@ -67,11 +68,14 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
 def _replace_queued(conn, admission_id, session_id):
     """Write guard: cancel the replaced queued tick in the replacement's own transaction; refuse the
     replacement when that tick was claimed or settled first (its output already ran)."""
-    changed = conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
-                           "WHERE admission_id=? AND target_session_id=? AND status='queued'",
-                           (admission_id, session_id)).rowcount
-    if changed != 1:
+    row = conn.execute("SELECT payload_json FROM session_admissions "
+                       "WHERE admission_id=? AND target_session_id=? AND status='queued'",
+                       (admission_id, session_id)).fetchone()
+    if row is None:
         raise AuthorityRefusal('stale_generation')
+    require_ordinary_queued_input(row)
+    conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' WHERE admission_id=?",
+                 (admission_id,))
 
 
 def _fold_queued(conn, admission_id, session_id, skip):

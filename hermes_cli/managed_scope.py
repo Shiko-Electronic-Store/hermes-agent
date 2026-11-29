@@ -37,7 +37,8 @@ _CONFIG_CACHE: dict[str, tuple] = {}
 _ENV_CACHE: dict[str, tuple] = {}
 _PROVIDER_POLICY_CACHE: dict[str, tuple] = {}
 _LAST_STRICT_PROVIDER_BASES: dict[Path, dict[str, str]] = {}
-_PROVIDER_POLICY_LOCK = threading.Lock()
+# Only cooperating publishers can share this boundary; external replacements do not.
+provider_policy_lock = threading.RLock()
 STRICT_CHAT_BASE = re.compile(r'https://[a-z0-9.-]+/v1')
 
 
@@ -133,22 +134,40 @@ def load_managed_env() -> dict[str, str]:
     return _load_managed_file(".env", _ENV_CACHE, _parse_managed_env)
 
 
-def load_managed_provider_policy() -> dict:
+def load_managed_provider_policy(*, require_current: bool = False) -> dict:
     """Retain accepted transport pins on a failed reload, never a stale verification grant."""
     location = _managed_dir_location()
     if location is None:
         return {}
     path = location / 'provider-policy.yaml'
-    with _PROVIDER_POLICY_LOCK:
+    with provider_policy_lock:
         try:
             policy = _cached_read(path, _PROVIDER_POLICY_CACHE, _parse_provider_policy, strict=True)
         except (OSError, ValueError):
             policy = None
         if policy is None:
+            if require_current:
+                raise ValueError('managed provider policy unavailable')
             return {'strict_chat_bases': dict(_LAST_STRICT_PROVIDER_BASES.get(path, {}))}
-        if 'strict_chat_bases' in policy:
-            _LAST_STRICT_PROVIDER_BASES[path] = dict(policy['strict_chat_bases'])
+        _LAST_STRICT_PROVIDER_BASES[path] = dict(policy.get('strict_chat_bases', {}))
         return {**policy, 'strict_chat_bases': dict(_LAST_STRICT_PROVIDER_BASES.get(path, {}))}
+
+
+def requires_managed_provider_policy() -> bool:
+    location = _managed_dir_location()
+    if location is None:
+        return False
+    with provider_policy_lock:
+        if (os.environ.get('HERMES_MANAGED_DIR', '').strip()
+                or (location / 'provider-policy.yaml') in _LAST_STRICT_PROVIDER_BASES):
+            return True
+        try:
+            location.stat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # an unreadable deployment directory is not an unmanaged installation
+        return True
 
 
 def _parse_provider_policy(path: Path) -> dict:

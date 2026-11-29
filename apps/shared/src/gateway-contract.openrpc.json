@@ -11259,6 +11259,18 @@
       "CanonicalSnapshot": {
         "additionalProperties": false,
         "properties": {
+          "provider_verification_case": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider Verification Case"
+          },
           "session_id": {
             "title": "Session Id",
             "type": "string"
@@ -12043,6 +12055,7 @@
           "profile": {
             "anyOf": [
               {
+                "minLength": 1,
                 "type": "string"
               },
               {
@@ -12062,6 +12075,9 @@
             "type": "string"
           },
           "submission_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
             "title": "Submission Id",
             "type": "string"
           },
@@ -48891,6 +48907,117 @@
         "title": "VaultUnlockResult",
         "type": "object"
       },
+      "VerificationBoundUnsent": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "phase": {
+            "const": "bound_unsent",
+            "title": "Phase",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/VerificationControlReceipt"
+          }
+        },
+        "required": [
+          "case_id",
+          "session_id",
+          "paused",
+          "phase",
+          "receipt"
+        ],
+        "title": "VerificationBoundUnsent",
+        "type": "object"
+      },
+      "VerificationControlParams": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "status",
+              "pause"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          },
+          "case_id": {
+            "pattern": "^[A-Za-z0-9_/-]{1,128}$",
+            "title": "Case Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "session_id",
+          "case_id"
+        ],
+        "title": "VerificationControlParams",
+        "type": "object"
+      },
+      "VerificationControlReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "admission_id": {
+            "title": "Admission Id",
+            "type": "string"
+          },
+          "submission_id": {
+            "title": "Submission Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "started",
+              "unknown",
+              "terminal"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "admission_id",
+          "submission_id",
+          "status"
+        ],
+        "title": "VerificationControlReceipt",
+        "type": "object"
+      },
+      "VerificationControlResult": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/VerificationUnbound"
+          },
+          {
+            "$ref": "#/components/schemas/VerificationBoundUnsent"
+          },
+          {
+            "$ref": "#/components/schemas/VerificationReservedOutstanding"
+          },
+          {
+            "$ref": "#/components/schemas/VerificationSettled"
+          }
+        ],
+        "title": "VerificationControlResult"
+      },
       "VerificationEvidenceRow": {
         "additionalProperties": true,
         "description": "One ``verification_events`` row (``agent/verification_evidence.py``).",
@@ -49043,6 +49170,104 @@
         "title": "VerificationEvidenceRow",
         "type": "object"
       },
+      "VerificationReservedOutstanding": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "phase": {
+            "const": "reserved_outstanding",
+            "title": "Phase",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/VerificationControlReceipt"
+          },
+          "trace": {
+            "title": "Trace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "session_id",
+          "paused",
+          "phase",
+          "receipt",
+          "trace"
+        ],
+        "title": "VerificationReservedOutstanding",
+        "type": "object"
+      },
+      "VerificationSettled": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "phase": {
+            "const": "settled",
+            "title": "Phase",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/VerificationControlReceipt"
+          },
+          "outcome": {
+            "enum": [
+              "paused_not_sent",
+              "not_sent",
+              "ambiguous",
+              "verified",
+              "unattributed",
+              "upstream_error"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "trace": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Trace"
+          }
+        },
+        "required": [
+          "case_id",
+          "session_id",
+          "paused",
+          "phase",
+          "receipt",
+          "outcome"
+        ],
+        "title": "VerificationSettled",
+        "type": "object"
+      },
       "VerificationStatusInfo": {
         "additionalProperties": false,
         "description": "``verification_status()``: ``disabled`` / ``not_applicable`` / ``unverified`` / ``stale`` or the\nlatest event's own status; ``root`` and friends only once a workspace was identified.",
@@ -49174,6 +49399,36 @@
           "verification"
         ],
         "title": "VerificationStatusResult",
+        "type": "object"
+      },
+      "VerificationUnbound": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "phase": {
+            "const": "unbound",
+            "title": "Phase",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "session_id",
+          "paused",
+          "phase"
+        ],
+        "title": "VerificationUnbound",
         "type": "object"
       },
       "VoicePartialPayload": {
@@ -51276,6 +51531,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SessionMutateResult"
+        }
+      }
+    },
+    {
+      "name": "session.provider_verification.control",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/VerificationControlParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/VerificationControlResult"
         }
       }
     },

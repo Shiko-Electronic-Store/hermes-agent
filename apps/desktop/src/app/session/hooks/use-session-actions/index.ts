@@ -3,6 +3,7 @@ import { useStore } from '@nanostores/react'
 import { type MutableRefObject, useCallback, useEffect, useRef } from 'react'
 import type { NavigateFunction } from 'react-router'
 
+import { $requestyVerificationCases } from '@/app/chat/composer/status-stack/requesty-verification'
 import { NO_PROJECT_ID } from '@/app/chat/sidebar/projects/workspace-groups'
 import {
   extendRefreshPageToOverlap,
@@ -1555,6 +1556,7 @@ export function useSessionActions({
                 : false
 
               const runtimeInfo = applyRuntimeInfo(activated.info, { owner: sessionOwner })
+              $requestyVerificationCases.setKey(activated.session_id, activated.provider_verification_case ?? undefined)
 
               // `omit_messages` means the response carries NO transcript, not
               // an empty one — the cache is the base and the live projection is
@@ -2256,6 +2258,7 @@ export function useSessionActions({
           pendingClarifyState.authoritativeAbsent && !$clarifyRequests.get()[resumed.session_id]
 
         const runtimeInfo = applyRuntimeInfo(resumed.info, { owner: sessionOwner })
+        $requestyVerificationCases.setKey(resumed.session_id, resumed.provider_verification_case ?? undefined)
 
         patchSessionWorkspace(storedSessionId, runtimeInfo?.cwd)
 

@@ -4,7 +4,8 @@ from urllib.parse import urlsplit
 import httpx
 
 from agent import process_bootstrap
-from hermes_cli.managed_scope import STRICT_CHAT_BASE, load_managed_provider_policy
+from hermes_cli.managed_scope import (STRICT_CHAT_BASE, load_managed_provider_policy,
+                                      requires_managed_provider_policy)
 
 # This direct integration must not become a generic relay when its policy disappears.
 _REQUIRED_DIRECT_BASES = {'requesty': 'https://router.requesty.ai/v1'}
@@ -21,10 +22,17 @@ def _managed_bases() -> dict:
 
 def strict_chat_base(provider: str | None) -> str | None:
     """Read only administrator-owned configuration, never merged profile YAML."""
-    bases = _managed_bases()
     required = _REQUIRED_DIRECT_BASES.get(provider or '')
-    if required is not None and bases.get(provider) != required:
+    if required is not None:
+        if not requires_managed_provider_policy():
+            return required
+        try:
+            if load_managed_provider_policy(require_current=True).get('strict_chat_bases', {}).get(provider) == required:
+                return required
+        except ValueError:
+            pass
         raise StrictChatTransportError('Direct provider requires an exact administrator-managed HTTPS route')
+    bases = _managed_bases()
     if provider not in bases:
         return None
     return _validate_strict_base(bases[provider])

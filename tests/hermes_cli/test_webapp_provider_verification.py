@@ -72,7 +72,7 @@ def signed_in(gated, tmp_path, monkeypatch):
     registry = runner.session_authorities = SessionAuthorities(root, multiplexed=True)
     for name, home in [('default', root), ('orchestrator', target), ('other', sibling)]:
         store = storage_handle(home)
-        authority = SessionAuthority(runner, profile_id=str(home), instance_id='fixture', persistence=store,
+        authority = SessionAuthority(runner, profile_id=str(home), instance_id='a' * 32, persistence=store,
                                      epoch=store.runtime.begin_epoch(instance_id='fixture'))
         registry.add(home, authority, name=name)
         if name == 'default':
@@ -180,16 +180,22 @@ def _tls_peer(tmp_path, monkeypatch, cleanup, peer, unexpected):
     ('verified', 200, MODEL, True, 0, True),
     ('unattributed', 200, MODEL, False, None, False),
     ('unattributed', 200, 'vendor/substituted', True, 0, False),
+    ('error-envelope', 200, None, False, None, False),
+    ('wrong-object', 200, None, False, None, False),
     ('upstream_error', 503, None, False, None, False),
     ('upstream_error', 307, None, False, None, False),
     ('ambiguous', None, None, False, None, False),
     ('not_sent', None, None, False, None, False),
+    ('pause-first', None, None, False, None, False),
+    ('reserve-first', 200, MODEL, True, 0, False),
 ])
 def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path, request,
                                               outcome, status, served, cost_present, cost, settlement_loss):
     from agent import models_dev
     from gateway import session_results, session_settlement_recovery as recovery
     from gateway.session_identity import authenticated_subject
+    from hermes_cli.managed_scope import provider_policy_lock
+    from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository
 
     # The ordinary session UI can read public catalog metadata during setup. Seed it offline.
     monkeypatch.setattr(models_dev, '_models_dev_cache', {'fixture': {'models': {}}})
@@ -198,6 +204,23 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
     calls, events, unexpected = [], [], []
     orig = httpx.Client.__init__
     sync_send = httpx.Client.send
+    reached, resume, reserve_entered, commit_reservation = Event(), Event(), Event(), Event()
+    barrier_case = outcome in {'pause-first', 'reserve-first'}
+    bad_envelope = {'error-envelope': {'error': {'message': 'synthetic error'}},
+                    'wrong-object': {'object': 'chat.completion.chunk'}}.get(outcome, {})
+    reservations = []
+    reserve = SQLiteAdmissionRepository.reserve_provider_verification
+
+    def track_reservation(self, **kwargs):
+        if outcome == 'reserve-first':
+            reserve_entered.set()
+            assert commit_reservation.wait(timeout=12)
+        result = reserve(self, **kwargs)
+        reservations.append(kwargs['admission_id'])
+        return result
+
+    if barrier_case:
+        monkeypatch.setattr(SQLiteAdmissionRepository, 'reserve_provider_verification', track_reservation)
 
     def guard(req):
         if req.url.host == httpx.URL(WEBAPP).host or req.url.host == 'router.requesty.ai':
@@ -220,11 +243,17 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
         assert req.url.host == 'router.requesty.ai' and req.url.scheme == 'https' and req.url.port in (None, 443)
         if req.method == 'GET':
             assert req.url.path == '/v1/models' and 'Authorization' not in req.headers and req.content == b''
+            if outcome == 'pause-first':
+                reached.set()
+                assert resume.wait(timeout=12)
             return httpx.Response(200, json={'data': [{'id': MODEL}]})
         assert req.url.path == '/v1/chat/completions'
         assert req.headers.get('Authorization') == f'Bearer {KEY}' and 'X-Foreign' not in req.headers
         body = json.loads(req.content)
         calls.append(body)
+        if outcome == 'reserve-first':
+            reached.set()
+            assert resume.wait(timeout=12)
         if status is None:
             raise httpx.ReadTimeout('synthetic loss after send', request=req)
         if status != 200:
@@ -232,9 +261,10 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
                                                   'x-request-id': 'offline-error'}, json={'error': 'synthetic'})
         reply = body['messages'][0]['content'].split()[-1]
         return httpx.Response(200, headers={'x-request-id': 'offline-upstream'}, json={
-            'id': 'offline-completion', 'model': served,
+            'id': 'offline-completion', 'model': MODEL if bad_envelope else served,
             'choices': [{'message': {'role': 'assistant', 'content': reply}, 'finish_reason': 'stop'}],
-            'usage': {'cost': cost} if cost_present else {},
+            'usage': {'cost': 0} if bad_envelope else ({'cost': cost} if cost_present else {}),
+            **bad_envelope,
         })
 
     def route_peer(self, *args, **kwargs):
@@ -248,7 +278,6 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
         monkeypatch.setattr(httpx.Client, '__init__', route_peer)
     if outcome == 'not_sent':
         from persistence.core.errors import AuthorityRefusal
-        from persistence.sqlite.authority.admissions import SQLiteAdmissionRepository
 
         def refuse_reservation(self, **kwargs):
             raise AuthorityRefusal('admission_conflict')
@@ -282,7 +311,7 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
         config = {'strict_chat_bases': {'requesty': BASE}, 'provider_verification': {
             'case_id': 'fixture/provider-check', 'profile': 'orchestrator', 'session_id': sid,
             'subject': authenticated_subject({'provider': 'basic', 'user_id': USER}),
-            'provider': 'requesty', 'model': MODEL,
+            'provider': 'requesty', 'model': MODEL, 'gateway_instance_id': 'a' * 32,
         }}
         # The same data in writable profile Settings is not a deployment grant.
         settings = home / 'config.yaml'
@@ -297,41 +326,81 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
         assert _rpc(ws, 'prompt.submit', {**submit, 'session_id': alternate})['error']['message'] == 'permission_denied'
         assert not calls
         _rpc(ws, 'session.resume', {'session_id': sid})
+        locked_env = policy.parent / '.env'
+        locked_env.write_text('REQUESTY_API_KEY=fixture-managed\n', encoding='utf-8')
+        assert client.put('/api/env', json={'key': 'REQUESTY_API_KEY', 'value': KEY,
+                                            'profile': 'orchestrator'}).is_error
+        assert _rpc(ws, 'prompt.submit', submit)['error']['message'] == 'permission_denied'
+        assert not calls
+        locked_env.unlink()
+        assert _rpc(ws, 'prompt.submit', {**submit, 'profile': 'other'})['error']['message'] == 'permission_denied'
         invalid = [{**submit, 'text': 'synthetic forbidden input'},
                    {k: v for k, v in submit.items() if k != 'submission_id'},
                    {k: v for k, v in submit.items() if k != 'model_override'},
                    {'session_id': sid, 'submission_id': 'ordinary-no-text'},
-                   {'session_id': sid, 'submission_id': 'ordinary-null-text', 'text': None}]
+                   {'session_id': sid, 'submission_id': 'ordinary-null-text', 'text': None},
+                   *[{**submit, 'submission_id': bad} for bad in ('', 'x' * 129, 'x.y', 'x\n', 'é')]]
         for params in invalid:
             assert _rpc(ws, 'prompt.submit', params)['error']['message'] == 'invalid_params'
-        admitted = _rpc(ws, 'prompt.submit', submit, events)['result']['admission_id']
-        assert _rpc(ws, 'prompt.submit', {**submit, 'submission_id': 'distinct-id'}, events)[
-            'error']['message'] == 'admission_conflict'
+        submit['submission_id'] = 'x' * 128
+        admitted = _rpc(ws, 'prompt.submit', {**submit, 'profile': None}, events)['result']['admission_id']
+
+        if barrier_case:
+            try:
+                if outcome == 'reserve-first':
+                    assert reserve_entered.wait(timeout=10)
+                    acquired = provider_policy_lock.acquire(blocking=False)
+                    if acquired:
+                        provider_policy_lock.release()
+                    assert not acquired, 'pause must not slip between grant read and reservation commit'
+                    commit_reservation.set()
+                assert reached.wait(timeout=10)
+                control = {'session_id': sid, 'case_id': config['provider_verification']['case_id'], 'action': 'pause'}
+                paused = _rpc(ws, 'session.provider_verification.control', control, events)['result']
+                assert paused['paused'] is True
+                assert paused['phase'] == ('reserved_outstanding' if outcome == 'reserve-first' else 'bound_unsent')
+                assert reservations == ([admitted] if outcome == 'reserve-first' else [])
+                pending = _rpc(ws, 'prompt.receipt', {'session_id': sid, 'admission_id': admitted}, events)['result']
+                assert pending['status'] == 'started'
+            finally:
+                commit_reservation.set()
+                resume.set()
         if settlement_loss:
             assert unknown.wait(timeout=15)
             monkeypatch.setattr(session_results, 'finish_result', finish)
-            uncertain = _rpc(ws, 'prompt.receipt', {'session_id': sid, 'admission_id': admitted})['result']
+            uncertain = _rpc(ws, 'prompt.receipt', {'session_id': sid, 'admission_id': admitted}, events)['result']
             assert uncertain['status'] == 'unknown'
             resolution = {'session_id': sid, 'admission_id': admitted,
                           'execution_generation': uncertain['execution_generation']}
             for _ in range(2):
                 assert _rpc(ws, 'prompt.resolve_unknown', resolution, events)['result']['outcome'] == 'completed'
         _wait_for_completion(ws, events)
+        if barrier_case:
+            with provider_policy_lock:
+                policy.write_text(json.dumps(config), encoding='utf-8')
+        expected = {'pause-first': 'paused_not_sent', 'reserve-first': 'verified'}.get(outcome, outcome)
+        if bad_envelope:
+            expected = 'unattributed'
+        replay = _rpc(ws, 'prompt.submit', {**submit, 'profile': 'orchestrator'}, events)['result']
+        assert replay['admission_id'] == admitted
+        assert _rpc(ws, 'prompt.submit', {**submit, 'submission_id': 'distinct-id'}, events)[
+            'error']['message'] == ('provider_verification_paused' if barrier_case else 'admission_conflict')
         info = _rpc(ws, 'prompt.receipt', {'session_id': sid, 'admission_id': admitted, 'include_result': True})['result']
         assert info['status'] == 'terminal'
         read = info['result']['verification']
         assert read == {'session_id': sid, 'submission_id': submit['submission_id'], 'trace': sid,
                         'http_status': status, 'request_id': 'offline-upstream' if status == 200 else (
                             'offline-error' if status else None),
-                        'completion_id': 'offline-completion' if status == 200 else None,
-                        'served_model': served, 'nonce_match': status == 200, 'cost_present': cost_present,
-                        'cost_usd': cost, 'outcome': outcome}
+                        'completion_id': 'offline-completion' if status == 200 and not bad_envelope else None,
+                        'served_model': served, 'nonce_match': status == 200 and not bad_envelope,
+                        'cost_present': cost_present, 'cost_usd': cost, 'outcome': expected}
     with _connect(client) as ws:
         reopened = _rpc(ws, 'session.resume', {'session_id': sid})['result']
         assert _rpc(ws, 'prompt.submit', submit)['result']['admission_id'] == admitted
     assert unexpected == []
-    if outcome == 'not_sent':
+    if expected in {'not_sent', 'paused_not_sent'}:
         assert not calls
+        assert not reservations
         return
     assert len(calls) == 1
     wire = calls[0]
@@ -340,9 +409,53 @@ def test_signed_in_native_receipt_never_reposts(signed_in, monkeypatch, tmp_path
     prompt = f'Reply with exactly this string and nothing else: {nonce}'
     assert wire == {'model': MODEL, 'messages': [{'role': 'user', 'content': prompt}], 'max_tokens': 64,
                     'stream': False, 'requesty': {'trace_id': sid}}
-    if outcome == 'verified':
+    if bad_envelope:
+        assert all(message.get('content') != nonce for message in reopened['messages'])
+    if expected == 'verified':
         assert [(message['role'], message['content']) for message in reopened['messages']] == [
             ('user', prompt), ('assistant', nonce)]
         assert any(_event_type(frame) == 'message.start' for frame in events)
         assert any(_event_type(frame) == 'message.complete' and frame['params']['payload']['text'] == nonce
                    for frame in events)
+
+
+def test_signed_in_pause_before_binding_is_durable_and_status_is_read_only(signed_in):
+    from gateway.session_identity import authenticated_subject
+
+    client, policy, home = signed_in
+    method = 'session.provider_verification.control'
+    case_id = 'fixture/before-binding'
+    with _connect(client) as ws:
+        created = _rpc(ws, 'session.create', {'source': 'gui', 'request_id': 'pause-create',
+                                              'cwd': str(home), 'ignore_rules': True})['result']
+        sid = created['session_id']
+        assert 'provider_verification_case' not in created
+        params = {'case_id': case_id, 'session_id': sid, 'action': 'status'}
+        assert _rpc(ws, method, params)['error']['message'] == 'permission_denied'
+        grant = {'case_id': case_id, 'profile': 'orchestrator', 'session_id': sid,
+                 'subject': authenticated_subject({'provider': 'basic', 'user_id': USER}),
+                 'provider': 'requesty', 'model': MODEL, 'gateway_instance_id': 'a' * 32}
+        config = {'strict_chat_bases': {'requesty': BASE}, 'provider_verification': grant}
+        policy.write_text(json.dumps(config), encoding='utf-8')
+        assert _rpc(ws, 'session.resume', {'session_id': sid})['result']['provider_verification_case'] == case_id
+        assert _rpc(ws, method, {**params, 'profile': 'orchestrator'})['error']['message'] == 'invalid_params'
+        unbound = {'case_id': case_id, 'session_id': sid, 'paused': False, 'phase': 'unbound'}
+        assert _rpc(ws, method, params)['result'] == unbound
+        # A status for the first grant must not create a durable case record.
+        grant['subject'] = 'wrong-synthetic-subject'
+        policy.write_text(json.dumps(config), encoding='utf-8')
+        assert _rpc(ws, method, params)['error']['message'] == 'permission_denied'
+        grant['subject'] = authenticated_subject({'provider': 'basic', 'user_id': USER})
+        policy.write_text(json.dumps(config), encoding='utf-8')
+        assert _rpc(ws, method, {**params, 'action': 'pause'})['result'] == {**unbound, 'paused': True}
+    with _connect(client) as ws:
+        _rpc(ws, 'session.resume', {'session_id': sid})
+        assert _rpc(ws, method, params)['result'] == {**unbound, 'paused': True}
+        assert _rpc(ws, method, {**params, 'action': 'pause'})['result'] == {**unbound, 'paused': True}
+        submit = {'session_id': sid, 'submission_id': 'no-bind', 'purpose': 'provider_verification',
+                  'model_override': {'provider': 'requesty', 'model': MODEL}}
+        assert _rpc(ws, 'prompt.submit', submit)['error']['message'] == 'provider_verification_paused'
+        grant['gateway_instance_id'] = 'b' * 32
+        policy.write_text(json.dumps(config), encoding='utf-8')
+        assert _rpc(ws, method, params)['error']['message'] == 'gateway_changed'
+        assert _rpc(ws, 'prompt.submit', submit)['error']['message'] == 'gateway_changed'

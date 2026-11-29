@@ -84,6 +84,10 @@ class SQLiteAdmissionRepository:
             return _record(store.return_session_claim(self._store.holder(), epoch=epoch, admission_id=admission_id,
                                                       generation=generation, queued_owner_epoch=queued_owner_epoch))
 
+    def provider_verification_control(self, *, epoch: int, grant: Mapping[str, str], action: str) -> dict:
+        with refused():
+            return store.provider_verification_control(self._store.holder(), epoch=epoch, grant=dict(grant), action=action)
+
     def reserve_provider_verification(self, *, epoch: int, admission_id: str, generation: int) -> None:
         with refused():
             store.reserve_provider_verification(self._store.holder(), epoch=epoch,

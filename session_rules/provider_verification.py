@@ -1,6 +1,13 @@
 """Durable admission vocabulary for the deployment-authorized provider check."""
 
 VERIFICATION_MARKER = 'provider_verification_v1'
+VERIFICATION_SUBMISSION_ID = r'^[A-Za-z0-9_-]{1,128}$'
+
+
+def interruption_notice(*, reserved: bool) -> str:
+    if reserved:
+        return 'Provider verification was interrupted. The request may have been sent; it was not retried.'
+    return 'Provider verification was interrupted before the request was sent.'
 
 
 def verification_evidence(session_id: str, submission_id: str, *, reserved: bool = False) -> dict:

@@ -207,6 +207,13 @@ async function openWebappTabProfile(desktop: Window['hermesDesktop'], primary: s
   }
 }
 
+// This link chooses the existing profile-bound ticket, not a grant. Native
+// control still checks the attached session, operator, and managed case.
+function requestyPilotTab(): boolean {
+  const session = new URLSearchParams(window.location.search).get('requestyVerification')
+  return Boolean(session && /^local-[a-f0-9]{64}$/.test(session) && window.location.hash === `#/${session}`)
+}
+
 // A freshly spawned backend can block its event loop for 15-30s while it
 // connects MCP servers and discovers plugins, so a single initial connect
 // attempt races backend cold-start and loses intermittently — the renderer
@@ -748,6 +755,7 @@ export function useGatewayBoot({
     async function getWindowBackend(startup = false): Promise<HermesConnection> {
       // Webapp: the tab's own socket, whatever profile the tab opens on (openWebappTabProfile).
       if (hostHas('servingOriginConnection')) {
+        if (requestyPilotTab()) return desktop.getConnection('orchestrator')
         return desktop.getConnection()
       }
 
@@ -774,7 +782,7 @@ export function useGatewayBoot({
     // A Webapp tab's primary is the profile its gateway runs as.
     function primaryProfileOverride(connection: HermesConnection): null | string | undefined {
       return hostHas('servingOriginConnection')
-        ? browserLaunchProfile()
+        ? (requestyPilotTab() ? 'orchestrator' : browserLaunchProfile())
         : (windowProfileOverride() ?? connection.profile)
     }
 

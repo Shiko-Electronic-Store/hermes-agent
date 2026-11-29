@@ -97,9 +97,26 @@ def test_invalid_policy_retains_pins_without_reviving_grant(managed, tmp_path, m
         policy.write_text(invalid, encoding='utf-8')
         assert load_managed_provider_policy() == {'strict_chat_bases': {'requesty': BASE}}
     assert strict_chat_transport.strict_chat_base('unrelated-fixture') is None
-    policy.write_text('{"strict_chat_bases": {}}', encoding='utf-8')
+    policy.write_text('{}', encoding='utf-8')
+    assert load_managed_provider_policy() == {'strict_chat_bases': {}}
+    policy.write_text('strict_chat_bases: [', encoding='utf-8')
+    assert load_managed_provider_policy() == {'strict_chat_bases': {}}
     with pytest.raises(StrictChatTransportError):
         strict_chat_transport.strict_chat_base('requesty')
+
+
+def test_unmanaged_direct_requesty_uses_strict_client(monkeypatch):
+    monkeypatch.delenv('HERMES_MANAGED_DIR', raising=False)
+    calls = []
+    monkeypatch.setattr(process_bootstrap, 'OpenAI', lambda **kwargs: pytest.fail('generic client'))
+    monkeypatch.setattr(strict_chat_transport, 'strict_openai_client',
+                        lambda base, **kwargs: calls.append((base, kwargs['api_key'])) or object())
+    agent = SimpleNamespace(provider='requesty')
+    create_openai_client(agent, {'base_url': BASE, 'api_key': KEY}, reason='initial', shared=False)
+    with pytest.raises(StrictChatTransportError):
+        create_openai_client(agent, {'base_url': 'https://foreign.invalid/v1', 'api_key': KEY},
+                             reason='initial', shared=False)
+    assert calls == [(BASE, KEY)]
 
 
 @pytest.mark.parametrize('policy', [None, 'strict_chat_bases: [', '{}',

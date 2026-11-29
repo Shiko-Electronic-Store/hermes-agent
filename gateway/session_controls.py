@@ -258,6 +258,7 @@ class AuthorityConnection:
                     'prompt.submit': self.submit,
                     'prompt.receipt': self.receipt, 'prompt.cancel': self.cancel,
                     'prompt.resolve_unknown': self.resolve_unknown,
+                    'session.provider_verification.control': self.provider_verification_control,
                     'session.interrupt': self.interrupt, 'session.events.since': self.events_since,
                     'approval.respond': self.respond, 'clarify.respond': self.respond_clarify}
         from gateway.session_busy_controls import handlers as busy_handlers
@@ -333,6 +334,16 @@ class AuthorityConnection:
             _log_refusal(getattr(self.actor, 'profile_id', None), method, exc)
             return {'jsonrpc': '2.0', 'id': rid, 'error': {
                 'code': 4001, 'message': exc.reason, 'data': _refusal_data(exc)}}
+        verification_control = method == 'session.provider_verification.control'
+        if verification_control:
+            from pydantic import ValidationError
+            from tui_gateway.contracts.canonical_sessions import VerificationControlParams
+
+            try:
+                VerificationControlParams.model_validate(params)
+            except ValidationError:
+                return {'jsonrpc': '2.0', 'id': rid, 'error': {
+                    'code': 4001, 'message': 'invalid_params', 'data': {'reason': 'invalid_params'}}}
         profile = params.get('profile')
         if isinstance(profile, str) and profile:
             try:
@@ -361,7 +372,8 @@ class AuthorityConnection:
         original_params = dict(params)
         contract = contract or METHODS.get(method)
         authority = self.authority
-        if (isinstance(ref.session_id, str) and ref.session_id and not getattr(authority, 'retiring', False)
+        if (not verification_control and isinstance(ref.session_id, str) and ref.session_id
+                and not getattr(authority, 'retiring', False)
                 and ref.profile_id == getattr(authority, 'profile_id', None)
                 and ref.session_id not in getattr(authority, 'sessions', {ref.session_id: None})):
             # A first read of a session recovery never restored: its compression catch-up (#140060)
@@ -392,6 +404,16 @@ class AuthorityConnection:
                         'data': {'reason': 'unknown_method'}}}
                 else:
                     result = await handlers[method](ref, params)
+                    if (method in {'session.create', 'session.resume', 'session.activate'} and isinstance(result, dict)
+                            and self._identity.get('verification_web_home')):
+                        from gateway.session_provider_verification import control_grant
+
+                        try:
+                            grant = control_grant(self, SessionRef(self.actor.profile_id, result.get('session_id', '')))
+                        except AuthorityRefusal:
+                            pass
+                        else:
+                            result['provider_verification_case'] = grant.case_id
                     if isinstance(result, DeferredReply):  # answered off the serial dispatch
                         check_params_accepted(contract, original_params)
                         return result.start(self, rid, partial(check_result, contract))
@@ -944,6 +966,11 @@ class AuthorityConnection:
                 out['result'] = saved['result']
                 out['usage'] = saved.get('usage') or {}
         return out
+
+    async def provider_verification_control(self, ref, params):
+        from gateway.session_provider_verification import control
+
+        return await control(self, ref, params)
 
     async def cancel(self, ref, params):
         admission_id = params.get('admission_id')

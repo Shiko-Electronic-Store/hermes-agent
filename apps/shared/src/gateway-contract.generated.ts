@@ -5237,6 +5237,7 @@ export interface CanonicalClientIdentity {
   version?: string | null
 }
 export interface CanonicalSnapshot {
+  provider_verification_case?: string | null
   session_id: string
   stored_session_id: string
   messages: TranscriptMessage[]
@@ -5483,6 +5484,47 @@ export interface CanonicalVerificationModel {
 }
 /** ``prompt.submit``: the admission receipt, or ``{voice_stopped: true}``. */
 export type CanonicalSubmitResult = AdmissionStatus | CanonicalVoiceStopped
+export interface VerificationControlParams {
+  action: 'status' | 'pause'
+  session_id: string
+  case_id: string
+}
+export type VerificationControlResult = VerificationUnbound | VerificationBoundUnsent | VerificationReservedOutstanding | VerificationSettled
+export interface VerificationUnbound {
+  case_id: string
+  session_id: string
+  paused: boolean
+  phase: 'unbound'
+}
+export interface VerificationBoundUnsent {
+  case_id: string
+  session_id: string
+  paused: boolean
+  phase: 'bound_unsent'
+  receipt: VerificationControlReceipt
+}
+export interface VerificationControlReceipt {
+  admission_id: string
+  submission_id: string
+  status: 'queued' | 'started' | 'unknown' | 'terminal'
+}
+export interface VerificationReservedOutstanding {
+  case_id: string
+  session_id: string
+  paused: boolean
+  phase: 'reserved_outstanding'
+  receipt: VerificationControlReceipt
+  trace: string
+}
+export interface VerificationSettled {
+  case_id: string
+  session_id: string
+  paused: boolean
+  phase: 'settled'
+  receipt: VerificationControlReceipt
+  outcome: 'paused_not_sent' | 'not_sent' | 'ambiguous' | 'verified' | 'unattributed' | 'upstream_error'
+  trace?: string | null
+}
 export interface CanonicalApprovalParams {
   profile?: string | null
   session_id: string
@@ -7253,6 +7295,7 @@ export interface CanonicalRpcMethods {
   'session.list': { params: CanonicalListParams; result: CanonicalListResult }
   /** Revision-fenced, retry-idempotent session edit (rename, archive, sidebar, branch, delete, rewind, reset, model, reasoning, workspace, edit_policy, compress, import). */
   'session.mutate': { params: SessionMutateParams; result: SessionMutateResult }
+  'session.provider_verification.control': { params: VerificationControlParams; result: VerificationControlResult }
   /** Local operator only: the owner deletes the ended sessions `hermes sessions prune` selected, skipping busy sessions and retained reset owners. */
   'session.prune': { params: SessionPruneParams; result: SessionPruneResult }
   'session.redirect': { params: CanonicalCorrectionParams; result: CanonicalCorrectionResult }
@@ -7317,6 +7360,7 @@ export const CANONICAL_RPC_METHODS = [
   'session.interrupt',
   'session.list',
   'session.mutate',
+  'session.provider_verification.control',
   'session.prune',
   'session.redirect',
   'session.resume',
