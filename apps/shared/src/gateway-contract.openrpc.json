@@ -8301,6 +8301,189 @@
         "title": "CanonicalBotDeliverResult",
         "type": "object"
       },
+      "CanonicalChatSubmitParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "text": {
+            "title": "Text",
+            "type": "string"
+          },
+          "submission_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Submission Id"
+          },
+          "input_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Id"
+          },
+          "queued": {
+            "default": false,
+            "title": "Queued",
+            "type": "boolean"
+          },
+          "attachments": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CanonicalAttachment"
+                },
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Attachments"
+          },
+          "finite": {
+            "default": false,
+            "title": "Finite",
+            "type": "boolean"
+          },
+          "unattended": {
+            "default": false,
+            "title": "Unattended",
+            "type": "boolean"
+          },
+          "surface": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Surface"
+          },
+          "voice_context": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Voice Context"
+          },
+          "interrupted": {
+            "default": false,
+            "title": "Interrupted",
+            "type": "boolean"
+          },
+          "voice_turn": {
+            "default": false,
+            "title": "Voice Turn",
+            "type": "boolean"
+          },
+          "display_kind": {
+            "anyOf": [
+              {
+                "const": "hidden",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Display Kind"
+          },
+          "title_preview": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Title Preview"
+          },
+          "turn_author": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CanonicalTurnAuthor"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "api_text": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Api Text"
+          },
+          "model_override": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CanonicalModelOverride"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null
+          },
+          "clarify_batch": {
+            "default": false,
+            "title": "Clarify Batch",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "session_id",
+          "text"
+        ],
+        "title": "CanonicalChatSubmitParams",
+        "type": "object"
+      },
       "CanonicalClientIdentity": {
         "additionalProperties": false,
         "description": "A client naming itself: ``name`` matches ``[a-z0-9][a-z0-9._-]{0,63}``, ``version`` is 1-64\nprintable ASCII without spaces. Attribution only (owners advertising ``session-client-v1``).",
@@ -11076,6 +11259,18 @@
       "CanonicalSnapshot": {
         "additionalProperties": false,
         "properties": {
+          "provider_verification_case": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Provider Verification Case"
+          },
           "session_id": {
             "title": "Session Id",
             "type": "string"
@@ -11765,187 +11960,15 @@
         "type": "object"
       },
       "CanonicalSubmitParams": {
-        "additionalProperties": false,
-        "properties": {
-          "profile": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Profile"
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/CanonicalChatSubmitParams"
           },
-          "session_id": {
-            "title": "Session Id",
-            "type": "string"
-          },
-          "text": {
-            "title": "Text",
-            "type": "string"
-          },
-          "submission_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Submission Id"
-          },
-          "input_id": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Input Id"
-          },
-          "queued": {
-            "default": false,
-            "title": "Queued",
-            "type": "boolean"
-          },
-          "attachments": {
-            "anyOf": [
-              {
-                "items": {
-                  "$ref": "#/components/schemas/CanonicalAttachment"
-                },
-                "type": "array"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Attachments"
-          },
-          "finite": {
-            "default": false,
-            "title": "Finite",
-            "type": "boolean"
-          },
-          "unattended": {
-            "default": false,
-            "title": "Unattended",
-            "type": "boolean"
-          },
-          "surface": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Surface"
-          },
-          "voice_context": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Voice Context"
-          },
-          "interrupted": {
-            "default": false,
-            "title": "Interrupted",
-            "type": "boolean"
-          },
-          "voice_turn": {
-            "default": false,
-            "title": "Voice Turn",
-            "type": "boolean"
-          },
-          "display_kind": {
-            "anyOf": [
-              {
-                "const": "hidden",
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Display Kind"
-          },
-          "title_preview": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Title Preview"
-          },
-          "turn_author": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/CanonicalTurnAuthor"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "api_text": {
-            "anyOf": [
-              {
-                "type": "string"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null,
-            "title": "Api Text"
-          },
-          "model_override": {
-            "anyOf": [
-              {
-                "$ref": "#/components/schemas/CanonicalModelOverride"
-              },
-              {
-                "type": "null"
-              }
-            ],
-            "default": null
-          },
-          "clarify_batch": {
-            "default": false,
-            "title": "Clarify Batch",
-            "type": "boolean"
+          {
+            "$ref": "#/components/schemas/CanonicalVerificationSubmitParams"
           }
-        },
-        "required": [
-          "session_id",
-          "text"
         ],
-        "title": "CanonicalSubmitParams",
-        "type": "object"
+        "title": "CanonicalSubmitParams"
       },
       "CanonicalSubmitResult": {
         "anyOf": [
@@ -12005,6 +12028,70 @@
           }
         },
         "title": "CanonicalTurnAuthor",
+        "type": "object"
+      },
+      "CanonicalVerificationModel": {
+        "additionalProperties": false,
+        "properties": {
+          "provider": {
+            "title": "Provider",
+            "type": "string"
+          },
+          "model": {
+            "title": "Model",
+            "type": "string"
+          }
+        },
+        "required": [
+          "provider",
+          "model"
+        ],
+        "title": "CanonicalVerificationModel",
+        "type": "object"
+      },
+      "CanonicalVerificationSubmitParams": {
+        "additionalProperties": false,
+        "properties": {
+          "profile": {
+            "anyOf": [
+              {
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Profile"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "purpose": {
+            "const": "provider_verification",
+            "title": "Purpose",
+            "type": "string"
+          },
+          "submission_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "pattern": "^[A-Za-z0-9_-]{1,128}$",
+            "title": "Submission Id",
+            "type": "string"
+          },
+          "model_override": {
+            "$ref": "#/components/schemas/CanonicalVerificationModel"
+          }
+        },
+        "required": [
+          "session_id",
+          "purpose",
+          "submission_id",
+          "model_override"
+        ],
+        "title": "CanonicalVerificationSubmitParams",
         "type": "object"
       },
       "CanonicalVoiceStopped": {
@@ -48820,6 +48907,117 @@
         "title": "VaultUnlockResult",
         "type": "object"
       },
+      "VerificationBoundUnsent": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "phase": {
+            "const": "bound_unsent",
+            "title": "Phase",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/VerificationControlReceipt"
+          }
+        },
+        "required": [
+          "case_id",
+          "session_id",
+          "paused",
+          "phase",
+          "receipt"
+        ],
+        "title": "VerificationBoundUnsent",
+        "type": "object"
+      },
+      "VerificationControlParams": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "enum": [
+              "status",
+              "pause"
+            ],
+            "title": "Action",
+            "type": "string"
+          },
+          "session_id": {
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          },
+          "case_id": {
+            "pattern": "^[A-Za-z0-9_/-]{1,128}$",
+            "title": "Case Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "action",
+          "session_id",
+          "case_id"
+        ],
+        "title": "VerificationControlParams",
+        "type": "object"
+      },
+      "VerificationControlReceipt": {
+        "additionalProperties": false,
+        "properties": {
+          "admission_id": {
+            "title": "Admission Id",
+            "type": "string"
+          },
+          "submission_id": {
+            "title": "Submission Id",
+            "type": "string"
+          },
+          "status": {
+            "enum": [
+              "queued",
+              "started",
+              "unknown",
+              "terminal"
+            ],
+            "title": "Status",
+            "type": "string"
+          }
+        },
+        "required": [
+          "admission_id",
+          "submission_id",
+          "status"
+        ],
+        "title": "VerificationControlReceipt",
+        "type": "object"
+      },
+      "VerificationControlResult": {
+        "anyOf": [
+          {
+            "$ref": "#/components/schemas/VerificationUnbound"
+          },
+          {
+            "$ref": "#/components/schemas/VerificationBoundUnsent"
+          },
+          {
+            "$ref": "#/components/schemas/VerificationReservedOutstanding"
+          },
+          {
+            "$ref": "#/components/schemas/VerificationSettled"
+          }
+        ],
+        "title": "VerificationControlResult"
+      },
       "VerificationEvidenceRow": {
         "additionalProperties": true,
         "description": "One ``verification_events`` row (``agent/verification_evidence.py``).",
@@ -48972,6 +49170,104 @@
         "title": "VerificationEvidenceRow",
         "type": "object"
       },
+      "VerificationReservedOutstanding": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "phase": {
+            "const": "reserved_outstanding",
+            "title": "Phase",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/VerificationControlReceipt"
+          },
+          "trace": {
+            "title": "Trace",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "session_id",
+          "paused",
+          "phase",
+          "receipt",
+          "trace"
+        ],
+        "title": "VerificationReservedOutstanding",
+        "type": "object"
+      },
+      "VerificationSettled": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "phase": {
+            "const": "settled",
+            "title": "Phase",
+            "type": "string"
+          },
+          "receipt": {
+            "$ref": "#/components/schemas/VerificationControlReceipt"
+          },
+          "outcome": {
+            "enum": [
+              "paused_not_sent",
+              "not_sent",
+              "ambiguous",
+              "verified",
+              "unattributed",
+              "upstream_error"
+            ],
+            "title": "Outcome",
+            "type": "string"
+          },
+          "trace": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Trace"
+          }
+        },
+        "required": [
+          "case_id",
+          "session_id",
+          "paused",
+          "phase",
+          "receipt",
+          "outcome"
+        ],
+        "title": "VerificationSettled",
+        "type": "object"
+      },
       "VerificationStatusInfo": {
         "additionalProperties": false,
         "description": "``verification_status()``: ``disabled`` / ``not_applicable`` / ``unverified`` / ``stale`` or the\nlatest event's own status; ``root`` and friends only once a workspace was identified.",
@@ -49103,6 +49399,36 @@
           "verification"
         ],
         "title": "VerificationStatusResult",
+        "type": "object"
+      },
+      "VerificationUnbound": {
+        "additionalProperties": false,
+        "properties": {
+          "case_id": {
+            "title": "Case Id",
+            "type": "string"
+          },
+          "session_id": {
+            "title": "Session Id",
+            "type": "string"
+          },
+          "paused": {
+            "title": "Paused",
+            "type": "boolean"
+          },
+          "phase": {
+            "const": "unbound",
+            "title": "Phase",
+            "type": "string"
+          }
+        },
+        "required": [
+          "case_id",
+          "session_id",
+          "paused",
+          "phase"
+        ],
+        "title": "VerificationUnbound",
         "type": "object"
       },
       "VoicePartialPayload": {
@@ -51205,6 +51531,24 @@
         "name": "result",
         "schema": {
           "$ref": "#/components/schemas/SessionMutateResult"
+        }
+      }
+    },
+    {
+      "name": "session.provider_verification.control",
+      "summary": "",
+      "params": [
+        {
+          "name": "params",
+          "schema": {
+            "$ref": "#/components/schemas/VerificationControlParams"
+          }
+        }
+      ],
+      "result": {
+        "name": "result",
+        "schema": {
+          "$ref": "#/components/schemas/VerificationControlResult"
         }
       }
     },

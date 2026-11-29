@@ -38,10 +38,10 @@ def gated(tmp_path, monkeypatch):
 
     webapp = serve_webapp(tmp_path, monkeypatch)
     state = webapp.server.app.state
-    monkeypatch.setattr(state, "bound_host", "hermes.lan")
-    monkeypatch.setattr(state, "bound_port", 9120, raising=False)
-    monkeypatch.setattr(state, "auth_required", True)
-    monkeypatch.setattr(state, "webapp_home", tmp_path / ".hermes", raising=False)
+    state.bound_host = "hermes.lan"
+    state.bound_port = 9120
+    state.auth_required = True
+    state.webapp_home = tmp_path / ".hermes"
     _reset_for_tests()
     webapp_sign_in._reset_for_tests()
     _reset_password_rate_limit()
@@ -181,7 +181,7 @@ def test_tickets_a_login_minted_before_sign_out_open_nothing_after(gated, sign_o
 
 
 def test_the_standalone_dashboard_keeps_its_logins_as_on_main(gated, monkeypatch):
-    monkeypatch.setattr(gated.server.app.state, "ui_surface", "dashboard")
+    gated.server.app.state.ui_surface = "dashboard"
     browser = gated.browser()
     _sign_in_with_password(browser)
     assert not any("hermes_webapp_signin" in name for name in browser.cookies.keys())
@@ -199,8 +199,8 @@ def test_two_gateways_on_one_hostname_keep_their_own_sign_ins(gated, monkeypatch
 
     def at(port, path):
         home, token = gateways[port]
-        monkeypatch.setattr(state, "webapp_home", home)
-        monkeypatch.setattr(state, "bound_port", port)
+        state.webapp_home = home
+        state.bound_port = port
         monkeypatch.setattr(gated.server, "_SESSION_TOKEN", token)
         return f"http://hermes.lan:{port}{path}"
 
@@ -232,8 +232,8 @@ def test_two_gateways_with_their_own_sign_in_on_one_hostname_keep_their_logins_a
 
     def at(port, path):
         home, token = gateways[port]
-        monkeypatch.setattr(state, "webapp_home", home)
-        monkeypatch.setattr(state, "bound_port", port)
+        state.webapp_home = home
+        state.bound_port = port
         monkeypatch.setattr(gated.server, "_SESSION_TOKEN", token)
         clear_providers()
         register_provider(providers[port])
@@ -256,19 +256,19 @@ def test_the_webapp_leaves_cookies_named_for_no_gateway_to_the_dashboard(gated, 
     """The standalone dashboard on the same hostname keeps main's cookie names, as did earlier builds
     of the Webapp. The Webapp's listener neither reads nor clears them: a browser holding only such a
     login gets the sign-in view there, and the dashboard keeps it."""
-    monkeypatch.setattr(gated.server.app.state, "ui_surface", "dashboard")
+    gated.server.app.state.ui_surface = "dashboard"
     browser = gated.browser()
     _sign_in_with_password(browser)
     names = set(browser.cookies.keys())
     assert {"hermes_session_at", "hermes_session_rt", "hermes_session_provider"} <= names
-    monkeypatch.setattr(gated.server.app.state, "ui_surface", "webapp")
+    gated.server.app.state.ui_surface = "webapp"
     on_webapp = browser.get("/api/auth/me")
     _signed_out(on_webapp)
     assert "hermes_session_at=" not in on_webapp.headers.get("set-cookie", "")
     signed_out = browser.post("/auth/logout", headers={"Origin": WEBAPP}, follow_redirects=False)
     assert signed_out.status_code == 302
     assert "hermes_session_at=" not in signed_out.headers.get("set-cookie", "")
-    monkeypatch.setattr(gated.server.app.state, "ui_surface", "dashboard")
+    gated.server.app.state.ui_surface = "dashboard"
     assert browser.get("/api/auth/me").status_code == 200
 
 
@@ -497,7 +497,7 @@ def test_a_login_in_the_second_of_a_native_sign_in_keeps_its_tokens_to_its_cooki
 
 
 def test_off_the_webapp_any_provider_token_works_on_its_own_as_on_main(gated, monkeypatch):
-    monkeypatch.setattr(gated.server.app.state, "ui_surface", "dashboard")
+    gated.server.app.state.ui_surface = "dashboard"
     browser = gated.browser()
     _sign_in_with_password(browser)
     access, refresh = _tokens(browser)
@@ -544,7 +544,7 @@ def test_a_logins_access_token_opens_no_socket_on_its_own(gated, monkeypatch):
     native_access, _ = _native_app_sign_in(gated)
     assert _gateway_socket_with(gated, access) == 4401
     assert _gateway_socket_with(gated, native_access) is None
-    monkeypatch.setattr(gated.server.app.state, "ui_surface", "dashboard")
+    gated.server.app.state.ui_surface = "dashboard"
     assert _gateway_socket_with(gated, access) is None
 
 

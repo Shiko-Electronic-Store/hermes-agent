@@ -11,6 +11,7 @@ from __future__ import annotations
 import copy
 import logging
 import os
+import re
 import threading
 from pathlib import Path
 from typing import Dict, Optional
@@ -34,12 +35,22 @@ _CACHE_LOCK = threading.Lock()
 # path_key -> (*file_cache_version, parsed)
 _CONFIG_CACHE: dict[str, tuple] = {}
 _ENV_CACHE: dict[str, tuple] = {}
+_PROVIDER_POLICY_CACHE: dict[str, tuple] = {}
+_LAST_STRICT_PROVIDER_BASES: dict[Path, dict[str, str]] = {}
+# Only cooperating publishers can share this boundary; external replacements do not.
+provider_policy_lock = threading.RLock()
+STRICT_CHAT_BASE = re.compile(r'https://[a-z0-9.-]+/v1')
 
 
 def _under_pytest() -> bool:
     """True inside the test suite: ignore the system ``/etc/hermes`` so a real managed scope on a
     dev/CI box can't leak policy into the suite. An explicit ``HERMES_MANAGED_DIR`` still wins."""
     return "PYTEST_CURRENT_TEST" in os.environ
+
+
+def _managed_dir_location() -> Optional[Path]:
+    override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
+    return Path(override) if override else None if _under_pytest() else _DEFAULT_MANAGED_DIR
 
 
 def get_managed_dir() -> Optional[Path]:
@@ -49,14 +60,8 @@ def get_managed_dir() -> Optional[Path]:
     honored only when non-empty AND the directory exists), then ``/etc/hermes`` when it exists.
     A missing directory resolves to None — the common case, so it must be cheap + side-effect-free.
     """
-    override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
-    if override:
-        p = Path(override)
-    elif _under_pytest():
-        return None
-    else:
-        p = _DEFAULT_MANAGED_DIR
-    return p if p.is_dir() else None
+    path = _managed_dir_location()
+    return path if path is not None and path.is_dir() else None
 
 
 def invalidate_managed_cache() -> None:
@@ -64,6 +69,7 @@ def invalidate_managed_cache() -> None:
     with _CACHE_LOCK:
         _CONFIG_CACHE.clear()
         _ENV_CACHE.clear()
+        _PROVIDER_POLICY_CACHE.clear()
 
 
 def _cached_read(path: Path, cache: dict[str, tuple], parse, *, strict: bool = False):
@@ -126,6 +132,60 @@ def load_managed_config(*, strict: bool = False) -> dict:
 def load_managed_env() -> dict[str, str]:
     """Parsed managed .env (KEY=VALUE), or {} when absent (fail-open)."""
     return _load_managed_file(".env", _ENV_CACHE, _parse_managed_env)
+
+
+def load_managed_provider_policy(*, require_current: bool = False) -> dict:
+    """Retain accepted transport pins on a failed reload, never a stale verification grant."""
+    location = _managed_dir_location()
+    if location is None:
+        return {}
+    path = location / 'provider-policy.yaml'
+    with provider_policy_lock:
+        try:
+            policy = _cached_read(path, _PROVIDER_POLICY_CACHE, _parse_provider_policy, strict=True)
+        except (OSError, ValueError):
+            policy = None
+        if policy is None:
+            if require_current:
+                raise ValueError('managed provider policy unavailable')
+            return {'strict_chat_bases': dict(_LAST_STRICT_PROVIDER_BASES.get(path, {}))}
+        _LAST_STRICT_PROVIDER_BASES[path] = dict(policy.get('strict_chat_bases', {}))
+        return {**policy, 'strict_chat_bases': dict(_LAST_STRICT_PROVIDER_BASES.get(path, {}))}
+
+
+def requires_managed_provider_policy() -> bool:
+    location = _managed_dir_location()
+    if location is None:
+        return False
+    with provider_policy_lock:
+        if (os.environ.get('HERMES_MANAGED_DIR', '').strip()
+                or (location / 'provider-policy.yaml') in _LAST_STRICT_PROVIDER_BASES):
+            return True
+        try:
+            location.stat()
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return True  # an unreadable deployment directory is not an unmanaged installation
+        return True
+
+
+def _parse_provider_policy(path: Path) -> dict:
+    try:
+        policy = fast_safe_load(path.read_text(encoding='utf-8-sig'))
+    except OSError:
+        raise
+    except Exception as exc:
+        raise ValueError('invalid managed provider policy') from exc
+    if not isinstance(policy, dict) or set(policy) - {'strict_chat_bases', 'provider_verification'}:
+        raise ValueError('invalid managed provider policy')
+    bases = policy.get('strict_chat_bases', {})
+    if not isinstance(bases, dict) or any(
+        not isinstance(name, str) or not name or not isinstance(base, str) or not STRICT_CHAT_BASE.fullmatch(base)
+        for name, base in bases.items()
+    ):
+        raise ValueError('invalid managed strict chat bases')
+    return policy
 
 
 def _parse_managed_env(path: Path) -> dict[str, str]:

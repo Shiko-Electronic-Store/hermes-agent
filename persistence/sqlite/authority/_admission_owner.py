@@ -23,6 +23,7 @@ from ._runtime import (
     _row,
     load_result,
     replacement_binding,
+    require_ordinary_queued_input,
     retire_replaced_input,
     settle_steer_transfers,
     terminal_api_admissions,
@@ -67,11 +68,14 @@ def authorize_admission(holder, conn, *, epoch, principal_id, session_id, reques
 def _replace_queued(conn, admission_id, session_id):
     """Write guard: cancel the replaced queued tick in the replacement's own transaction; refuse the
     replacement when that tick was claimed or settled first (its output already ran)."""
-    changed = conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' "
-                           "WHERE admission_id=? AND target_session_id=? AND status='queued'",
-                           (admission_id, session_id)).rowcount
-    if changed != 1:
+    row = conn.execute("SELECT payload_json FROM session_admissions "
+                       "WHERE admission_id=? AND target_session_id=? AND status='queued'",
+                       (admission_id, session_id)).fetchone()
+    if row is None:
         raise AuthorityRefusal('stale_generation')
+    require_ordinary_queued_input(row)
+    conn.execute("UPDATE session_admissions SET status='terminal',outcome='cancelled' WHERE admission_id=?",
+                 (admission_id,))
 
 
 def _fold_queued(conn, admission_id, session_id, skip):
@@ -150,6 +154,26 @@ def _hosted_authorize_write(conn, epoch, guard):
     # is ignored wherever the admission hook signals refusal by raising.
     if not _member_authorized_locked(conn, guard, operation='submit'):
         raise AuthorityRefusal('permission_denied')
+
+
+def append_verification_exchange(holder, conn, row, reply):
+    from session_rules.provider_verification import VERIFICATION_MARKER
+    from session_rules.turns import FAILED_TURN_DISPLAY_KIND
+    from ..conversation._store.messages import _append_messages_in_transaction
+    from ._admission_store import _verification_target_is_fresh
+
+    payload = json.loads(row['payload_json'])
+    target = row['target_session_id']
+    if (VERIFICATION_MARKER not in payload or payload[VERIFICATION_MARKER]['session_id'] != target
+            or not _verification_target_is_fresh(conn, target)):
+        raise AuthorityRefusal('session_not_fresh')
+    assistant = {'role': 'assistant', 'content': reply}
+    if reply is None:
+        assistant.update(content='Provider verification did not return a verified reply.',
+                         display_kind=FAILED_TURN_DISPLAY_KIND)
+    _append_messages_in_transaction(holder, conn, target, [
+        {'role': 'user', 'content': payload['text']}, assistant,
+    ])
 
 
 def close_discarded_turn(holder, conn, row, notice=None, *, replace_after=None, display_metadata=None):

@@ -30,6 +30,7 @@ def serve_webapp(tmp_path, monkeypatch):
     from hermes_cli import web_host_terminal, web_server, web_server_chat
     from hermes_cli.web_host_terminal_sessions import host_terminal_lifespan
     from hermes_cli.web_routers.webapp import router
+    from starlette.datastructures import State
 
     home = tmp_path / ".hermes"
     home.mkdir()
@@ -37,9 +38,13 @@ def serve_webapp(tmp_path, monkeypatch):
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     monkeypatch.setenv("HOME", str(tmp_path))
     monkeypatch.setenv("HERMES_HOME", str(home))
-    monkeypatch.setattr(web_server.app.state, "ui_surface", "webapp", raising=False)
-    monkeypatch.setattr(web_server.app.state, "bound_host", "localhost", raising=False)
-    monkeypatch.setattr(web_server.app.state, "auth_required", False, raising=False)
+    # The listener can remove its state fields on sign-out. Restore the whole
+    # original State object rather than expecting individual attributes to survive.
+    state = State(web_server.app.state._state.copy())
+    monkeypatch.setattr(web_server.app, "state", state)
+    state.ui_surface = "webapp"
+    state.bound_host = "localhost"
+    state.auth_required = False
     monkeypatch.setattr(web_server, "_SESSION_TOKEN", _TOKEN)
     monkeypatch.setattr(web_server, "_DASHBOARD_EMBEDDED_CHAT_ENABLED", True)
     monkeypatch.setattr(web_host_terminal, "shell_spec", lambda: (["/bin/sh", "-i"], "sh"))
@@ -122,7 +127,7 @@ def test_tickets_minted_before_the_session_token_changed_open_nothing(webapp, mo
 @pytest.mark.parametrize("surface", ["dashboard", "serve"])
 def test_other_surfaces_do_not_mint_terminal_tickets(webapp, monkeypatch, surface):
     server, client = webapp.server, webapp.client
-    monkeypatch.setattr(server.app.state, "ui_surface", surface)
+    server.app.state.ui_surface = surface
     minted = client.post("/api/webapp/socket-ticket", params={"socket": "host-terminal"}, headers=_SESSION)
     assert minted.status_code == 404
 
@@ -138,9 +143,9 @@ def test_a_signed_in_browser_opens_its_host_shell_with_a_terminal_ticket(webapp,
     _reset_for_tests()
     clear_providers()
     register_provider(StubAuthProvider())
-    monkeypatch.setattr(server.app.state, "bound_host", "fly-app.fly.dev")
-    monkeypatch.setattr(server.app.state, "bound_port", 443, raising=False)
-    monkeypatch.setattr(server.app.state, "auth_required", True)
+    server.app.state.bound_host = "fly-app.fly.dev"
+    server.app.state.bound_port = 443
+    server.app.state.auth_required = True
     try:
         anonymous = TestClient(server.app, base_url="https://fly-app.fly.dev")
         assert anonymous.post("/api/webapp/socket-ticket", params={"socket": "host-terminal"}, headers=_SESSION,
@@ -237,7 +242,7 @@ def test_socket_tickets_are_minted_only_for_the_webapps_sockets_on_the_webapp(we
         response = client.post("/api/webapp/socket-ticket", params={"socket": socket}, headers=_SESSION)
         assert response.status_code == 400, socket
     for surface in ("dashboard", "serve"):
-        monkeypatch.setattr(server.app.state, "ui_surface", surface)
+        server.app.state.ui_surface = surface
         for socket in ("gateway", "host-terminal", "speak-stream", "transcribe-stream"):
             response = client.post("/api/webapp/socket-ticket", params={"socket": socket}, headers=_SESSION)
             assert response.status_code == 404, (surface, socket)
@@ -265,9 +270,9 @@ def test_a_signed_in_browser_opens_its_voice_streams_with_their_own_tickets(weba
     _reset_for_tests()
     clear_providers()
     register_provider(StubAuthProvider())
-    monkeypatch.setattr(server.app.state, "bound_host", "fly-app.fly.dev")
-    monkeypatch.setattr(server.app.state, "bound_port", 443, raising=False)
-    monkeypatch.setattr(server.app.state, "auth_required", True)
+    server.app.state.bound_host = "fly-app.fly.dev"
+    server.app.state.bound_port = 443
+    server.app.state.auth_required = True
     try:
         anonymous = TestClient(server.app, base_url="https://fly-app.fly.dev")
         assert anonymous.post("/api/webapp/socket-ticket", params={"socket": "speak-stream"},

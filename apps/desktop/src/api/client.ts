@@ -433,6 +433,12 @@ export class HermesGateway extends JsonRpcGatewayClient {
       this.requireConnectionGeneration(generation)
     }
 
+    if (method === 'session.provider_verification.control') {
+      if (!this.canonical) throw new Error('Native verification control unavailable')
+      // This verb targets only the already attached, ticket-bound socket. Do
+      // not add a profile/epoch, trigger attachment, or retry a lost pause ACK.
+      return super.request<T>(method, params, remainingRequestBudget(deadline, signal), signal)
+    }
     if (!this.canonical) { return super.request<T>(method, legacyParams(method, params), remainingRequestBudget(deadline, signal), signal) }
     const redirected = this.canonicalRedirect<T>(method, params, timeoutMs, deadline, signal)
 

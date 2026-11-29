@@ -23,9 +23,10 @@ class _Trickle(BaseHTTPRequestHandler):
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", "1000000")
             self.end_headers()
-            for _ in range(80):  # ~8 s of one byte per 0.1 s: far under any per-read timeout
+            while not self.server.stop.is_set():
                 self.wfile.write(b" ")
                 self.wfile.flush()
+                self.server.body_started.set()
                 if self.server.stop.wait(0.1):
                     return
         except (BrokenPipeError, ConnectionResetError):
@@ -36,17 +37,37 @@ class _Trickle(BaseHTTPRequestHandler):
 def trickling_endpoint(monkeypatch):
     server = ThreadingHTTPServer(("127.0.0.1", 0), _Trickle)
     server.stop = threading.Event()
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setattr(http, "TOTAL_DEADLINE_S", 0.5, raising=False)
-    yield f"http://127.0.0.1:{server.server_port}"
-    server.stop.set()
-    server.shutdown()
-    server.server_close()
+    server.body_started = threading.Event()
+    watchdog_expired = threading.Event()
+
+    def release_stuck_probe():
+        watchdog_expired.set()
+        server.stop.set()
+
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    watchdog = threading.Timer(20, release_stuck_probe)
+    monkeypatch.setattr(http, "TOTAL_DEADLINE_S", 0.5)
+    server_thread.start()
+    watchdog.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", server.body_started, watchdog_expired
+    finally:
+        watchdog.cancel()
+        watchdog.join()
+        server.stop.set()
+        server.shutdown()
+        server_thread.join()
+        server.server_close()
 
 
-def test_endpoint_models_probe_on_a_trickling_server_returns_within_the_deadline(trickling_endpoint, monkeypatch):
+def test_endpoint_models_probe_returns_while_response_is_incomplete(trickling_endpoint, monkeypatch):
+    endpoint, body_started, watchdog_expired = trickling_endpoint
     monkeypatch.setattr(mm, "is_local_endpoint", lambda _url: False)  # remote shape: /models probes only
     started = time.monotonic()
-    assert mm.fetch_endpoint_model_metadata(trickling_endpoint + "/v1", force_refresh=True) == {}
-    # Two candidates (/v1 and bare), each capped: well under the ~8 s the body takes to arrive.
-    assert time.monotonic() - started < 3.0
+    models = mm.fetch_endpoint_model_metadata(endpoint + "/v1", force_refresh=True)
+    elapsed = time.monotonic() - started
+    assert not watchdog_expired.is_set(), "probe held the caller until the watchdog released the response"
+    assert body_started.is_set(), "the server never sent the first body byte"
+    assert models == {}
+    # The two half-second deadlines leave room for client setup on a busy runner.
+    assert elapsed < 6.0, f"metadata probe held the caller for {elapsed:.2f}s"

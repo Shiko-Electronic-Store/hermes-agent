@@ -17,6 +17,7 @@ from typing import Iterator, Optional
 from persistence.authority.vocabulary import ADMITTED_REQUEST_CONFLICT, STEERING, admission_fingerprint
 from persistence.core.canonical import canonical_json
 from persistence.core.errors import AuthorityRefusal, FenceStale, ProofRejected, StaleFenceKind, UnknownExecution
+from session_rules.provider_verification import VERIFICATION_MARKER
 from session_rules.results import compact_result
 
 from .._holder import StoreHolder
@@ -178,8 +179,15 @@ def retire_replaced_input(conn, admission_id: str, binding: str) -> None:
     row = _admission(conn, admission_id)
     if row['status'] != 'queued':
         raise AuthorityRefusal('admission_started')
+    require_ordinary_queued_input(row)
     conn.execute(_CANCEL_QUEUED, (admission_id,))
     conn.execute('INSERT OR REPLACE INTO state_meta(key,value) VALUES(?,?)', (binding, json.dumps(admission_id)))
+
+
+def require_ordinary_queued_input(row) -> None:
+    # A verification can only execute by itself, or terminalize through its own cancellation.
+    if VERIFICATION_MARKER in json.loads(row['payload_json']):
+        raise AuthorityRefusal('invalid_params')
 
 
 def check_replaced_input(conn, admission_id: str, binding: str) -> None:

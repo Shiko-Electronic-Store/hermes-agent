@@ -163,6 +163,13 @@ class TurnBoundary:
 
 
 @dataclass(frozen=True, slots=True)
+class VerificationExchange:
+    """A context-free exchange written with the terminal receipt, not an agent transcript flush."""
+
+    reply: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class CapturedResult:
     """The result this owner captured before its settlement write failed; ``resolve_unknown`` commits it."""
 
@@ -269,7 +276,17 @@ class AdmissionRepository(Protocol):
         """
         ...
 
-    def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: Literal['completed', 'interrupted', 'rejected', 'failed'], result: Mapping[str, Any] | None = None, transfers: Mapping[str, bool] | None = None, boundary: TurnBoundary | None = None) -> AdmissionRecord:
+    def provider_verification_control(self, *, epoch: int, grant: Mapping[str, str], action: str,
+                                      bound_only: bool | Callable[[], bool] = False) -> dict:
+        """Read or pause a case; a callable refreshes authorization and the bound-only rule in the transaction."""
+        ...
+
+    def reserve_provider_verification(self, *, epoch: int, admission_id: str, generation: int,
+                                      gate: AdmissionGate = None) -> None:
+        """Spend the case's single egress attempt under its started admission fence."""
+        ...
+
+    def settle(self, *, epoch: int, admission_id: str, generation: int, outcome: Literal['completed', 'interrupted', 'rejected', 'failed'], result: Mapping[str, Any] | None = None, transfers: Mapping[str, bool] | None = None, boundary: TurnBoundary | VerificationExchange | None = None) -> AdmissionRecord:
         """Settle a started admission.
 
         Order: outcome (``invalid_params``); epoch; the row (``not_found``); its session (``not_found``); the composite fence (started, owned by ``epoch``, at ``generation``, the session at ``generation``; else ``stale_generation``); then: its workers retire, ``boundary`` closes the turn on the current physical transcript, ``result`` is stored compacted and encoded, the row goes terminal, the steering ``transfers`` settle (delivered ones ``steered`` on ``completed`` else ``interrupted``, undelivered ones queued again), the session revision bumps.
