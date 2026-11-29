@@ -275,7 +275,11 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             "api_key": "synthetic-key", "token": "synthetic-token",
             "Authorization": "synthetic-auth", "env": {"CREDENTIAL": "synthetic-env"},
             "packet": self.packet.decode("latin-1"), "blob": {"secret": "synthetic-blob"},
-            "text": {"api_key": "nested-secret"},
+            "text": (
+                "Authorization: Bearer synthetic-secret\n"
+                "api_key=synthetic-inline-key\n"
+                "password: synthetic-password"
+            ),
         })
         with closing(sqlite3.connect(self.store)) as conn, conn:
             conn.execute(
@@ -291,10 +295,19 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                 rc, out, err = self.run_cli(action, transport=self.transport, **overrides)
                 self.assertEqual((rc, err), (0, ""))
                 self.assertIn(self.grant_id, out)
-                for secret in ("api_key", '"token"', "authorization", "synthetic-key",
-                               "synthetic-token", "synthetic-auth", "synthetic-env",
-                               "synthetic-blob", "nested-secret", "Synthetic packet"):
-                    self.assertNotIn(secret.lower(), out.lower())
+                lowered = out.lower()
+                for secret in ("synthetic-key", "synthetic-token", "synthetic-auth",
+                               "synthetic-env", "synthetic-blob", "synthetic-secret",
+                               "synthetic-inline-key", "synthetic-password",
+                               "Synthetic packet"):
+                    self.assertNotIn(secret.lower(), lowered)
+                for key in ('"api_key":', '"token":', '"authorization":', '"packet":',
+                            '"env":', '"blob":'):
+                    self.assertNotIn(key, lowered)
+                self.assertIn("[redacted]", lowered)
+                # prefixes may remain, but the secret values must not
+                self.assertIn("authorization: bearer [redacted]", lowered)
+                self.assertIn("api_key=[redacted]", lowered)
         self.transport.assert_called_once()
 
     def test_default_transport_calls_mocked_complete_and_uses_response_model(self):

@@ -5,6 +5,7 @@ from contextlib import closing
 import json
 import os
 from pathlib import Path
+import re
 import sqlite3
 import sys
 import time
@@ -27,14 +28,32 @@ _RECEIPT_KEYS = (
     "author_principal", "route_id", "account_id", "model", "session_id",
     "claimed_at", "text", "served_model", "timestamp",
 )
+_SECRET_IN_TEXT = (
+    re.compile(r"(?i)(authorization\s*:\s*bearer\s+)\S+"),
+    re.compile(r"(?i)((?:api[_-]?key|access[_-]?token|secret|password)\s*[:=]\s*)\S+"),
+)
+
+
+def _sanitize_string(value):
+    for pattern in _SECRET_IN_TEXT:
+        value = pattern.sub(r"\1[redacted]", value)
+    return value
 
 
 def _safe_fields(value, keys):
     # Do not recursively print unknown blobs, even under an otherwise known key.
-    return {
-        key: value[key] for key in keys
-        if key in value and (value[key] is None or type(value[key]) in (str, int, float, bool))
-    }
+    # Also redact credential-like substrings inside otherwise allowed strings
+    # such as receipt text.
+    result = {}
+    for key in keys:
+        if key not in value:
+            continue
+        item = value[key]
+        if item is None or type(item) in (int, float, bool):
+            result[key] = item
+        elif type(item) is str:
+            result[key] = _sanitize_string(item)
+    return result
 
 
 def _single_attempt_complete(session):
@@ -154,6 +173,8 @@ def cmd_reviewer_admission(args, *, transport=None):
                     route=route, fallback_available=False, request_id=args.request_id,
                     transport=trusted_review_transport if transport is None else transport,
                 )
+            except ReconciliationRequired:
+                raise
             except AdmissionDenied:
                 raise
             except Exception:
