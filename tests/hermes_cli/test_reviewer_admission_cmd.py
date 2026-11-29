@@ -278,10 +278,14 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             "text": (
                 "Authorization: Bearer synthetic-secret\n"
                 "Authorization: Basic c3ludGhldGljOnNlY3JldA==\n"
+                "Authorization: Digest username=\"x\", response=\"synthetic-digest-secret\"\n"
                 "api_key=synthetic-inline-key\n"
+                "token=synthetic-bare-token\n"
                 "password: synthetic-password\n"
                 "password: \"synthetic quoted password\"\n"
-                "{\"api_key\": \"synthetic-json-secret\"}"
+                "password: \"two words with an apostrophe's secret\"\n"
+                "{\"api_key\": \"synthetic-json-secret\"}\n"
+                "{\"Authorization\": \"Bearer xyz-secret\"}"
             ),
         })
         with closing(sqlite3.connect(self.store)) as conn, conn:
@@ -303,6 +307,8 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                                "synthetic-env", "synthetic-blob", "synthetic-secret",
                                "synthetic-inline-key", "synthetic-password",
                                "synthetic quoted password", "synthetic-json-secret",
+                               "synthetic-digest-secret", "synthetic-bare-token",
+                               "apostrophe's secret", "xyz-secret",
                                "c3ludGhldGljOnNlY3JldA==", "Synthetic packet"):
                     self.assertNotIn(secret.lower(), lowered)
                 def reject_secret_keys(value):
@@ -316,9 +322,9 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                             reject_secret_keys(inner)
                 reject_secret_keys(json.loads(out))
                 self.assertIn("[redacted]", lowered)
-                self.assertIn("authorization: bearer [redacted]", lowered)
-                self.assertIn("authorization: basic [redacted]", lowered)
+                self.assertIn("authorization: [redacted]", lowered)
                 self.assertIn("api_key=[redacted]", lowered)
+                self.assertIn("token=[redacted]", lowered)
                 def collect_text(value):
                     found = []
                     if isinstance(value, dict):
@@ -333,11 +339,20 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                 self.assertTrue(any(
                     '"api_key": "[redacted]"' in body for body in collect_text(json.loads(out))
                 ))
+        # Use a valid unclaimed grant so the failure and reconciliation
+        # paths actually run (an unknown grant is refused before transport).
+        self.issue()
         rc, out, err = self.run_cli(
             "dispatch", transport=Mock(side_effect=RuntimeError("synthetic timeout")),
-            request_id="api_key=synthetic-request-secret", grant_id="unknown-grant",
+            request_id="api_key=synthetic-request-secret",
         )
         self.assertEqual((rc, out), (1, ""))
+        self.assertNotIn("synthetic-request-secret", err.lower())
+        rc, out, err = self.run_cli(
+            "dispatch", transport=Mock(side_effect=AssertionError("must not resend")),
+            request_id="api_key=synthetic-request-secret",
+        )
+        self.assertEqual((rc, out), (3, ""))
         self.assertNotIn("synthetic-request-secret", err.lower())
         self.transport.assert_called_once()
 

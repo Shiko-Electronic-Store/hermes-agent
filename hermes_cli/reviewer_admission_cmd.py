@@ -28,28 +28,53 @@ _RECEIPT_KEYS = (
     "author_principal", "route_id", "account_id", "model", "session_id",
     "claimed_at", "text", "served_model", "timestamp",
 )
-_CREDENTIAL_NAME = r"(?:api[_-]?key|access[_-]?token|secret|password)"
-_SECRET_IN_TEXT = (
-    # Authorization: Bearer|Basic|Digest <token>
-    (re.compile(r"(?i)(authorization\s*:\s*\S+\s+)\S+"), r"\1[redacted]"),
-    # password: "multi word secret" or api_key='value'
-    (re.compile(r"(?i)((?:" + _CREDENTIAL_NAME + r")\s*[:=]\s*)([\"'])([^\"']*)\2"),
-     r"\1\2[redacted]\2"),
-    # {"api_key": "value"}
-    (re.compile(r"(?i)(([\"'])(?:" + _CREDENTIAL_NAME + r")\2\s*:\s*)([\"'])([^\"']*)\3"),
-     r"\1\3[redacted]\3"),
-    # api_key=unquoted-value
-    (re.compile(r"(?i)((?:" + _CREDENTIAL_NAME + r")\s*[:=]\s*)(?!\[redacted\])\S+"),
-     r"\1[redacted]"),
+_CREDENTIAL_NAME = re.compile(
+    r"(?i)(?:api[_-]?key|access[_-]?token|(?<![A-Za-z0-9_])token(?![A-Za-z0-9_])|secret|password|authorization)"
 )
+_ASSIGNMENT = re.compile(
+    r"(?i)(?:([\"'])(api[_-]?key|access[_-]?token|token|secret|password|authorization)\1"
+    r"|(api[_-]?key|access[_-]?token|(?<![A-Za-z0-9_])token(?![A-Za-z0-9_])|secret|password|authorization))"
+    r"\s*[:=]\s*"
+)
+
+
+def _end_of_quoted(value, start):
+    """Index just after a quoted span that starts at start, honoring backslash escapes."""
+    quote = value[start]
+    index = start + 1
+    while index < len(value):
+        if value[index] == "\\" and index + 1 < len(value):
+            index += 2
+            continue
+        if value[index] == quote:
+            return index + 1
+        index += 1
+    return len(value)
+
 
 def _sanitize_string(value):
     if not isinstance(value, str):
         return value
-    for pattern, replacement in _SECRET_IN_TEXT:
-        value = pattern.sub(replacement, value)
-    return value
-
+    # Redact an Authorization header through the end of the line, including Digest params.
+    value = re.sub(r"(?i)(authorization\s*:)[^\n]*", r"\1 [redacted]", value)
+    pieces = []
+    cursor = 0
+    for match in _ASSIGNMENT.finditer(value):
+        # Skip names that were already swallowed by the Authorization-line pass.
+        if match.start() < cursor:
+            continue
+        pieces.append(value[cursor:match.end()])
+        index = match.end()
+        if index < len(value) and value[index] in "\"'":
+            end = _end_of_quoted(value, index)
+            pieces.append(value[index] + "[redacted]" + value[index])
+            cursor = end
+        else:
+            token = re.match(r"\S+", value[index:])
+            pieces.append("[redacted]")
+            cursor = index + (len(token.group(0)) if token else 0)
+    pieces.append(value[cursor:])
+    return "".join(pieces)
 
 def _safe_fields(value, keys):
     # Do not recursively print unknown blobs, even under an otherwise known key.
