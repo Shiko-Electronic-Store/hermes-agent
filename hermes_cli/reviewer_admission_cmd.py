@@ -66,13 +66,32 @@ def _redact_following_value(value, start):
     return "[redacted]", start + (len(token.group(0)) if token else 0)
 
 
+
+_URL_AUTHORITY = re.compile(r"(?i)(https?://)([^/?#\s]+)")
+
+
+def _redact_url_userinfo(value):
+    """Redact the password in http(s) URL userinfo, splitting at the first colon."""
+
+    def replace(match):
+        prefix, authority = match.group(1), match.group(2)
+        if "@" not in authority:
+            return match.group(0)
+        userinfo, _sep, host = authority.rpartition("@")
+        if ":" not in userinfo:
+            return match.group(0)
+        user, _sep, _password = userinfo.partition(":")
+        return prefix + user + ":[redacted]@" + host
+
+    return _URL_AUTHORITY.sub(replace, value)
+
+
 def _sanitize_string(value):
     if not isinstance(value, str):
         return value
     # Redact an Authorization header through the end of the line, including Digest params.
     value = re.sub(r"(?i)(authorization\s*[:=])[^\n]*", r"\1 [redacted]", value)
-    # Redact URL userinfo (user:pass@) in receipt, status, and stderr strings.
-    value = re.sub(r"(?i)(https?://[^/@\s]+):([^@/\s]+)@", r"\1:[redacted]@", value)
+    value = _redact_url_userinfo(value)
     pieces = []
     cursor = 0
     for match in _ASSIGNMENT.finditer(value):

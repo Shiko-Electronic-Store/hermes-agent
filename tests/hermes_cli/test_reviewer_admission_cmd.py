@@ -289,7 +289,8 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                 "Authorization=Bearer synthetic-eq-bearer\n"
                 "Authorization=Basic synthetic-eq-basic\n"
                 "password: `synthetic backtick password`\n"
-                "https://user:synthetic-url-secret@example.invalid"
+                "https://user:synthetic-url-secret@example.invalid\n"
+                "https://user:alpha:synthetic-colon-secret@example.invalid"
             ),
         })
         with closing(sqlite3.connect(self.store)) as conn, conn:
@@ -315,7 +316,8 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                                "apostrophe's secret", "xyz-secret",
                                "synthetic-eq-bearer", "synthetic-eq-basic",
                                "c3ludGhldGljOnNlY3JldA==", "Synthetic packet",
-                               "synthetic backtick password", "synthetic-url-secret"):
+                               "synthetic backtick password", "synthetic-url-secret",
+                               "synthetic-colon-secret"):
                     self.assertNotIn(secret.lower(), lowered)
                 def reject_secret_keys(value):
                     if isinstance(value, dict):
@@ -365,6 +367,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         for request_id in (
             "password: `synthetic-backtick-secret`",
             "https://user:synthetic-url-secret@example.invalid",
+            "https://user:alpha:synthetic-colon-secret@example.invalid",
         ):
             self.issue()
             rc, out, err = self.run_cli(
@@ -375,6 +378,8 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             lowered = err.lower()
             self.assertNotIn("synthetic-backtick-secret", lowered)
             self.assertNotIn("synthetic-url-secret", lowered)
+            self.assertNotIn("synthetic-colon-secret", lowered)
+            self.assertNotIn("alpha:synthetic", lowered)
             rc, out, err = self.run_cli(
                 "dispatch", transport=Mock(side_effect=AssertionError("must not resend")),
                 request_id=request_id,
@@ -383,6 +388,8 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             lowered = err.lower()
             self.assertNotIn("synthetic-backtick-secret", lowered)
             self.assertNotIn("synthetic-url-secret", lowered)
+            self.assertNotIn("synthetic-colon-secret", lowered)
+            self.assertNotIn("alpha:synthetic", lowered)
         # Argparse conversion and usage errors must be sanitized too.
         for argv in (
             self.argv("issue", max_tokens="api_key=synthetic-parse-secret"),
