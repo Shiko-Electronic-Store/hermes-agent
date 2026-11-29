@@ -285,7 +285,9 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                 "password: \"synthetic quoted password\"\n"
                 "password: \"two words with an apostrophe's secret\"\n"
                 "{\"api_key\": \"synthetic-json-secret\"}\n"
-                "{\"Authorization\": \"Bearer xyz-secret\"}"
+                "{\"Authorization\": \"Bearer xyz-secret\"}\n"
+                "Authorization=Bearer synthetic-eq-bearer\n"
+                "Authorization=Basic synthetic-eq-basic"
             ),
         })
         with closing(sqlite3.connect(self.store)) as conn, conn:
@@ -309,6 +311,7 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
                                "synthetic quoted password", "synthetic-json-secret",
                                "synthetic-digest-secret", "synthetic-bare-token",
                                "apostrophe's secret", "xyz-secret",
+                               "synthetic-eq-bearer", "synthetic-eq-basic",
                                "c3ludGhldGljOnNlY3JldA==", "Synthetic packet"):
                     self.assertNotIn(secret.lower(), lowered)
                 def reject_secret_keys(value):
@@ -355,6 +358,16 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
         self.assertEqual((rc, out), (3, ""))
         self.assertNotIn("synthetic-request-secret", err.lower())
         self.transport.assert_called_once()
+        # Argparse conversion and usage errors must be sanitized too.
+        for argv in (
+            self.argv("issue", max_tokens="api_key=synthetic-parse-secret"),
+            self.argv("issue", expires_at="api_key=synthetic-parse-secret"),
+        ):
+            errbuf = io.StringIO()
+            with redirect_stderr(errbuf), self.assertRaises(SystemExit) as raised:
+                self.parser.parse_args(argv)
+            self.assertEqual(raised.exception.code, 2)
+            self.assertNotIn("synthetic-parse-secret", errbuf.getvalue().lower())
 
     def test_default_transport_calls_mocked_complete_and_uses_response_model(self):
         self.issue()

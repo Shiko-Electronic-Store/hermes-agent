@@ -56,7 +56,7 @@ def _sanitize_string(value):
     if not isinstance(value, str):
         return value
     # Redact an Authorization header through the end of the line, including Digest params.
-    value = re.sub(r"(?i)(authorization\s*:)[^\n]*", r"\1 [redacted]", value)
+    value = re.sub(r"(?i)(authorization\s*[:=])[^\n]*", r"\1 [redacted]", value)
     pieces = []
     cursor = 0
     for match in _ASSIGNMENT.finditer(value):
@@ -240,13 +240,26 @@ def cmd_reviewer_admission(args, *, transport=None):
     return 0
 
 
+
+def _attach_sanitizing_error(parser):
+    """Keep argparse conversion and usage errors from echoing secret-shaped values."""
+
+    def error(message):
+        parser.print_usage(sys.stderr)
+        parser.exit(2, f"{parser.prog}: error: {_sanitize_string(str(message))}\n")
+
+    parser.error = error
+
+
 def register_reviewer_admission_subparser(subparsers):
     parser = subparsers.add_parser(
         "reviewer-admission", help="Explicit opt-in private reviewer admission", allow_abbrev=False,
     )
+    _attach_sanitizing_error(parser)
     commands = parser.add_subparsers(dest="admission_command", required=True)
     for name in ("issue", "revoke", "status", "dispatch"):
         command = commands.add_parser(name, allow_abbrev=False)
+        _attach_sanitizing_error(command)
         command.add_argument("--store", required=True, type=Path)
         command.set_defaults(func=cmd_reviewer_admission)
         if name in ("revoke", "dispatch"):
