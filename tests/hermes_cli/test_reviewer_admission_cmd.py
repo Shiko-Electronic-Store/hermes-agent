@@ -369,6 +369,9 @@ class ReviewerAdmissionCommandTests(NoNetworkTests):
             self.argv("status") + ["--api-key=leading\nsynthetic-parse-secret"],
             self.argv("status") + ["--api-key=leading --synthetic-parse-secret"],
             self.argv("issue", max_tokens="api_key=leading synthetic-parse-secret"),
+            self.argv("issue") + ["--included=api_key=leading synthetic-parse-secret"],
+            self.argv("issue") + ["--included=api_key=leading\nsynthetic-parse-secret"],
+            self.argv("status") + ["--help=api_key=leading synthetic-parse-secret"],
         ):
             errbuf = io.StringIO()
             with redirect_stderr(errbuf), self.assertRaises(SystemExit) as raised:

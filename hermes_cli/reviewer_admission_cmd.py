@@ -99,16 +99,9 @@ def _sanitize_string(value):
     return "".join(pieces)
 
 
-def _sanitize_argparse_message(message):
-    """Drop argparse value payloads so delimiter and newline variants cannot leak secrets."""
-    text = str(message)
-    # Do not echo unrecognized tokens, conversion values, or invalid choices.
-    # Token-level redaction kept growing with each delimiter variant (spaces,
-    # newlines, dash-leading continuations).
-    text = re.sub(r"(?is)unrecognized arguments:.*", "unrecognized arguments", text)
-    text = re.sub(r"(?is)(invalid\s+\S+\s+value:)\s*.*", r"\1 [redacted]", text)
-    text = re.sub(r"(?is)(invalid choice:)\s*.*", r"\1 [redacted]", text)
-    return _sanitize_string(text)
+def _sanitize_argparse_message(_message):
+    """Never echo argparse message bodies; they routinely include user-supplied values."""
+    return "invalid or unrecognized arguments"
 
 
 def _safe_fields(value, keys):
