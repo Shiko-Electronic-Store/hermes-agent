@@ -221,3 +221,29 @@ def test_severity_at_or_above_uses_threshold_semantics():
     assert kd.severity_at_or_above("error", "critical") is False
     assert kd.severity_at_or_above("mystery", "warning") is False
     assert kd.severity_at_or_above("warning", None) is True
+
+
+
+def test_aged_ready_card_without_route_reports_intake_gap_without_write_action():
+    from hermes_cli.kanban_diagnostics import compute_task_diagnostics, config_from_runtime_config
+
+    task = {"id": "t_example", "status": "ready", "assignee": None, "created_at": 1000}
+    events = [{"kind": "promoted", "created_at": 7200}]
+    config = config_from_runtime_config({"kanban": {}})
+    assert not compute_task_diagnostics(task, events, [], now=8999, config=config)
+    (diagnostic,) = compute_task_diagnostics(task, events, [], now=9000, config=config)
+    assert diagnostic.kind == "ready_needs_routing"
+    assert diagnostic.severity == "warning"
+    assert diagnostic.data["ready_since"] == 7200
+    assert [action.kind for action in diagnostic.actions] == ["cli_hint"]
+    assert task["assignee"] is None and task["status"] == "ready"
+
+
+def test_aged_unassigned_ready_card_with_default_or_claim_is_not_flagged():
+    from hermes_cli.kanban_diagnostics import compute_task_diagnostics, config_from_runtime_config
+
+    task = {"id": "t_example", "status": "ready", "assignee": "  ", "created_at": 1000}
+    with_default = config_from_runtime_config({"kanban": {"default_assignee": " dev "}})
+    assert not compute_task_diagnostics(task, [], [], now=4000, config=with_default)
+    assert not compute_task_diagnostics({**task, "claim_lock": "worker"}, [], [], now=4000)
+    assert not compute_task_diagnostics({**task, "status": "todo"}, [], [], now=4000)

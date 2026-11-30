@@ -680,19 +680,22 @@ def _rule_block_unblock_cycling(task, events, runs, now, cfg) -> list[Diagnostic
 
 
 def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
-    """Assigned, unclaimed, ``ready`` for >= cfg["stranded_threshold_seconds"]
+    """Unclaimed ``ready`` for >= cfg["stranded_threshold_seconds"]
     (default 30 min). Deliberately age-based and identity-agnostic so it
     catches typo'd assignees, deleted profiles, and down external worker
-    pools alike without a registry to curate. Unassigned tasks are excluded —
-    the dispatcher's ``skipped_unassigned`` already covers them."""
+    pools alike without a registry to curate. Unassigned tasks without a
+    default assignee are reported separately as an intake issue, not a worker
+    failure. The diagnostic does not assign or admit queued work."""
     threshold_seconds = float(cfg.get("stranded_threshold_seconds", 30 * 60))
     if _task_field(task, "status") != "ready":
         return []
     # A live claim means it's being worked on even without progress yet.
     if _task_field(task, "claim_lock"):
         return []
-    assignee = _task_field(task, "assignee") or ""
-    if not assignee.strip():
+    assignee = (_task_field(task, "assignee") or "").strip()
+    kanban_cfg = cfg.get("kanban") or {}
+    default_assignee = str(kanban_cfg.get("default_assignee") or "").strip()
+    if not assignee and default_assignee:
         return []
 
     # Most recent event that put the task into ready; with none (old task /
@@ -709,6 +712,17 @@ def _rule_stranded_in_ready(task, events, runs, now, cfg) -> list[Diagnostic]:
         return []
 
     age_str = f"{age_seconds / 3600:.1f}h" if age_seconds >= 3600 else f"{int(age_seconds / 60)}m"
+    if not assignee:
+        return [Diagnostic(
+            kind="ready_needs_routing", severity="warning",
+            title=f"Ready for {age_str} without a worker route",
+            detail="No assignee or default assignee is configured. Confirm whether this card "
+                   "is intended for execution and has the required admission before routing it.",
+            actions=[_cli_hint("Inspect the queue", "hermes kanban list", suggested=True)],
+            first_seen_at=last_ready_ts, last_seen_at=last_ready_ts,
+            data={"ready_since": last_ready_ts, "age_seconds": int(age_seconds),
+                  "threshold_seconds": int(threshold_seconds)},
+        )]
     # Escalate with age: <2x threshold warning, 2x-6x error, >6x critical.
     if age_seconds >= threshold_seconds * 6:
         severity = "critical"
