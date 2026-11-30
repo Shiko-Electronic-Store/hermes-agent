@@ -1,0 +1,21 @@
+{
+  "forgejo_url": "https://git.zone4cards.com",
+  "reviewer_login": "shiko-review-bot",
+  "model_base_url": "https://REPLACE-WITH-OWNER-CHOSEN-ENDPOINT/v1",
+  "model": "REPLACE-WITH-REVIEWER-MODEL",
+  "min_confidence": 0.8,
+  "model_timeout_s": 300,
+  "max_output_tokens": 4000,
+  "repos": [
+    {
+      "full_name": "ShikoGameStore/hermes-agent",
+      "base_branches": ["release/shiko-live-0.23.5", "release/shiko-live"],
+      "required_contexts": ["python tests / python-tests (pull_request)"],
+      "allowed_authors": ["Shiko", "shiko-storeops-bot"],
+      "allowed_commit_emails": ["shiko-man@users.noreply.git.zone4cards.com", "storeops-bot@noreply.git.zone4cards.com"],
+      "protected_paths": ["**/deploy*", "**/*deploy*/**", "scripts/install*", "**/auth*.py", "**/*payment*", "**/*billing*"],
+      "max_diff_bytes": 150000,
+      "max_files": 60
+    }
+  ]
+}
