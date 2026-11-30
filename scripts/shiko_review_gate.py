@@ -533,31 +533,23 @@ def _open_claims(cfg: Config, reviews: list, comments: list, sha: str) -> int:
     mine = lambda x: (x.get("user") or {}).get("login") == cfg.reviewer_login  # noqa: E731
     claims = sum(1 for c in filter(mine, comments) for mk in _marks(c.get("body")) if mk["kind"] == "claim"
                  and mk.get("sha") == sha)
-    resolved = sum(1 for c in filter(mine, comments) for mk in _marks(c.get("body")) if mk["kind"] == "release"
+    released = sum(1 for c in filter(mine, comments) for mk in _marks(c.get("body")) if mk["kind"] == "release"
                    and mk.get("sha") == sha)
-    resolved += sum(1 for r in filter(mine, reviews) for mk in _marks(r.get("body")) if mk["kind"] == "review"
-                    and mk.get("sha") == sha and r.get("commit_id") == sha and mk.get("final") == "0")
-    return claims - resolved
+    return claims - released
 
 
 def ledger_state(cfg: Config, reviews: list, comments: list, sha: str) -> tuple[str, int]:
-    """('reviewed'|'ambiguous'|'exhausted'|'new', attempt_number_for_new)."""
+    """('reviewed'|'ambiguous'|'exhausted'|'new', attempt_number_for_new).
+
+    Finality does not depend on editable text: ANY review by the reviewer account on this commit_id is final.
+    Only comments (claim/release) carry retry state, and they can only grant transient-error retries, never re-roll
+    a verdict, because every verdict is posted as a review."""
     mine = lambda x: (x.get("user") or {}).get("login") == cfg.reviewer_login  # noqa: E731
-    claims = resolved = 0
-    for r in filter(mine, reviews):
-        for mk in _marks(r.get("body") or ""):
-            if mk["kind"] == "review" and mk.get("sha") == sha and r.get("commit_id") == sha:
-                if mk.get("final") == "1":
-                    return "reviewed", 0
-                resolved += 1
-        if r.get("commit_id") == sha and r.get("state") in ("APPROVED", "REQUEST_CHANGES") and not _marks(r.get("body")):
-            return "reviewed", 0
-    for c in filter(mine, comments):
-        for mk in _marks(c.get("body") or ""):
-            if mk.get("sha") == sha:
-                claims += mk["kind"] == "claim"
-                resolved += mk["kind"] == "release"
-    if claims > resolved:
+    if any(r.get("commit_id") == sha for r in filter(mine, reviews)):
+        return "reviewed", 0
+    claims = sum(1 for c in filter(mine, comments) for mk in _marks(c.get("body")) if mk["kind"] == "claim"
+                 and mk.get("sha") == sha)
+    if _open_claims(cfg, reviews, comments, sha) > 0:
         return "ambiguous", 0
     if claims >= cfg.max_attempts:
         return "exhausted", 0
@@ -628,7 +620,9 @@ def process_pr(cfg: Config, pol: RepoPolicy, fj: Forgejo, n: int, *, dry_run: bo
             try:
                 d = decide_from_verdict(cfg, parse_verdict(model_review(cfg, api_key, nonce, packet, model_opener)))
             except TRANSIENT as e:
-                d = Decision("comment", f"model call failed ({type(e).__name__}); will retry", final=False)
+                # No review is posted: the finally-block releases the claim, so a later run may retry.
+                log("transient", repo=repo, pr=n, sha=sha, error=type(e).__name__, attempt=attempt)
+                return Decision("skip", f"model call failed ({type(e).__name__}); will retry")
             except Exception as e:  # noqa: BLE001 - any unusable reply is a final withhold, never an approval
                 d = Decision("comment", f"model review unusable ({type(e).__name__}); no approval")
         fresh = fj.pull(repo, n)

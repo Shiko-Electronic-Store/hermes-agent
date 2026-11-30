@@ -48,22 +48,26 @@ The built-in protected paths are:
 - The PR title, description, file list and diff are wrapped in `BEGIN_UNTRUSTED <nonce>` / `END_UNTRUSTED <nonce>` markers. The nonce is random and appears only in the system prompt. Marker text inside the content is defused. The model gets no tools and runs at temperature 0.
 - The reply must be exactly one JSON object with `verdict`, `blocking_findings`, `summary` and `confidence`.
 - **Approve:** `approve` with no findings and `confidence >= min_confidence`.
-- **Transport errors** (HTTP error, timeout, dropped connection) give a *non-final* COMMENT and are retried on later runs, up to `max_attempts` claims per SHA.
-- **Any other unusable reply** (malformed, low confidence, extra text) gives a *final* COMMENT, so a verdict can't be re-rolled.
+- **Transport errors** (HTTP error, timeout, dropped connection) post no review. The claim is released and a later run retries, up to `max_attempts` claims per SHA.
+- **Any other unusable reply** (malformed, low confidence, extra text) gives a COMMENT review. That review is final, so a verdict can't be re-rolled.
 
 ## No-replay ledger
-The ledger is stored in Forgejo, and only markers written by `reviewer_login` count:
-- `claim`: posted before the model call;
-- `review ... final=0|1`: the posted review;
-- `release`: posted when a run aborts after its claim (the PR changed, CI changed, or posting failed).
+The ledger is stored in Forgejo, and only items written by `reviewer_login` count.
+- **Reviews:** *any* review by the reviewer account on a `commit_id` makes that SHA final. Its text is not consulted, so editing a review body changes nothing.
+- **Claim comment:** posted before the model call.
+- **Release comment:** posted when a run stops after its claim without a verdict (transport error, PR changed, CI changed, or posting failed).
 
-A claim that isn't matched by a non-final review or a release is *ambiguous*. The gate does nothing more on that SHA until the owner deletes the claim comment or a new commit is pushed.
+A claim with no matching release is *ambiguous*. The gate does nothing more on that SHA until the owner deletes the claim comment or a new commit is pushed.
+
+Comments can only grant transient-error retries. Every model verdict is posted as a review, so editing or deleting comments cannot re-roll a verdict.
 
 If two runs overlap anyway, a run that finds more than one open claim for the SHA releases its own claim and stops, so the same SHA is never reviewed twice in parallel. If the head is unchanged, a final REQUEST_CHANGES or COMMENT is still posted after toggling draft or WIP, so toggling cannot re-roll a verdict.
 
 ## Known limits
 - **"CI green" doesn't prove the tests ran.** A test or source module can exit early on import, or skip itself. Files that control the test runner are protected (see above). Spotting tests that quietly do nothing is left to the model. Making CI assert a minimum number of collected tests would close most of this gap.
-- **Repo admins can delete the reviewer's claim comments,** which removes the ambiguous-claim hold for that SHA. Keep agent accounts below admin.
+- **Accounts that can delete the reviewer's comments** (repo admins, and possibly writers) can remove the ambiguous-claim hold. At worst this allows extra retries after a transport error, never a second verdict. Keep agent accounts below admin.
+- **The agent fleet can act as `Shiko`.** As of 2026-11-30 the WSL build copy pushes and opens PRs as `Shiko`, the same account that authors most PRs. Anything that only checks "is it `Shiko`" therefore does not separate the owner from the agents. Keep the gate repo, its secrets and the branch protection settings out of reach of every credential the agents hold, including that one.
+- **There is no "Owner GO" path yet for protected-path PRs.** If only `shiko-review-bot` is on the approvals whitelist, a PR the gate withholds (for example one touching `.forgejo/`) cannot get a counted approval. Decide how the owner signs off on those before enabling protection: an owner-only account on the whitelist, or merging those PRs as an admin.
 - **The exact-SHA diff is the source of truth.** The compare API may also list files that were changed and later reverted. The gate only requires every reviewed path to appear there.
 
 ## Where it may run
@@ -96,14 +100,22 @@ jobs:
 1. **Reviewer account.** Create the Forgejo user `shiko-review-bot`. It must not be a site admin or a member of `bots`. Give it read access plus permission to review on each gated repo. Create a token with repository read and issue/PR write scopes.
 2. **Gate repo and runner.** Create the owner-only gate repo and runner. Add the two secrets. Copy `shiko_review_gate.py` from a reviewed commit, and write a `gate.json` based on `shiko_review_gate.example.json`. Choose the reviewer model and endpoint there.
 3. **Commit signing.** Either set up commit signing for every allowed actor (signing keys registered on their Forgejo accounts), or set `require_signed_commits: false` and restrict pushes to PR branches to the allowed actors.
-4. **Branch protection** on each gated branch:
+4. **Trial run before any protection change.** Run `--dry-run --no-model --pr N` on a real open PR, then `--dry-run --pr N`. Check the logs against the live-API assumptions below. If any assumption fails, the gate never approves, and enabling protection would block every merge.
+5. **Branch protection** on each gated branch:
    - required approvals: 1
    - approvals whitelist: `shiko-review-bot` only
    - dismiss stale approvals: on
    - block on rejected reviews: on
    - required status check: the CI context
    - block merge on outdated branch: on
-5. **Trial run.** Run once with `--dry-run --pr N`, then let the schedule take over.
+6. **Go live.** Let the schedule take over and run the acceptance checks below.
+
+## Live-API assumptions (tested only against fakes; confirm in step 4)
+- `GET /repos/{r}/pulls/{n}` returns `merge_base`.
+- Commits from `GET /repos/{r}/compare/{base}...{head}` carry `commit.author.email`, `commit.committer.email` and `commit.verification.{verified,signer.username}`. Without `verification`, set `require_signed_commits: false` deliberately.
+- `GET /repos/{r}/actions/runs?head_sha=` returns `workflow_runs[]` with `html_url`, `status`, `workflow_id`, `event`, and `head_sha` or `commit_sha`.
+- In the combined status, Actions-posted entries have an empty `creator`, and `target_url` is `/{repo}/actions/runs/N/...`. Confirmed on 2026-11-30 for runs 86 and 88.
+- `git fetch --depth=1 https://.../{repo}.git <sha>` with an `Authorization: token` header works for both the head and the merge base. The tests only exercise `file://`.
 
 ## Acceptance checks only the owner can run
 - [ ] An approval from `Shiko` or `shiko-storeops-bot` does not satisfy the protection rule.

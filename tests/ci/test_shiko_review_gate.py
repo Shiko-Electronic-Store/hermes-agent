@@ -390,8 +390,9 @@ def test_transient_model_errors_retry_up_to_max_attempts(err):
     w.model_error = err
     for _ in range(5):
         go(w)
-    assert len(w.model_calls) == 3 and events(w) == ["COMMENT"] * 3
-    assert all("final=0" in b["body"] for p, b in w.posts if p.endswith("/reviews"))
+    assert len(w.model_calls) == 3 and events(w) == []  # transient errors never post a review
+    bodies = [b["body"] for p, b in w.posts]
+    assert sum("claim sha=" in b for b in bodies) == 3 and sum("release sha=" in b for b in bodies) == 3
 
 
 def test_transient_error_then_success_approves():
@@ -400,8 +401,16 @@ def test_transient_error_then_success_approves():
     go(w)
     w.model_error = None
     go(w)
-    assert events(w) == ["COMMENT", "APPROVED"]
-    assert "attempt=2" in [b["body"] for p, b in w.posts if p.endswith("/comments")][-1]
+    assert events(w) == ["APPROVED"]
+    assert "attempt=2" in [b["body"] for p, b in w.posts if "claim sha=" in b["body"]][-1]
+
+
+def test_any_reviewer_review_on_the_sha_is_final_even_if_its_text_was_edited():
+    w = World()
+    w.reviews.append({"user": {"login": "shiko-review-bot"}, "commit_id": SHA, "state": "REQUEST_CHANGES",
+                      "body": f"edited {gate.MARK}review sha={SHA} action=comment final=0 -->"})
+    go(w)
+    assert w.posts == [] and w.model_calls == []
 
 
 def test_ci_failure_then_green_rerun_on_same_sha_is_approved():
