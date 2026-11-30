@@ -11,13 +11,14 @@ Rules:
   * a changed non-test module `a/b/m.py` runs every `tests/**/test_m*.py` ("the module's tests");
   * `tests/acceptance/` is added when the change touches it or a module it exercises (ACCEPTANCE_TRIGGERS) and it
     has test files.
-Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, no base commit to
+Heavy or service-backed trees are excluded except for the explicitly scoped Kanban review regression. More than MAX_TARGETS files, no base commit to
 diff against, or a core set that no longer resolves fails the job (exit 1) instead of quietly testing less.
 Only an empty diff selects nothing. Stdout is the target list; the reasons go to stderr.
 """
 from __future__ import annotations
 
 import argparse
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -34,6 +35,15 @@ CORE_TESTS = (
 # Trees that need real services, browsers, containers or other OSes; the upstream lanes own them.
 EXCLUDED_DIRS = ("tests/e2e/", "tests/docker/", "tests/desktop/", "tests/install/", "tests/installation/",
                  "tests/integration/", "tests/manual/", "tests/evals/", "tests/perf_guards/")
+# This file exercises real worker subprocesses with only a loopback fake provider.
+# Do not opt any parent directory or other E2E suite into the Forgejo runner.
+KANBAN_REVIEW_TEST = "tests/e2e/core/kanban/test_kanban_rate_limit_review.py"
+KANBAN_REVIEW_TRIGGERS = frozenset({
+    "hermes_cli/kanban_db.py",
+    "hermes_cli/kanban_db_dispatch.py",
+    "tests/e2e/core/kanban/_helpers.py",
+    KANBAN_REVIEW_TEST,
+})
 MAX_TARGETS = 150
 
 
@@ -51,7 +61,7 @@ def _excluded(path: str) -> bool:
 
 def _has_tests(folder: Path, root: Path) -> bool:
     """True when *folder* holds a runnable (non-excluded) test file."""
-    return any(not _excluded(str(p.relative_to(root))) for p in (root / folder).glob("**/test_*.py"))
+    return any(not _excluded(p.relative_to(root).as_posix()) for p in (root / folder).glob("**/test_*.py"))
 
 
 def _nearest_test_dir(path: str, root: Path) -> Path | None:
@@ -73,7 +83,16 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
             targets.add(path)
             reasons.append(f"{path}: {why}")
 
-    for path in sorted(set(changed)):
+    changed_paths = set(changed)
+    if changed_paths & KANBAN_REVIEW_TRIGGERS:
+        if not (root / KANBAN_REVIEW_TEST).is_file():
+            raise NoRunnableTests(f"required Kanban review regression is missing: {KANBAN_REVIEW_TEST}")
+        targets.add(KANBAN_REVIEW_TEST)
+        reasons.append(f"{KANBAN_REVIEW_TEST}: targeted Kanban worker and review handoff regression")
+
+    for path in sorted(changed_paths):
+        if path == KANBAN_REVIEW_TEST:
+            continue
         if acceptance_runnable and (path.startswith(ACCEPTANCE_TRIGGERS) or path.startswith(ACCEPTANCE + "/")):
             add(ACCEPTANCE, "touches or feeds the acceptance suite")
         if path.startswith("tests/"):
@@ -82,11 +101,11 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
             elif Path(path).name.startswith("test_") and path.endswith(".py"):
                 add(path, "changed test file")
             elif (folder := _nearest_test_dir(path, root)) is not None:
-                add(str(folder), "changed test helper or data -> nearest directory with tests")
+                add(folder.as_posix(), "changed test helper or data -> nearest directory with tests")
         elif path.endswith(".py"):
             stem = Path(path).stem
             for test in sorted((root / "tests").glob(f"**/test_{stem}*.py")):
-                add(str(test.relative_to(root)), f"tests of changed module {path}")
+                add(test.relative_to(root).as_posix(), f"tests of changed module {path}")
     if not changed:
         return [], ["empty diff: nothing to test"]
     missing = [core for core in CORE_TESTS if not (root / core).exists()]
@@ -104,8 +123,8 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
 
 def _changed_paths(base: str) -> list[str]:
     out = subprocess.run(["git", "diff", "--name-only", "-z", "--no-renames", base, "HEAD"], check=True,
-                         capture_output=True, text=True).stdout
-    names = [name for name in out.split("\0") if name]  # -z: names are never quoted or escaped
+                         capture_output=True).stdout
+    names = [os.fsdecode(name) for name in out.split(b"\0") if name]  # -z: names are never quoted or escaped
     if any("\n" in name for name in names):
         raise ValueError("a changed path contains a newline; the target list cannot carry it")
     return names

@@ -41,8 +41,8 @@ def test_changed_test_file_runs_itself_and_a_helper_runs_its_directory(tmp_path)
 
 
 def test_acceptance_suite_follows_the_modules_it_exercises(tmp_path):
-    root = _tree(tmp_path, "hermes_cli/kanban_db.py", "tests/acceptance/test_a.py")
-    assert _pick(root, "hermes_cli/kanban_db.py") == sorted([*CORE, "tests/acceptance"])
+    root = _tree(tmp_path, "hermes_cli/kanban_db.py", "tests/acceptance/test_a.py", changed_tests.KANBAN_REVIEW_TEST)
+    assert _pick(root, "hermes_cli/kanban_db.py") == sorted([*CORE, "tests/acceptance", changed_tests.KANBAN_REVIEW_TEST])
     assert _pick(root, "tests/acceptance/test_a.py") == sorted([*CORE, "tests/acceptance"])
 
 
@@ -139,3 +139,17 @@ def test_changed_paths_are_read_unquoted(tmp_path, monkeypatch):
     git("commit", "-qm", "change")
     monkeypatch.chdir(tmp_path)
     assert changed_tests._changed_paths(base) == ["tests/caf\u00e9/test_x.py"]
+
+
+def test_only_targeted_kanban_e2e_is_selected(tmp_path):
+    target = changed_tests.KANBAN_REVIEW_TEST
+    unrelated = "tests/e2e/core/kanban/test_kanban_worker_contract.py"
+    root = _tree(tmp_path, target, unrelated)
+    for trigger in changed_tests.KANBAN_REVIEW_TRIGGERS:
+        assert _pick(root, trigger, unrelated) == sorted([*CORE, target])
+    assert _pick(root, unrelated) == CORE
+
+
+def test_required_kanban_e2e_missing_fails_closed(tmp_path):
+    with pytest.raises(changed_tests.NoRunnableTests, match="required Kanban review regression is missing"):
+        _pick(_tree(tmp_path), "hermes_cli/kanban_db.py")
