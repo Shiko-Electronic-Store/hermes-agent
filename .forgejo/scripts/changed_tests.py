@@ -11,7 +11,7 @@ Rules:
   * a changed non-test module `a/b/m.py` runs every `tests/**/test_m*.py` ("the module's tests");
   * `tests/acceptance/` is added when the change touches it or a module it exercises (ACCEPTANCE_TRIGGERS) and it
     has test files.
-Heavy or service-backed trees (EXCLUDED_DIRS) are never selected. More than MAX_TARGETS files, no base commit to
+Heavy or service-backed trees (EXCLUDED_DIRS) are never selected, except the single files in E2E_OPT_IN. More than MAX_TARGETS files, no base commit to
 diff against, or a core set that no longer resolves fails the job (exit 1) instead of quietly testing less.
 Only an empty diff selects nothing. Stdout is the target list; the reasons go to stderr.
 """
@@ -34,6 +34,13 @@ CORE_TESTS = (
 # Trees that need real services, browsers, containers or other OSes; the upstream lanes own them.
 EXCLUDED_DIRS = ("tests/e2e/", "tests/docker/", "tests/desktop/", "tests/install/", "tests/installation/",
                  "tests/integration/", "tests/manual/", "tests/evals/", "tests/perf_guards/")
+# Scoped exceptions to EXCLUDED_DIRS: single E2E files that need nothing but real Hermes child processes and a
+# loopback fake provider, mapped to the modules whose contract they pin. A file runs when it or one of its modules
+# changes. Never opt a directory or a service-backed suite in.
+E2E_OPT_IN = {
+    "tests/e2e/core/kanban/test_kanban_review_creator_race.py": (
+        "hermes_cli/kanban.py", "hermes_cli/kanban_db.py", "tools/kanban_tools.py"),
+}
 MAX_TARGETS = 150
 
 
@@ -46,7 +53,7 @@ class NoRunnableTests(Exception):
 
 
 def _excluded(path: str) -> bool:
-    return path.startswith(EXCLUDED_DIRS)
+    return path.startswith(EXCLUDED_DIRS) and path not in E2E_OPT_IN
 
 
 def _has_tests(folder: Path, root: Path) -> bool:
@@ -74,6 +81,9 @@ def select(changed: list[str], root: Path) -> tuple[list[str], list[str]]:
             reasons.append(f"{path}: {why}")
 
     for path in sorted(set(changed)):
+        for e2e_test, modules in E2E_OPT_IN.items():
+            if path in modules:
+                add(e2e_test, f"opted-in E2E regression of changed module {path}")
         if acceptance_runnable and (path.startswith(ACCEPTANCE_TRIGGERS) or path.startswith(ACCEPTANCE + "/")):
             add(ACCEPTANCE, "touches or feeds the acceptance suite")
         if path.startswith("tests/"):

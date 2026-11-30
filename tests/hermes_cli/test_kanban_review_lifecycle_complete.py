@@ -627,7 +627,7 @@ def test_goal_run_status_is_bound_to_original_run(conn) -> None:
 def test_parked_review_approval_without_evidence_still_creates_audit_run(conn) -> None:
     task_id = kb.create_task(conn, title="Manual approval", assignee="reviewer")
     assert kb.request_review(conn, task_id, summary="implementation handoff")
-    assert kb.complete_task(conn, task_id)
+    assert kb.complete_task(conn, task_id, force=True)
     completed_event = _event(kb.list_events(conn, task_id), "completed")
     assert completed_event.run_id is not None
     run = kb.latest_run(conn, task_id)

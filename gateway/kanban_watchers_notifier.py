@@ -46,7 +46,9 @@ def _pin_first():
 # the task is not archived so later review cycles keep notifying.
 TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out", "status", "archived", "unblocked", "block_loop_detected", "review_requested", "changes_requested")
 # Kinds that hand a decision back to the origin, which must take a turn.
-# status/archived/unblocked are bookkeeping.
+# status/archived/unblocked are bookkeeping. ``review_requested`` stays here so
+# stateless (non-push) subscribers still learn of the handoff, but its wake is
+# informational: the review run decides the card (see ``build_wake_text``).
 _WAKE_KINDS = ("completed", "gave_up", "crashed", "timed_out", "blocked", "review_requested", "changes_requested", "block_loop_detected")
 
 
@@ -422,7 +424,9 @@ def _fmt_completed(ev, n) -> tuple:
 
 def _fmt_review_requested(ev, n) -> tuple:
     # Implementation done; task moved to the review lane. Carry the handoff
-    # into the wake turn like ``completed`` so the reviewer needn't re-read the board.
+    # into the wake turn like ``completed`` so the woken subscriber needn't
+    # re-read the board. The subscriber is the card's creator, not its
+    # reviewer: ``build_wake_text`` words a review-only wake as informational.
     handoff = ""
     wake_handoff = None
     summary = _payload(ev, "summary")
@@ -607,8 +611,15 @@ class _KanbanNotification:
         # i18n keys: gateway.kanban.wake.<kind> for each _WAKE_KINDS entry.
         _parts = [t(f"gateway.kanban.wake.{k}") for k in _WAKE_KINDS if k in self.wake_kinds]
         _status = t("gateway.kanban.wake.status_joiner").join(_parts) or t("gateway.kanban.wake.status_default")
+        # A review handoff on its own is informational for the subscriber: the
+        # review run the dispatcher claims for the card (or a human) decides it,
+        # so the wake must not invite the woken creator session to "decide the
+        # next step" -- it used to answer that by completing the card itself.
+        # Mixed batches keep the generic text; their other kinds do need a turn.
+        _message_key = ("gateway.kanban.wake.review_message" if self.wake_kinds == {"review_requested"}
+                        else "gateway.kanban.wake.message")
         synth = t(
-            "gateway.kanban.wake.message",
+            _message_key,
             task_id=sub["task_id"], status=_status, title=self.title,
             assignee=task.assignee if task else "", board=self.board_slug,
         )

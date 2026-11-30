@@ -2623,6 +2623,63 @@ class LiveClaimError(ValueError):
         )
 
 
+class ReviewApprovalError(ValueError):
+    """``complete_task`` refused: a review of the task is pending (see
+    :func:`_review_is_pending`) and the caller neither owns a run on it
+    (``expected_run_id``) nor passed ``force``. A review handoff is approved by
+    the review run the dispatcher claims for it (which completes the card from
+    ``running`` with its own run id) or by an explicit operator override; any
+    other session -- including the one that created the card and was notified
+    of the handoff -- would approve it unreviewed whenever no LIVE reviewer
+    process holds the card: before the reviewer's claim, between that claim and
+    the reviewer's pid being published, after a reviewer died, or after it
+    blocked without a verdict. A ``ValueError`` so tool error handlers treat it
+    as recoverable."""
+
+    def __init__(self, task_id: str):
+        self.task_id = task_id
+        super().__init__(
+            f"{task_id} has a review pending; only its review run or an explicit "
+            "operator override approves it"
+        )
+
+
+def _review_is_pending(conn: sqlite3.Connection, task_id: str, status: Optional[str]) -> bool:
+    """True while a review handoff of the task is unresolved, whatever lane the card
+    sits in: parked in ``review``; ``running`` under a run claimed from ``review``
+    (the reviewer, live or not); or ``blocked`` out of a review run with ``review``
+    as its resume phase. A card sent back to its implementer (``changes_requested``
+    / ``review_reopened`` -> ``ready``/``todo``) is no longer pending review."""
+    if status == "review":
+        return True
+    if status == "running":
+        return _retry_status_for_run(conn, task_id) == "review"
+    if status == "blocked":
+        return _resume_status_from_events(conn, task_id) == "review"
+    return False
+
+
+def _refuse_unowned_completion(conn: sqlite3.Connection, task_id: str):
+    """The two fences of a completion that names no run and no operator override:
+    :class:`LiveClaimError` for a live worker's run, :class:`ReviewApprovalError`
+    for a pending review. Returns the task row read (``None`` for an unknown id)."""
+    trow = conn.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    if trow is None:
+        return None
+    # A live worker (implementer or reviewer) owns the run; see _claim_is_live.
+    if _claim_is_live(trow):
+        raise LiveClaimError(task_id)
+    # No live process protects the card, so status alone used to authorise this:
+    # an env-less session (the creator woken by the handoff notification) would
+    # approve the card without a review.
+    if _review_is_pending(conn, task_id, trow["status"]):
+        raise ReviewApprovalError(task_id)
+    return trow
+
+
 def _claim_is_live(trow) -> bool:
     """True when a ``running`` task's claim still protects a run: the worker process
     it spawned exists (PID + start-time fingerprint). A claim whose worker is gone,
@@ -2645,11 +2702,17 @@ def complete_task(
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
 
-    ``ready`` is accepted for manual CLI completion, ``review`` for human
-    approval. A ``running`` task under a live claim is only completed with
-    proof of ownership (``expected_run_id``) or ``force=True`` (explicit
-    operator override) — otherwise :class:`LiveClaimError`, the same fence
-    :func:`request_review` applies. With no active run the handoff fields survive via
+    ``ready`` is accepted for manual CLI completion. A ``running`` task under
+    a live claim is only completed with proof of ownership
+    (``expected_run_id``) or ``force=True`` (explicit operator override) —
+    otherwise :class:`LiveClaimError`, the same fence :func:`request_review`
+    applies. A task with a review pending (:func:`_review_is_pending`) is only
+    approved with ``force=True`` (explicit human approval: CLI ``--force``,
+    dashboard) — otherwise :class:`ReviewApprovalError`. The review run itself
+    never hits that fence: it claimed the card back to ``running`` and
+    completes it with its ``expected_run_id``. Both fences are checked before
+    any completion gate runs, so a refused call changes nothing, and again
+    inside the write txn. With no active run the handoff fields survive via
     :func:`_synthesize_ended_run`. ``summary`` (defaults to ``result``) and
     ``metadata`` land on the closing run for :func:`build_worker_context`.
     ``created_cards`` are verified first — a phantom id raises
@@ -2664,6 +2727,11 @@ def complete_task(
     # Cheap pre-check; re-checked inside the txn to close the parent-reopen race.
     if not _parents_satisfied(conn, task_id):
         return False
+    unowned = expected_run_id is None and not force
+    if unowned:
+        # Before the gates below: they record events, bind the PR contract and
+        # call out to the forge, none of which a refused caller may trigger.
+        _refuse_unowned_completion(conn, task_id)
     from hermes_cli.kanban_pr_acceptance_store import prepare_acceptance, record_acceptance
     verified_cards = _gate_created_cards(conn, task_id, created_cards, summary or result)
     _gate_empty_completion(conn, task_id, result=result, summary=summary)
@@ -2679,18 +2747,18 @@ def complete_task(
         # reopened while this task waited.
         if not _parents_satisfied(conn, task_id):
             return False
+        # Authoritative re-check under the write lock (a reviewer may have
+        # claimed, or the card been handed off, since the pre-check): refuse to
+        # close a LIVE worker's run, or to approve a pending review, without
+        # proof of ownership (expected_run_id) or an explicit human override
+        # (force=True). A caller naming a run goes on to the run-id CAS below.
+        if unowned:
+            trow = _refuse_unowned_completion(conn, task_id)
+        else:
+            trow = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        prior_status = trow["status"] if trow else None
         if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
             return False
-        trow = conn.execute(
-            "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
-            (task_id,),
-        ).fetchone()
-        prior_status = trow["status"] if trow else None
-        # Refuse to close a LIVE worker's run without proof of ownership
-        # (expected_run_id) or an explicit human override (force=True); see
-        # _claim_is_live for what "live" means.
-        if expected_run_id is None and not force and trow and _claim_is_live(trow):
-            raise LiveClaimError(task_id)
         sql = """
                 UPDATE tasks
                    SET status       = 'done',

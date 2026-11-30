@@ -68,6 +68,19 @@ def test_heavy_trees_are_never_selected(tmp_path):
     assert _pick(root, "tests/e2e/data.json", "tests/docker/test_z.py") == CORE
 
 
+def test_opted_in_e2e_file_runs_for_itself_and_its_modules_only(tmp_path):
+    race = "tests/e2e/core/kanban/test_kanban_review_creator_race.py"
+    assert race in changed_tests.E2E_OPT_IN and (ROOT / race).is_file()
+    sibling, data = "tests/e2e/core/kanban/test_kanban_worker_sigkill.py", "tests/e2e/core/kanban/data.json"
+    root = _tree(tmp_path, race, sibling, data, "hermes_cli/kanban_db.py", "tools/kanban_tools.py")
+    assert _pick(root, race) == sorted([*CORE, race])
+    assert _pick(root, "tools/kanban_tools.py") == sorted([*CORE, race])
+    # The opt-in is one file: its neighbours and its directory stay with the upstream lanes.
+    assert _pick(root, sibling, data) == CORE
+    # An opted-in file that no longer exists is not silently selected.
+    assert _pick(_tree(tmp_path / "gone", "tools/kanban_tools.py"), "tools/kanban_tools.py") == CORE
+
+
 def test_too_many_targets_fails_instead_of_testing_less(tmp_path):
     names = [f"tests/many/test_m{i:03d}.py" for i in range(changed_tests.MAX_TARGETS + 5)]
     with pytest.raises(changed_tests.TooManyTargets):

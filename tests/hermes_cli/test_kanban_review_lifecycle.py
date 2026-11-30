@@ -323,7 +323,10 @@ def test_complete_task_closes_review_to_done(kanban_home: Path) -> None:
         # make `hermes kanban complete` a no-op (#54823).
         assert kb.get_task(conn, tid).current_run_id is None
 
-        ok = kb.complete_task(conn, tid, summary="LGTM — merged", result="approved")
+        # A parked review card is approved by its review run or an explicit human override.
+        with pytest.raises(kb.ReviewApprovalError):
+            kb.complete_task(conn, tid, summary="LGTM — merged", result="approved")
+        ok = kb.complete_task(conn, tid, summary="LGTM — merged", result="approved", force=True)
         assert ok is True
         assert kb.get_task(conn, tid).status == "done"
         assert _events(conn, tid, kind="completed")
@@ -816,7 +819,7 @@ def test_review_cycle_end_to_end(kanban_home: Path) -> None:
         assert kb.get_task(conn, tid).status == "review"
 
         # Human approves.
-        assert kb.complete_task(conn, tid, summary="approved") is True
+        assert kb.complete_task(conn, tid, summary="approved", force=True) is True
         row = _row(conn, tid)
         assert row["status"] == "done"
         assert (row["block_recurrences"] or 0) == 0

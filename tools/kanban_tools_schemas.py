@@ -102,7 +102,10 @@ KANBAN_COMPLETE_SCHEMA = _schema(
         "in ``artifacts`` — the gateway notifier will upload them as "
         "native attachments to the human who subscribed to the task, "
         "so the deliverable lands in their chat alongside the summary "
-        "instead of being a path they have to fetch by hand."
+        "instead of being a path they have to fetch by hand. A card that "
+        "is in review, or that another worker is running, is not yours to "
+        "complete: only its review run approves a card in review, and the "
+        "call is refused from any other session."
     ),
     {
         "task_id": _prop("string", _DESC_TASK_ID_DEFAULT),

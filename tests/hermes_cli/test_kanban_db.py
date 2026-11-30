@@ -864,7 +864,7 @@ def test_review_bound_handoff_preserves_declared_artifacts(kanban_home):
             conn, t, summary="ready for review",
             metadata={"artifacts": [str(artifact)]}, expected_run_id=run_id)
         handoff = [e for e in kb.list_events(conn, t) if e.kind == "review_requested"][-1]
-        assert kb.complete_task(conn, t, summary="approved")
+        assert kb.complete_task(conn, t, summary="approved", force=True)
         attachments = kb.list_attachments(conn, t)
     persisted = Path(handoff.payload["artifacts"][0])
     assert not ws.exists(), "scratch workspace should still be cleaned up"

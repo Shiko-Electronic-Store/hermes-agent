@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import contextvars
 import json
 import os
 import shlex
@@ -892,11 +893,40 @@ def _goal_gate_error(conn, tid: str, evidence: str, handoff: str, blocked_hint: 
     return None
 
 
+# True while ``run_slash`` runs a ``/kanban …`` line: a person typed it in a chat surface, in the
+# process that also hosts the agent, so the session env below says nothing about who is asking.
+_SLASH_INVOCATION: contextvars.ContextVar[bool] = contextvars.ContextVar("kanban_slash_invocation", default=False)
+
+
+def _agent_session_shell() -> bool:
+    """Best-effort: was this CLI process started from a Hermes agent session's terminal tool?
+
+    An agent's terminal subprocess inherits the session's ``HERMES_SESSION_ID`` (mirrored into
+    ``os.environ`` by ``gateway.session_context.set_current_session_id`` and re-injected per
+    command by ``tools/environments``); a person's own shell does not carry it. Advisory, not a
+    trust boundary: a command can unset the variable. It stops an agent that was refused by
+    ``kanban_complete`` from simply re-running the completion as ``hermes kanban complete --force``.
+    """
+    return not _SLASH_INVOCATION.get() and bool((os.environ.get("HERMES_SESSION_ID") or "").strip())
+
+
+_AGENT_SHELL_REFUSAL = (
+    "is an operator override and is refused from an agent session's shell. Nothing changed. This "
+    "is final for this session: a card under a live claim is finished by the worker that owns its "
+    "run, and a card in review is decided by its review run or a human operator. Report the "
+    "card's state instead.")
+
+
 def _cmd_complete(args: argparse.Namespace) -> int:
     """Mark one or more tasks done. Supports a single id or a list."""
     ids, rc = _require_ids(args)
     if rc:
         return rc
+    force = bool(getattr(args, "force", False))
+    agent_shell = _agent_session_shell()
+    if force and agent_shell:
+        # --force is the explicit HUMAN override of the live-claim and review fences.
+        return _err(f"kanban: complete --force {_AGENT_SHELL_REFUSAL}")
     summary = getattr(args, "summary", None)
     raw_meta = getattr(args, "metadata", None)
     # Handoff fields are per-run; refuse to copy them across N runs.
@@ -920,12 +950,21 @@ def _cmd_complete(args: argparse.Namespace) -> int:
             fail_msg[tid] = f"cannot complete {tid} (unknown id or terminal state)"
             try:
                 done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
-                                        expected_run_id=_worker_run_id_for(tid),
-                                        force=bool(getattr(args, "force", False)))
+                                        expected_run_id=_worker_run_id_for(tid), force=force)
             except kb.LiveClaimError:
-                fail_msg[tid] = (f"cannot complete {tid}: a live worker is running it. Wait for the "
-                                 f"worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
-                                 f"--force to close its run and complete anyway.")
+                fail_msg[tid] = f"cannot complete {tid}: a live worker is running it. " + (
+                    "Nothing changed; the worker that owns the run finishes it." if agent_shell else
+                    f"Wait for the worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
+                    f"--force to close its run and complete anyway.")
+                return False
+            except kb.ReviewApprovalError:
+                # Operator hints only for a person: an agent that was refused by
+                # ``kanban_complete`` reads them as its next step.
+                fail_msg[tid] = f"cannot complete {tid}: it is in review. " + (
+                    "Nothing changed; its review run or a human operator decides it." if agent_shell else
+                    f"Its review run approves it or requests changes; `hermes kanban reopen-review "
+                    f"{tid}` sends it back to the implementer, or re-run with --force to approve it "
+                    f"yourself (operator override, no review run).")
                 return False
             except kb.EmptyCompletionError as empty_err:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "
@@ -1071,6 +1110,10 @@ def _cmd_reopen_review(args: argparse.Namespace) -> int:
     ids, rc = _require_ids(args)
     if rc:
         return rc
+    if _agent_session_shell():
+        # Pulling a card out of review is the operator's call: from ``ready`` it completes
+        # without a review run. A reviewer returns work with ``kanban_request_changes``.
+        return _err(f"kanban: reopen-review {_AGENT_SHELL_REFUSAL}")
     reason = getattr(args, "reason", None)
     if reason is not None:
         reason = str(kb.redact_review_value(reason.strip())).strip() or None
@@ -1443,13 +1486,17 @@ def run_slash(rest: str) -> str:
     except argparse.ArgumentError as exc:
         return f"⚠ /kanban usage error\n{_usage_for_error()}\n{exc}"
 
-    with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
-        try:
-            kanban_command(args)
-        except SystemExit:
-            pass
-        except Exception as exc:
-            print(f"error: {exc}", file=sys.stderr)
+    _slash_token = _SLASH_INVOCATION.set(True)
+    try:
+        with contextlib.redirect_stdout(buf_out), contextlib.redirect_stderr(buf_err):
+            try:
+                kanban_command(args)
+            except SystemExit:
+                pass
+            except Exception as exc:
+                print(f"error: {exc}", file=sys.stderr)
+    finally:
+        _SLASH_INVOCATION.reset(_slash_token)
 
     out, err = buf_out.getvalue().rstrip(), buf_err.getvalue().rstrip()
     if err and out:

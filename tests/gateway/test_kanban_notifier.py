@@ -743,6 +743,50 @@ def test_review_requested_wakes_the_origin_session(tmp_path, monkeypatch):
     )
 
 
+def test_review_requested_wake_is_informational_for_the_creator(tmp_path, monkeypatch):
+    """The woken session created the card; it is not the review run. The wake must say
+    so instead of inviting it to "decide the next step" -- a real-model creator session
+    answered that invitation by trying to complete the card itself."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "review-info.db"))
+    kb.init_db()
+    tid = _review_handoff_task()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    wake = _wake_text(adapter)
+    assert tid in wake and "handed off for review" in wake
+    assert "Information only: no action is needed from this session" in wake
+    assert "Do not complete, approve or re-create this card" in wake
+    assert "decide the next step" not in wake
+    # The handoff summary and the standing no-redecompose guidance still ride along.
+    assert "PR ready: https://example.invalid/pr/7" in wake
+    assert "not a request to decompose" in wake.lower()
+
+
+def test_review_handoff_batched_with_a_decision_kind_keeps_the_generic_wake(tmp_path, monkeypatch):
+    """Only a review-ONLY wake is informational: a batch that also carries a kind the
+    origin must act on (here the card's completion) keeps the generic wording."""
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "review-mixed.db"))
+    kb.init_db()
+    tid = _review_handoff_task()
+    conn = kbc.connect()
+    try:
+        assert kb.complete_task(conn, tid, summary="approved by the operator", force=True) is True
+    finally:
+        conn.close()
+
+    adapter = RecordingAdapter()
+    runner = _make_runner(adapter)
+    asyncio.run(_run_one_notifier_tick(monkeypatch, runner))
+
+    wake = _wake_text(adapter)
+    assert "completed" in wake and "handed off for review" in wake
+    assert "Check the result or decide the next step." in wake
+    assert "Information only" not in wake
+
+
 def test_block_loop_detected_wakes_the_origin_session(tmp_path, monkeypatch):
     """A triage escalation wakes the origin so a decision gets made."""
     monkeypatch.setenv("HERMES_KANBAN_DB", str(tmp_path / "triage-wake.db"))

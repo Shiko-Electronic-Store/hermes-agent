@@ -292,7 +292,9 @@ def _worker_guard(tool_name: str, args: dict) -> str:
     stale worker could complete a card a live successor owns. This mirrors
     ``agent/kanban_stop.py``, which already treats an unbound run id as unknown
     and fails closed. CLI / human / orchestrator paths (no ``HERMES_KANBAN_TASK``)
-    legitimately pass ``expected_run_id=None`` and are unaffected. Non-lifecycle
+    legitimately pass ``expected_run_id=None`` and are unaffected here; for them
+    ``kanban_db.complete_task`` itself refuses a card under a live claim or parked
+    in ``review`` (``LiveClaimError`` / ``ReviewApprovalError``). Non-lifecycle
     worker tools (heartbeat / attach / attach_url) do not terminate a run and are
     not gated here.
     """
@@ -779,12 +781,27 @@ def _handle_complete(args: dict, **kw) -> str:
                 f"Your task is still in-flight and its scratch workspace was kept. Fix the "
                 f"artifact path or storage error, then retry kanban_complete with the same "
                 f"handoff.")
-        except kb.LiveClaimError as claim_err:
+        except kb.LiveClaimError:
             # Env-less caller (orchestrator, another session) on a card a dispatcher
             # worker is executing: refusing here is what keeps that worker's run open.
+            # The text names no override on purpose: a woken creator session read the
+            # old "force=True / `hermes kanban complete --force`" hint as its next step.
             return tool_error(
-                f"kanban_complete refused: {claim_err}. Nothing changed. Wait for the worker "
-                f"to finish, or an operator can run `hermes kanban complete --force {tid}`.")
+                f"kanban_complete refused: {tid} is running under a live worker claim and this "
+                f"session does not own that run. Nothing changed. This is final for this session: "
+                f"do not retry or look for another way to close the card. The worker that owns "
+                f"the run finishes it; report the card's state instead.")
+        except kb.ReviewApprovalError:
+            # Env-less caller on a card whose review is pending: only the review run the
+            # dispatcher claims for it (or a person) approves it. Without this fence the
+            # session that created the card approves it unreviewed whenever no live
+            # reviewer process holds it (first of all between handoff and review claim).
+            return tool_error(
+                f"kanban_complete refused: {tid} is in review and this session is not its "
+                f"review run. Nothing changed. This is final for this session: do not retry "
+                f"or look for another way to close the card. Its review run or a human "
+                f"operator approves it or requests changes; report that the card is awaiting "
+                f"review instead.")
         except kb.HallucinatedCardsError as hall_err:
             # The gate runs before the write txn, so the task was NOT mutated;
             # say so explicitly or the model treats the error as terminal and
