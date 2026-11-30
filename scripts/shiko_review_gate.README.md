@@ -1,42 +1,70 @@
 # Shiko review gate
 
-`shiko_review_gate.py` reviews pull requests automatically, so protected release branches can require an approval without a named person.
-- It posts at most one review per pull request and head SHA.
-- It approves only when every deterministic gate passes and a reviewer model returns a strict, confident "approve".
-- Anything else gets a `REQUEST_CHANGES` or a non-approving `COMMENT`.
+`shiko_review_gate.py` lets protected release branches require an approval without a named person. For each open pull request on a gated branch, it posts at most one *final* review per head SHA:
+- **APPROVED** only when every deterministic gate passes and a reviewer model returns a strict, confident approve.
+- **REQUEST_CHANGES** when the model reports blocking findings.
+- **COMMENT** otherwise. A COMMENT never approves.
 
-Independence comes from a separate account and a separate execution boundary. It does not come from a different person, and it does not guarantee a different model: the agent fleet already uses several model families, and the author's model isn't recorded per PR.
+Independence means a separate account and a separate execution boundary. It does not mean a different person, or a guaranteed different model: the agent fleet already uses several model families, and the author's model isn't recorded per PR.
 
-## What it checks (all must pass before the model is asked)
-| Gate | Failure result |
+It needs only the Python standard library and the `git` CLI.
+
+## Everything is pinned to the head SHA read at the start
+- **Diff, file list and file modes:** come from `git fetch --depth=1` of exactly `merge_base` and the head SHA, then `git diff` of those two trees. Pushing, reverting or force-pushing during a review cannot change what was reviewed.
+- **Commits:** come from the compare API for `merge_base...sha`. The commit count must match `total_commits`, and the file list must match the git diff exactly.
+- **CI:** each required status context must:
+  - be `success`;
+  - not have been posted by a user (`creator` is empty);
+  - point at `/{repo}/actions/runs/N`.
+
+  Run N must be a successful run of a workflow listed in `ci_workflows`, for an event listed in `ci_events`, with `head_sha == sha`. A user posting a fake "success" status is rejected.
+- **Just before posting:** the PR is read again. Head, base branch, merge base, open state and draft/WIP status must all be unchanged. An approval also re-checks CI.
+
+## Deterministic gates
+| Gate | Result when it fails |
 |---|---|
-| PR is open, not draft, title not `WIP:`/`[WIP]`/`Draft:`, base branch is gated | silent skip |
-| Every `required_contexts` CI status is `success` on the exact head SHA, and the combined state is `success` | skip while pending, `COMMENT` on failure |
-| PR author is in `allowed_authors` and is not the reviewer account | `COMMENT` |
-| Every commit's author and committer email is in `allowed_commit_emails`, and the head SHA is among the PR's commits | `COMMENT` |
-| At most `max_files` files and `max_diff_bytes` bytes | `COMMENT` |
-| No protected path is touched: built-ins (workflows, this gate and its tests, `.env`, secrets, keys, CODEOWNERS) plus `protected_paths` | `COMMENT` ("needs an Owner GO") |
+| PR is open, not draft, title not `WIP:`/`[WIP]`/`Draft:`, base branch gated, merge base known | silent skip |
+| CI verified as above (still pending, failed, or no matching run) | silent skip; it is re-evaluated on the next run |
+| A CI status was posted by a user, or doesn't point at an Actions run of this repo | final `COMMENT` |
+| PR author is in `allowed_authors` and is not the reviewer | final `COMMENT` |
+| Every commit's author and committer email is in `allowed_commit_emails`. Unless `require_signed_commits` is false, every commit is also `verified` and signed by someone in `allowed_signers` | final `COMMENT` |
+| File names: no control characters, already NFKC-normalised, no absolute paths or `..` | final `COMMENT` |
+| At most `max_files` files and `max_diff_bytes` bytes | final `COMMENT` |
+| No binary, symlink (`120000`) or submodule (`160000`) changes, since the model can't see their content | final `COMMENT` |
+| No protected path, matched case-insensitively and checking both the old and new path of a rename | final `COMMENT` ("needs an Owner GO") |
 
-The model gets the diff with the PR title, description and diff marked as untrusted data, no tools, and temperature 0. Its reply must be exactly one JSON object with `verdict`, `blocking_findings`, `summary` and `confidence`.
-- **Approve:** `verdict: "approve"`, no findings, and `confidence >= min_confidence`.
-- **Request changes:** `verdict: "request_changes"`.
-- **Anything else** (low confidence, extra text, wrong keys, a timeout) gets `COMMENT`, with no approval.
+The built-in protected paths are:
+- CI and workflow config: `.forgejo/**`, `.github/**`, `.gitea/**`;
+- this gate and its tests;
+- files that can make CI pass without testing: `conftest.py`, `pytest.ini`, `pyproject.toml`, `setup.*`, `tox.ini`, `requirements*.txt`, `uv.lock`, `scripts/run_tests*`, `scripts/ci/**`;
+- `.gitattributes`, `.gitmodules`;
+- secret-like files: `.env*`, `*secret*`, `*credential*`, keys;
+- CODEOWNERS.
 
-Just before it posts, the gate re-reads the PR. It aborts if the head SHA moved, the PR became draft or WIP, or (for an approval) CI is no longer green. Every review is bound to the head SHA through `commit_id`.
+`protected_paths` adds repo-specific ones.
 
-**No replay.** Before calling the model, the gate posts a claim comment as the reviewer account. On a later run:
-- a review by the reviewer for that SHA means the SHA is done;
-- a claim with no review means the earlier run was ambiguous, so the gate does nothing.
+**Commit emails are not proof of identity on their own.** Git emails can be set to anything. Leave `require_signed_commits` on, which is the default, unless push access to PR branches is limited to the allowed actors. In that case the email check is advisory. With signing required and commits unsigned, the gate never approves; that is the fail-closed default.
 
-To retry, the owner deletes the claim comment or pushes a new commit.
+## The model
+- The PR title, description, file list and diff are wrapped in `BEGIN_UNTRUSTED <nonce>` / `END_UNTRUSTED <nonce>` markers. The nonce is random and appears only in the system prompt. Marker text inside the content is defused. The model gets no tools and runs at temperature 0.
+- The reply must be exactly one JSON object with `verdict`, `blocking_findings`, `summary` and `confidence`.
+- **Approve:** `approve` with no findings and `confidence >= min_confidence`.
+- **Transport errors** (HTTP error, timeout, dropped connection) give a *non-final* COMMENT and are retried on later runs, up to `max_attempts` claims per SHA.
+- **Any other unusable reply** (malformed, low confidence, extra text) gives a *final* COMMENT, so a verdict can't be re-rolled.
+
+## No-replay ledger
+The ledger is stored in Forgejo, and only markers written by `reviewer_login` count:
+- `claim`: posted before the model call;
+- `review ... final=0|1`: the posted review;
+- `release`: posted when a run aborts after its claim (the PR changed, CI changed, or posting failed).
+
+A claim that isn't matched by a non-final review or a release is *ambiguous*. The gate does nothing more on that SHA until the owner deletes the claim comment or a new commit is pushed.
 
 ## Where it may run
 This is the security boundary. The reviewer token and the model key must be readable only by the owner.
-- **Not on `shiko-hermes-ops`.** The fleet runs there as `ubuntu`, which has passwordless sudo, so any agent could read the token and approve its own PRs.
-- **Not as repo secrets of a repo the agents can push to.** A workflow on any pushed branch could read them.
-- **Use an owner-only repository** (for example `ShikoGameStore/shiko-review-gate`, with no `bots` team or bot collaborators). Run it on a schedule, on a runner only the owner controls. Pin the gate file by SHA. An owner-only host with a systemd timer also works.
-
-Example scheduled workflow for that owner-only repository:
+- **Not on `shiko-hermes-ops`.** The fleet runs there as `ubuntu`, which has passwordless sudo.
+- **Not as secrets of a repo the agents can push to.** A workflow on any pushed branch could read them.
+- **Use an owner-only repository** (for example `ShikoGameStore/shiko-review-gate`, with no `bots` team or bot collaborators), on a runner only the owner controls. Pin `shiko_review_gate.py` by commit SHA. An owner-only host with a systemd timer also works.
 
 ```yaml
 name: review-gate
@@ -58,24 +86,26 @@ jobs:
 ```
 
 ## Owner setup
-1. Create the Forgejo user `shiko-review-bot`. It must not be a site admin or a member of `bots`. Give it read access plus permission to review on each gated repo. Create a token with repository read and issue/PR write scopes.
-2. Create the owner-only gate repo and runner. Add `SHIKO_GATE_FORGEJO_TOKEN` and `SHIKO_GATE_MODEL_API_KEY` as its secrets. Copy `shiko_review_gate.py` (from a reviewed commit) and a `gate.json` based on `shiko_review_gate.example.json`.
-3. On each gated branch (for example `release/shiko-live-0.23.5`), set branch protection:
+1. **Reviewer account.** Create the Forgejo user `shiko-review-bot`. It must not be a site admin or a member of `bots`. Give it read access plus permission to review on each gated repo. Create a token with repository read and issue/PR write scopes.
+2. **Gate repo and runner.** Create the owner-only gate repo and runner. Add the two secrets. Copy `shiko_review_gate.py` from a reviewed commit, and write a `gate.json` based on `shiko_review_gate.example.json`. Choose the reviewer model and endpoint there.
+3. **Commit signing.** Either set up commit signing for every allowed actor (signing keys registered on their Forgejo accounts), or set `require_signed_commits: false` and restrict pushes to PR branches to the allowed actors.
+4. **Branch protection** on each gated branch:
    - required approvals: 1
    - approvals whitelist: `shiko-review-bot` only
    - dismiss stale approvals: on
    - block on rejected reviews: on
-   - required status checks: the CI context
+   - required status check: the CI context
    - block merge on outdated branch: on
-4. Run once with `--dry-run --pr N`, then let the schedule take over.
+5. **Trial run.** Run once with `--dry-run --pr N`, then let the schedule take over.
 
 ## Acceptance checks only the owner can run
 - [ ] An approval from `Shiko` or `shiko-storeops-bot` does not satisfy the protection rule.
-- [ ] A gate approval is dismissed when a new commit is pushed.
-- [ ] `shiko-review-bot` is refused when reviewing a PR it authored (the gate also refuses this).
-- [ ] Neither the token nor the model key exists anywhere on `shiko-hermes-ops`, and neither is readable by any `bots` account.
+- [ ] A gate approval is dismissed when a new commit is pushed, and when the PR is retargeted to another branch.
+- [ ] `shiko-review-bot` can't approve a PR it authored. The gate also refuses this.
+- [ ] Neither secret exists anywhere on `shiko-hermes-ops`, and neither is readable by any `bots` account.
+- [ ] On the live instance, `GET /repos/{repo}/actions/runs?head_sha=...` returns `head_sha` and `html_url`. Without them the gate never approves.
 
 ## Approved-actor policy (owner decision)
 The owner's standing rule allows cross-agent approval only where the project's approved-actor policy permits it.
-- Setting the gate's `allowed_authors`, `allowed_commit_emails` and the approvals whitelist above *is* that policy.
-- Merging the gate does not enable it; the owner enables it by completing the setup steps.
+- Setting `allowed_authors`, `allowed_commit_emails`, `allowed_signers` and the approvals whitelist above *is* that policy.
+- Merging this code does not enable the gate; the owner enables it by completing the setup steps.

@@ -6,13 +6,18 @@
   "min_confidence": 0.8,
   "model_timeout_s": 300,
   "max_output_tokens": 4000,
+  "max_attempts": 3,
   "repos": [
     {
       "full_name": "ShikoGameStore/hermes-agent",
       "base_branches": ["release/shiko-live-0.23.5", "release/shiko-live"],
       "required_contexts": ["python tests / python-tests (pull_request)"],
+      "ci_workflows": ["python-tests.yml"],
+      "ci_events": ["pull_request"],
       "allowed_authors": ["Shiko", "shiko-storeops-bot"],
       "allowed_commit_emails": ["shiko-man@users.noreply.git.zone4cards.com", "storeops-bot@noreply.git.zone4cards.com"],
+      "require_signed_commits": true,
+      "allowed_signers": ["Shiko", "shiko-storeops-bot"],
       "protected_paths": ["**/deploy*", "**/*deploy*/**", "scripts/install*", "**/auth*.py", "**/*payment*", "**/*billing*"],
       "max_diff_bytes": 150000,
       "max_files": 60
