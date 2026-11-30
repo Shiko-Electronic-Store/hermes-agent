@@ -293,8 +293,9 @@ def _worker_guard(tool_name: str, args: dict) -> str:
     ``agent/kanban_stop.py``, which already treats an unbound run id as unknown
     and fails closed. CLI / human / orchestrator paths (no ``HERMES_KANBAN_TASK``)
     legitimately pass ``expected_run_id=None`` and are unaffected here; for them
-    ``kanban_db.complete_task`` itself refuses a card under a live claim or parked
-    in ``review`` (``LiveClaimError`` / ``ReviewApprovalError``). Non-lifecycle
+    ``kanban_db`` itself refuses to close a run under a live claim (complete, block,
+    schedule, request_review, request_changes) or to decide a pending review
+    (complete, request_changes): ``LiveClaimError`` / ``ReviewApprovalError``. Non-lifecycle
     worker tools (heartbeat / attach / attach_url) do not terminate a run and are
     not gated here.
     """
@@ -362,6 +363,23 @@ def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
     landed = kb.get_task(conn, tid)
     return _ok(task_id=tid, run_id=run.id if run else None,
                status=landed.status if landed else default_status, **extra)
+
+
+def _unowned_refusal(tool_name: str, tid: str, *, live: bool) -> str:
+    """The final answer to a session that asked to move a card whose run it does not own
+    (``LiveClaimError``) or whose review it is not (``ReviewApprovalError``). Names no override
+    on purpose: a refused session reads any hint (a flag, a CLI verb) as its next step."""
+    if live:
+        return tool_error(
+            f"{tool_name} refused: {tid} is running under a live worker claim and this "
+            f"session does not own that run. Nothing changed. This is final for this session: "
+            f"do not retry or look for another way to move the card. The worker that owns "
+            f"the run decides what happens to it; report the card's state instead.")
+    return tool_error(
+        f"{tool_name} refused: {tid} is in review and this session is not its review run. "
+        f"Nothing changed. This is final for this session: do not retry or look for another "
+        f"way to move the card. Its review run or a human operator approves it or requests "
+        f"changes; report that the card is awaiting review instead.")
 
 
 def _redact(value: Any) -> str:
@@ -875,7 +893,12 @@ def _handle_block(args: dict, **kw) -> str:
                f"{sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} (got {kind!r}). If the task is actually "
                f"finished or cannot proceed for another reason, call kanban_complete instead — "
                f"the completion judge will evaluate it.")
-        ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        try:
+            ok = kb.block_task(conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id(tid))
+        except kb.LiveClaimError:
+            # Env-less caller on a card a dispatcher worker (implementer or reviewer) is
+            # executing: blocking would close that worker's run underneath it.
+            return _unowned_refusal("kanban_block", tid, live=True)
         _check(ok, f"could not block {tid} (unknown id or not in running/ready)")
         landed_kind = kb.get_task(conn, tid).block_kind
         extra: dict = {"block_kind": landed_kind}
@@ -905,8 +928,11 @@ def _handle_schedule(args: dict, **kw) -> str:
                "goal_mode tasks cannot be scheduled: use kanban_block with kind "
                f"in {sorted(_GOAL_MODE_BLOCK_ALLOWED_KINDS)} for a genuine external "
                "blocker, or kanban_complete so the completion judge can evaluate it.")
-        ok = kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
+        try:
+            ok = kb.schedule_task(
+                conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
+        except kb.LiveClaimError:
+            return _unowned_refusal("kanban_schedule", tid, live=True)
         _check(ok, f"could not schedule {tid} (unknown id or not in todo/ready/running/blocked)")
         return _ok_landed(kb, conn, tid, "scheduled", reason=reason)
 
@@ -951,6 +977,8 @@ def _handle_request_review(args: dict, **kw) -> str:
                 f"Your task is still in-flight (no state change) and its scratch workspace was "
                 f"kept. Fix the artifact path or storage error, then retry "
                 f"kanban_request_review with the same handoff.")
+        if not ok and fail_reason == kb.LIVE_CLAIM_HANDOFF_REASON:
+            return _unowned_refusal("kanban_request_review", tid, live=True)
         _check(ok, f"could not request review for {tid}: "
                    f"{fail_reason or 'unknown id or not in running/ready'}")
         return _ok_landed(kb, conn, tid, "review")
@@ -963,8 +991,15 @@ def _handle_request_changes(args: dict, **kw) -> str:
     reason = _redact(
         _require_text(args, "reason", "reason is required — describe the changes needed"))
     with _board(args.get("board")) as (kb, conn):
-        ok, detail = kb.request_changes(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
+        try:
+            ok, detail = kb.request_changes(
+                conn, tid, reason=reason, expected_run_id=_worker_run_id(tid))
+        except kb.LiveClaimError:
+            return _unowned_refusal("kanban_request_changes", tid, live=True)
+        except kb.ReviewApprovalError:
+            # The verdict is the review run's. From ``ready`` the card completes with no
+            # review, so a session that is not that run does not get to send it back.
+            return _unowned_refusal("kanban_request_changes", tid, live=False)
         _check(ok, f"could not request changes for {tid}: {detail or 'invalid review state'}")
         return _ok_landed(kb, conn, tid, "ready", implementer=detail)
 

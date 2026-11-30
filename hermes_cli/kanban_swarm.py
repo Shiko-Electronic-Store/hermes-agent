@@ -132,6 +132,11 @@ def create_swarm(
             priority=priority, idempotency_key=idempotency_key,
         )
         root = kb.get_task(conn, created.root_id)
+        if root is not None and kb._review_is_pending(conn, created.root_id, root.status):
+            # ``idempotency_key`` resolved to an existing card whose review is
+            # pending. Activating it as a swarm root writes ``done`` directly, past
+            # ``complete_task``'s fences. Raising rolls the whole swarm back.
+            raise kb.ReviewApprovalError(created.root_id)
         if root is not None and root.status == "blocked":
             if not _activate_root_inline(
                 conn,

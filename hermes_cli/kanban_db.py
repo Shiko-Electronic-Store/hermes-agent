@@ -2017,13 +2017,15 @@ def _latest_event(
 
 def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     """``review`` when the newest lifecycle event carries a review
-    ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy)."""
+    ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy).
+    Every writer of one of these kinds on a card that may be in its review phase
+    must carry the phase forward: an event without it reads as ``ready``."""
     row = conn.execute(
         "SELECT payload FROM task_events "
         "WHERE task_id = ? AND kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
-        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited'"
+        "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', 'scheduled'"
         ") ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
     payload = _json_dict(_row_get(row, "payload"))
@@ -2609,11 +2611,12 @@ class ArtifactPreservationError(RuntimeError):
 
 
 class LiveClaimError(ValueError):
-    """``complete_task`` refused: the task is ``running`` under a live claim and
-    the caller neither owns its run (``expected_run_id``) nor passed ``force``.
-    Completing anyway would close the worker's run row underneath a process
-    that is still executing. A ``ValueError`` so tool error handlers treat it
-    as recoverable."""
+    """A run-closing transition (``complete_task``, ``block_task``,
+    ``schedule_task``, ``request_changes``) refused: the task is ``running``
+    under a live claim and the caller neither owns its run (``expected_run_id``)
+    nor passed ``force``. Going ahead would close the worker's run row
+    underneath a process that is still executing. A ``ValueError`` so tool
+    error handlers treat it as recoverable."""
 
     def __init__(self, task_id: str):
         super().__init__(
@@ -2624,9 +2627,10 @@ class LiveClaimError(ValueError):
 
 
 class ReviewApprovalError(ValueError):
-    """``complete_task`` refused: a review of the task is pending (see
-    :func:`_review_is_pending`) and the caller neither owns a run on it
-    (``expected_run_id``) nor passed ``force``. A review handoff is approved by
+    """``complete_task`` / ``request_changes`` refused: a review of the task is
+    pending (see :func:`_review_is_pending`) and the caller neither owns a run on
+    it (``expected_run_id``) nor passed ``force``. The verdict -- approval or
+    changes requested -- belongs to the review run. A review handoff is approved by
     the review run the dispatcher claims for it (which completes the card from
     ``running`` with its own run id) or by an explicit operator override; any
     other session -- including the one that created the card and was notified
@@ -2683,6 +2687,25 @@ def _refuse_unowned_completion(conn: sqlite3.Connection, task_id: str):
 # Tool and CLI run this before their own gates (the goal-mode judge) for a caller
 # that names no run, so a refused caller triggers none of them either.
 refuse_unowned_completion = _refuse_unowned_completion
+
+
+# ``request_review``'s refusal of a live claim. Callers that talk to an agent
+# compare against it and substitute a text that names no override.
+LIVE_CLAIM_HANDOFF_REASON = (
+    "task is running under a live claim; pass expected_run_id "
+    "(worker ownership) or force=True (explicit operator "
+    "override) instead of clearing the live run's claim"
+)
+
+
+def claim_is_live(conn: sqlite3.Connection, task_id: str) -> bool:
+    """Read-only :func:`_claim_is_live` for a task id (False for an unknown id): lets a
+    caller with side effects of its own (the CLI's reason comment) check the fence first."""
+    trow = conn.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+        (task_id,),
+    ).fetchone()
+    return trow is not None and _claim_is_live(trow)
 
 
 def _claim_is_live(trow) -> bool:
@@ -3197,7 +3220,7 @@ def edit_task(
 
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    kind: Optional[str] = None, expected_run_id: Optional[int] = None,
+    kind: Optional[str] = None, expected_run_id: Optional[int] = None, force: bool = False,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3212,15 +3235,25 @@ def block_task(
     audit event is appended, while status, failure evidence and the terminal
     runs stay exactly as the breaker left them. A typed block, a card with a
     live run, or a kind-less call on a blocked card are still refused.
+
+    A ``running`` task under a live claim is only blocked with proof of
+    ownership (``expected_run_id``) or ``force=True`` (explicit operator
+    override) -- otherwise :class:`LiveClaimError`, the fence
+    :func:`complete_task` applies: a session that does not own the run must not
+    close it underneath the worker. A review run's phase survives the block
+    (``source_status`` on the event), including the in-place classification.
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
     with write_txn(conn):
         cur_row = conn.execute(
-            "SELECT status, block_kind, block_recurrences FROM tasks WHERE id = ?", (task_id,),
+            "SELECT status, block_kind, block_recurrences, claim_lock, worker_pid, "
+            "worker_started_at FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if cur_row is None:
             return False
+        if expected_run_id is None and not force and _claim_is_live(cur_row):
+            raise LiveClaimError(task_id)
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
         # ``block_kind`` and no ``blocked`` event -- the policy is the
         # supervisor's, not the kernel's -- but the transition guard below only
@@ -3239,8 +3272,13 @@ def block_task(
             ).rowcount
             if classified != 1:
                 return False
+            # This becomes the newest lifecycle event, i.e. what
+            # ``_resume_status_from_events`` reads: carry the phase forward, or a
+            # card blocked out of its review run would stop being review-pending.
+            resume_status = _resume_status_from_events(conn, task_id)
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
+                **({"resume_status": resume_status} if resume_status != "ready" else {}),
             })
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
@@ -3379,11 +3417,7 @@ def request_review(
             # (expected_run_id) or an explicit human override (force=True);
             # the same fence as complete_task (_claim_is_live).
             if expected_run_id is None and not force and _claim_is_live(trow):
-                return _ret(
-                    False, "task is running under a live claim; pass expected_run_id "
-                    "(worker ownership) or force=True (explicit operator "
-                    "override) instead of clearing the live run's claim",
-                )
+                return _ret(False, LIVE_CLAIM_HANDOFF_REASON)
             if reviewer is None:
                 reviewer = _prior_reviewer(conn, task_id)
                 if reviewer is False:
@@ -3480,17 +3514,26 @@ def _nonblank_str(value: Any) -> Optional[str]:
 
 def request_changes(
     conn: sqlite3.Connection, task_id: str, *, reason: str, expected_run_id: Optional[int] = None,
+    force: bool = False,
 ) -> tuple[bool, Optional[str]]:
     """Close an active reviewer run (claimed from ``review``) and hand the task
     back to the implementer from the latest ``review_requested`` event, parent
-    gating reapplied. Returns ``(ok, implementer | reason)``."""
+    gating reapplied. Returns ``(ok, implementer | reason)``.
+
+    This is the review run's verdict: the caller names that run
+    (``expected_run_id``) or passes ``force=True`` (explicit operator override).
+    Any other caller is refused -- :class:`LiveClaimError` while the reviewer
+    process is alive, :class:`ReviewApprovalError` otherwise -- because the card
+    lands ``ready``, where it completes with no review at all. A card that is
+    not in an active review run keeps the plain ``(False, reason)`` answers."""
     reason = str(redact_review_value(reason or "")).strip()
     if not reason:
         return False, "reason is required"
 
     with write_txn(conn):
         task_row = conn.execute(
-            "SELECT status, assignee, current_run_id FROM tasks WHERE id = ?", (task_id,),
+            "SELECT status, assignee, current_run_id, claim_lock, worker_pid, worker_started_at "
+            "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if task_row is None:
             return False, "task not found"
@@ -3512,6 +3555,10 @@ def request_changes(
         if implementer is None:
             return False, "review handoff has no valid implementer provenance"
         reviewer = _canonical_assignee(_nonblank_str(task_row["assignee"]))
+        if expected_run_id is None and not force:
+            # After the plain answers above, before the first write: the rollback
+            # this raises through is empty.
+            raise (LiveClaimError if _claim_is_live(task_row) else ReviewApprovalError)(task_id)
 
         new_status = _landing_status_after_parents(conn, task_id)
         # consecutive_failures deliberately PRESERVED: a review transition is
@@ -3552,9 +3599,10 @@ def promote_task(
     conn: sqlite3.Connection, task_id: str, *, actor: str, reason: Optional[str] = None,
     dry_run: bool = False,
 ) -> tuple[bool, Optional[str]]:
-    """Operator promotion ``todo``/``blocked`` -> ``ready`` with an audit event.
-    Refused while a parent is unfinished; ``dry_run`` only validates.
-    Returns ``(ok, reason)``."""
+    """Operator promotion ``todo``/``blocked`` -> its resumable phase (``ready``,
+    or ``review`` for a card that left a review run without a verdict) with an
+    audit event. Refused while a parent is unfinished; ``dry_run`` only
+    validates. Returns ``(ok, reason)``."""
     cur_status = _task_status(conn, task_id)
     if cur_status is None:
         return False, f"task {task_id} not found"
@@ -3586,13 +3634,19 @@ def promote_task(
         return True, None
 
     with write_txn(conn):
+        # Same phase rule as ``unblock_task`` / ``recompute_ready``: promotion
+        # releases the wait, it does not decide the review.
+        new_status = _resume_status_from_events(conn, task_id)
         upd = conn.execute(
-            "UPDATE tasks SET status = 'ready' "
-            "WHERE id = ? AND status IN ('todo', 'blocked')", (task_id,),
+            "UPDATE tasks SET status = ? "
+            "WHERE id = ? AND status IN ('todo', 'blocked')", (new_status, task_id),
         )
         if upd.rowcount != 1:
             return False, f"task {task_id} status changed during promotion"
-        _append_event(conn, task_id, "promoted_manual", {"actor": actor, "reason": reason})
+        _append_event(conn, task_id, "promoted_manual", {
+            "actor": actor, "reason": reason,
+            **({"status": new_status} if new_status != "ready" else {}),
+        })
 
     return True, None
 
@@ -3632,9 +3686,10 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     when that is where it left off), closing any leaked run first."""
     now = int(time.time())
     with write_txn(conn):
+        # ``scheduled`` too: ``schedule_task`` records the phase it parked.
         resume_status = (
             _resume_status_from_events(conn, task_id)
-            if _task_status(conn, task_id) == "blocked"
+            if _task_status(conn, task_id) in ("blocked", "scheduled")
             else "ready"
         )
         _reclaim_dangling_run(
@@ -3937,11 +3992,33 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
-    expected_run_id: Optional[int] = None,
+    expected_run_id: Optional[int] = None, force: bool = False,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
-    until ``unblock_task`` re-gates it."""
+    until ``unblock_task`` re-gates it.
+
+    A ``running`` task under a live claim is only parked with proof of ownership
+    (``expected_run_id``) or ``force=True`` (explicit operator override) --
+    otherwise :class:`LiveClaimError`, the fence :func:`complete_task` applies.
+    Parking never changes the phase: a card in its review phase (a review run,
+    or ``blocked``/``todo`` out of one) records ``resume_status`` on the
+    ``scheduled`` event and ``unblock_task`` returns it to ``review``."""
     with write_txn(conn):
+        trow = conn.execute(
+            "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if trow is None:
+            return False
+        if expected_run_id is None and not force and _claim_is_live(trow):
+            raise LiveClaimError(task_id)
+        # Read before the UPDATE and the run end below change what these see.
+        if trow["status"] == "running":
+            resume_status = _retry_status_for_run(conn, task_id)
+        elif trow["status"] in ("blocked", "todo"):
+            resume_status = _resume_status_from_events(conn, task_id)
+        else:
+            resume_status = "ready"
         params: list[Any] = [task_id]
         sql = """
             UPDATE tasks
@@ -3960,7 +4037,11 @@ def schedule_task(
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
-        _append_event(conn, task_id, "scheduled", {"reason": reason}, run_id=run_id)
+        _append_event(
+            conn, task_id, "scheduled",
+            {"reason": reason, **({"resume_status": resume_status} if resume_status != "ready" else {})},
+            run_id=run_id,
+        )
         return True
 
 

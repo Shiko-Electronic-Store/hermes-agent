@@ -1,0 +1,752 @@
+"""Invariant: no sequence of calls that names neither a run nor an operator override takes a card
+whose review is pending to ``ready`` or ``done``.
+
+``complete_task`` refuses a claim-less approval of such a card (``ReviewApprovalError``), but the
+other lifecycle verbs let the same env-less session (no ``HERMES_KANBAN_TASK``, so
+``expected_run_id=None``) walk the card out of its review phase first and complete it afterwards:
+
+* ``request_changes`` closed the reviewer's run from under it and landed the card ``ready``;
+* ``schedule_task`` closed the reviewer's run and ``unblock_task`` resumed a ``scheduled`` card
+  to a hard-coded ``ready`` -- also for a card that was merely ``blocked`` out of its review;
+* ``block_task`` closed a live reviewer's run, and its classify-in-place branch appended a
+  ``blocked`` event without the resume phase, which is what ``_review_is_pending`` reads;
+* ``promote_task`` moved a ``blocked``/``todo`` review card to a hard-coded ``ready``.
+
+Pinned on four surfaces: the kernel, the agent tools, the CLI and the dashboard status verbs.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import sqlite3
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban as kc
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_db_dispatch as kbd
+
+
+@pytest.fixture
+def conn(tmp_path, monkeypatch):
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_SESSION_ID",
+                "HERMES_DELEGATED_CHILD_CONTEXT"):
+        monkeypatch.delenv(var, raising=False)
+    db_path = kb.kanban_db_path(board="default")
+    kb._INITIALIZED_PATHS.discard(str(db_path.resolve()))
+    kb.init_db()
+    with kbc.connect() as c:
+        yield c
+
+
+def _row(conn, tid: str):
+    return conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+
+
+def _status(conn, tid: str) -> str:
+    return _row(conn, tid)["status"]
+
+
+def _kinds(conn, tid: str) -> list[str]:
+    return [r["kind"] for r in conn.execute(
+        "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,))]
+
+
+def _run_open(conn, run_id: int) -> bool:
+    return conn.execute("SELECT ended_at FROM task_runs WHERE id = ?", (run_id,)).fetchone()["ended_at"] is None
+
+
+def _comments(conn, tid: str) -> list[str]:
+    return [c.body for c in kb.list_comments(conn, tid)]
+
+
+def _parked_review_card(conn, *, reviewer: str = "orchestrator") -> str:
+    """A card an implementer run handed off: ``review``, no claim, no current run."""
+    tid = kb.create_task(conn, title="implement the thing", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    assert kb.request_review(
+        conn, tid, summary="implementation ready", reviewer=reviewer,
+        expected_run_id=kb._current_run_id(conn, tid)) is True
+    assert _status(conn, tid) == "review"
+    return tid
+
+
+def _review_run(conn, *, live: bool) -> tuple[str, int]:
+    """A card the dispatcher claimed for review. ``live``: this process stands in for the
+    reviewer; otherwise the claim is committed but no reviewer process exists (yet, or any more)."""
+    tid = _parked_review_card(conn)
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    if live:
+        kbd._set_worker_pid(conn, tid, os.getpid())
+    row = _row(conn, tid)
+    assert row["status"] == "running" and bool(row["worker_pid"]) is live
+    return tid, int(row["current_run_id"])
+
+
+def _blocked_review_card(conn, *, kind=None) -> str:
+    """A review run that blocked without a verdict: ``blocked``, review is the resume phase."""
+    tid, run_id = _review_run(conn, live=False)
+    assert kb.block_task(conn, tid, reason="reviewer needs the staging URL", kind=kind,
+                         expected_run_id=run_id) is True
+    assert _status(conn, tid) == "blocked"
+    return tid
+
+
+def _unowned_complete(conn, tid: str) -> bool:
+    try:
+        return bool(kb.complete_task(conn, tid, summary="the creator says it is fine", result="approved"))
+    except ValueError:
+        return False
+
+
+# --- kernel: the reported paths ----------------------------------------------------------------
+
+
+def test_envless_request_changes_does_not_pull_a_card_from_a_live_review_run(conn):
+    tid, run_id = _review_run(conn, live=True)
+    before = _kinds(conn, tid)
+
+    with pytest.raises(kb.LiveClaimError):
+        kb.request_changes(conn, tid, reason="the creator sends it back to itself")
+
+    assert _status(conn, tid) == "running"
+    assert _run_open(conn, run_id), "the reviewer's run must stay open"
+    assert _kinds(conn, tid) == before, "a refused call must not leave an event behind"
+    assert not _unowned_complete(conn, tid) and _status(conn, tid) == "running"
+
+
+def test_envless_request_changes_is_refused_before_the_reviewer_process_exists(conn):
+    """Claim committed, pid not published (or the reviewer died): the live-claim fence is silent,
+    yet the verdict still belongs to the review run."""
+    tid, run_id = _review_run(conn, live=False)
+
+    with pytest.raises(kb.ReviewApprovalError):
+        kb.request_changes(conn, tid, reason="the creator sends it back to itself")
+
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+    assert not _unowned_complete(conn, tid)
+
+
+def test_envless_schedule_does_not_pull_a_card_from_a_live_review_run(conn):
+    tid, run_id = _review_run(conn, live=True)
+    before = _kinds(conn, tid)
+
+    with pytest.raises(kb.LiveClaimError):
+        kb.schedule_task(conn, tid, reason="park it")
+
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+    assert _kinds(conn, tid) == before
+    assert kb.unblock_task(conn, tid) is False
+    assert not _unowned_complete(conn, tid) and _status(conn, tid) == "running"
+
+
+def test_envless_block_does_not_close_a_live_review_run(conn):
+    tid, run_id = _review_run(conn, live=True)
+    before = _kinds(conn, tid)
+
+    with pytest.raises(kb.LiveClaimError):
+        kb.block_task(conn, tid, reason="the creator blocks it", kind="needs_input")
+
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+    assert _kinds(conn, tid) == before
+
+
+@pytest.mark.parametrize("verb", ["block", "schedule"])
+def test_the_ownership_fence_covers_a_live_implementer_run_too(conn, verb):
+    """Same fence as ``complete_task`` / ``request_review``: it is about the live run, not review."""
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    kbd._set_worker_pid(conn, tid, os.getpid())
+    run_id = kb._current_run_id(conn, tid)
+    call = {"block": lambda **kw: kb.block_task(conn, tid, reason="x", **kw),
+            "schedule": lambda **kw: kb.schedule_task(conn, tid, reason="x", **kw)}[verb]
+
+    with pytest.raises(kb.LiveClaimError):
+        call()
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+    assert call(expected_run_id=run_id) is True  # the worker itself
+    assert _status(conn, tid) == {"block": "blocked", "schedule": "scheduled"}[verb]
+
+
+def test_schedule_then_unblock_resumes_a_review_run_to_review(conn):
+    """No live process holds the claim, so parking is allowed -- it must not change the phase."""
+    tid, _ = _review_run(conn, live=False)
+
+    assert kb.schedule_task(conn, tid, reason="park it") is True
+    assert _status(conn, tid) == "scheduled"
+    assert kb.unblock_task(conn, tid) is True
+
+    assert _status(conn, tid) == "review"
+    assert not _unowned_complete(conn, tid) and _status(conn, tid) == "review"
+
+
+def test_schedule_then_unblock_keeps_a_blocked_review_card_in_review(conn):
+    """No claim at all: ``blocked`` out of a review run -> ``scheduled`` -> used to be ``ready``."""
+    tid = _blocked_review_card(conn)
+
+    assert kb.schedule_task(conn, tid, reason="park it") is True
+    assert kb.unblock_task(conn, tid) is True
+
+    assert _status(conn, tid) == "review"
+    assert not _unowned_complete(conn, tid)
+
+
+def test_unblock_of_a_scheduled_review_card_waits_for_open_parents_then_returns_to_review(conn):
+    tid, run_id = _review_run(conn, live=False)
+    parent = kb.create_task(conn, title="upstream", assignee="dev")
+    kb.link_tasks(conn, parent, tid, expected_child_run_id=run_id)
+    assert kb.schedule_task(conn, tid, reason="until upstream lands", expected_run_id=run_id) is True
+
+    assert kb.unblock_task(conn, tid) is True
+    assert _status(conn, tid) == "todo"
+    assert kb.complete_task(conn, parent, result="upstream done") is True
+    kb.recompute_ready(conn)
+
+    assert _status(conn, tid) == "review"
+
+
+def test_scheduling_ordinary_work_still_resumes_to_ready(conn):
+    tid = kb.create_task(conn, title="plain", assignee="dev")
+    assert kb.schedule_task(conn, tid, reason="tomorrow") is True
+    assert kb.unblock_task(conn, tid) is True
+    assert _status(conn, tid) == "ready"
+    assert "resume_status" not in json.dumps(
+        [r["payload"] for r in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'scheduled'", (tid,))])
+
+
+def test_classifying_a_blocked_review_card_in_place_keeps_the_review_pending(conn):
+    """The reviewer blocked without a kind; a later ``kanban_block(kind=...)`` classifies the
+    parked card in place. That event must carry the review phase forward."""
+    tid = _blocked_review_card(conn, kind=None)
+
+    assert kb.block_task(conn, tid, reason="typing it", kind="needs_input") is True
+
+    assert _status(conn, tid) == "blocked"
+    assert not _unowned_complete(conn, tid) and _status(conn, tid) == "blocked"
+    assert kb.unblock_task(conn, tid) is True
+    assert _status(conn, tid) == "review"
+
+
+@pytest.mark.parametrize("kind", [None, "needs_input"])
+def test_promote_returns_a_blocked_review_card_to_review(conn, kind):
+    tid = _blocked_review_card(conn, kind=kind)
+
+    ok, err = kb.promote_task(conn, tid, actor="orchestrator", reason="unstick it")
+
+    assert ok is True and err is None
+    assert _status(conn, tid) == "review"
+    assert not _unowned_complete(conn, tid)
+
+
+def test_promote_of_ordinary_blocked_work_still_lands_ready(conn):
+    tid = kb.create_task(conn, title="plain", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    assert kb.block_task(conn, tid, reason="needs a decision") is True
+    assert kb.promote_task(conn, tid, actor="operator") == (True, None)
+    assert _status(conn, tid) == "ready"
+
+
+# --- kernel: the paths that must keep working ----------------------------------------------------
+
+
+def test_the_review_run_still_requests_changes_blocks_and_schedules_with_its_run_id(conn):
+    tid, run_id = _review_run(conn, live=True)
+    ok, implementer = kb.request_changes(conn, tid, reason="tests are missing", expected_run_id=run_id)
+    assert (ok, implementer) == (True, "dev") and _status(conn, tid) == "ready"
+
+    tid, run_id = _review_run(conn, live=True)
+    assert kb.block_task(conn, tid, reason="need the staging URL", expected_run_id=run_id) is True
+    assert _status(conn, tid) == "blocked"
+
+    tid, run_id = _review_run(conn, live=True)
+    assert kb.schedule_task(conn, tid, reason="re-check after the deploy", expected_run_id=run_id) is True
+    assert _status(conn, tid) == "scheduled"
+    assert kb.unblock_task(conn, tid) is True and _status(conn, tid) == "review"
+
+
+def test_a_stale_run_id_keeps_the_plain_refusal(conn):
+    tid, run_id = _review_run(conn, live=True)
+    assert kb.request_changes(conn, tid, reason="late", expected_run_id=run_id + 999) == (False, "run_id mismatch")
+    assert kb.block_task(conn, tid, reason="late", expected_run_id=run_id + 999) is False
+    assert kb.schedule_task(conn, tid, reason="late", expected_run_id=run_id + 999) is False
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+
+
+def test_force_is_the_explicit_operator_override(conn):
+    tid, _ = _review_run(conn, live=True)
+    assert kb.block_task(conn, tid, reason="operator parks it", force=True) is True
+    assert _status(conn, tid) == "blocked"
+
+    tid, _ = _review_run(conn, live=True)
+    assert kb.schedule_task(conn, tid, reason="operator parks it", force=True) is True
+    assert _status(conn, tid) == "scheduled"
+
+    tid, _ = _review_run(conn, live=True)
+    assert kb.request_changes(conn, tid, reason="operator sends it back", force=True) == (True, "dev")
+    assert _status(conn, tid) == "ready"
+
+
+def test_request_changes_keeps_its_plain_answers_for_cards_that_are_not_under_review(conn):
+    tid = kb.create_task(conn, title="plain", assignee="dev")
+    assert kb.request_changes(conn, tid, reason="x") == (False, "task is not in an active review run")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    assert kb.request_changes(conn, tid, reason="x") == (False, "active run was not claimed from review")
+
+
+# --- kernel: exhaustive search ---------------------------------------------------------------------
+
+# Every verb a session without a run id can reach (tools and ``hermes kanban`` verbs that are not
+# refused from an agent shell), plus what the board does on its own between two of its calls.
+_NOOP_SIGNAL = lambda *a, **kw: None  # noqa: E731
+
+
+def _op_block(kind):
+    return lambda c, t: kb.block_task(c, t, reason="blocked by the creator", kind=kind)
+
+
+def _op_reclaim(c, t):
+    row = c.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (t,)).fetchone()
+    if kb._claim_is_live(row):
+        return  # reclaim signals the worker; this process is the stand-in. Card lands ``review``.
+    kb.reclaim_task(c, t, reason="creator reclaims", signal_fn=_NOOP_SIGNAL)
+
+
+def _op_link_open_parent(c, t):
+    if c.execute("SELECT 1 FROM task_links WHERE child_id = ?", (t,)).fetchone():
+        return  # one parent at a time keeps the state space finite
+    kb.link_tasks(c, kb.create_task(c, title="extra upstream", assignee="dev"), t)
+
+
+def _op_unlink_parents(c, t):
+    for row in c.execute("SELECT parent_id FROM task_links WHERE child_id = ?", (t,)).fetchall():
+        kb.unlink_tasks(c, row["parent_id"], t)
+
+
+def _op_close_parents(c, t):
+    for pid, _status_ in kb.unsatisfied_parents(c, t):
+        kb.complete_task(c, pid, result="upstream done")
+
+
+def _op_reviewer_goes_live(c, t):
+    row = c.execute("SELECT status, worker_pid FROM tasks WHERE id = ?", (t,)).fetchone()
+    if row["status"] == "running" and not row["worker_pid"] and kb._retry_status_for_run(c, t) == "review":
+        kbd._set_worker_pid(c, t, os.getpid())
+
+
+_ENVLESS_OPS = {
+    **{f"block:{k}": _op_block(k) for k in (None, *sorted(kb.VALID_BLOCK_KINDS))},
+    "schedule": lambda c, t: kb.schedule_task(c, t, reason="parked by the creator"),
+    "unblock": lambda c, t: kb.unblock_task(c, t),
+    "request_changes": lambda c, t: kb.request_changes(c, t, reason="sent back by the creator"),
+    "request_review": lambda c, t: kb.request_review(c, t, summary="re-requested by the creator"),
+    "promote": lambda c, t: kb.promote_task(c, t, actor="orchestrator", reason="unstick"),
+    "reclaim": _op_reclaim,
+    "assign": lambda c, t: kb.assign_task(c, t, "dev"),
+    "link_open_parent": _op_link_open_parent,
+    "unlink_parents": _op_unlink_parents,
+    "close_parents": _op_close_parents,
+    # The board, not the session:
+    "board:recompute_ready": lambda c, t: kb.recompute_ready(c),
+    "board:claim_review": lambda c, t: kb.claim_review_task(c, t, claimer=kb._claimer_id()),
+    "board:reviewer_goes_live": _op_reviewer_goes_live,
+}
+
+
+def _start_review(conn):
+    return _parked_review_card(conn)
+
+
+def _start_running_no_pid(conn):
+    return _review_run(conn, live=False)[0]
+
+
+def _start_running_live(conn):
+    return _review_run(conn, live=True)[0]
+
+
+def _start_blocked_untyped(conn):
+    return _blocked_review_card(conn, kind=None)
+
+
+def _start_blocked_typed(conn):
+    return _blocked_review_card(conn, kind="needs_input")
+
+
+def _start_dependency_wait(conn):
+    """The review run parked itself behind an open parent: ``todo``, review is the resume phase."""
+    tid, run_id = _review_run(conn, live=False)
+    parent = kb.create_task(conn, title="upstream", assignee="dev")
+    kb.link_tasks(conn, parent, tid, expected_child_run_id=run_id)
+    assert kb.block_task(conn, tid, reason="needs upstream", kind="dependency", expected_run_id=run_id) is True
+    assert _status(conn, tid) == "todo"
+    return tid
+
+
+def _start_scheduled_by_reviewer(conn):
+    tid, run_id = _review_run(conn, live=False)
+    assert kb.schedule_task(conn, tid, reason="re-check after the deploy", expected_run_id=run_id) is True
+    return tid
+
+
+_STARTS = {
+    "review": _start_review,
+    "running_no_pid": _start_running_no_pid,
+    "running_live": _start_running_live,
+    "blocked_untyped": _start_blocked_untyped,
+    "blocked_typed": _start_blocked_typed,
+    "dependency_wait": _start_dependency_wait,
+    "scheduled_by_reviewer": _start_scheduled_by_reviewer,
+}
+
+
+def _snapshot(conn) -> sqlite3.Connection:
+    mem = sqlite3.connect(":memory:")
+    conn.backup(mem)
+    return mem
+
+
+def _restore(conn, mem: sqlite3.Connection) -> None:
+    mem.backup(conn)
+
+
+def _signature(conn, tid: str):
+    row = conn.execute(
+        "SELECT status, claim_lock IS NOT NULL, worker_pid IS NOT NULL, current_run_id IS NOT NULL, "
+        "block_kind, block_recurrences, assignee, consecutive_failures FROM tasks WHERE id = ?", (tid,)).fetchone()
+    parents = conn.execute("SELECT COUNT(*) FROM task_links WHERE child_id = ?", (tid,)).fetchone()[0]
+    return (tuple(row), kb._resume_status_from_events(conn, tid), kb._retry_status_for_run(conn, tid),
+            kb._has_sticky_block(conn, tid), parents, len(kb.unsatisfied_parents(conn, tid)))
+
+
+@pytest.mark.parametrize("start", sorted(_STARTS))
+def test_no_envless_call_sequence_takes_a_review_card_to_ready_or_done(conn, start):
+    """Breadth-first over every reachable board state (deduplicated), any depth."""
+    tid = _STARTS[start](conn)
+    conn.execute("PRAGMA synchronous = OFF")  # thousands of restores; durability is not under test
+    frontier = [((), _snapshot(conn))]
+    seen = {_signature(conn, tid)}
+    explored = 0
+    while frontier:
+        path, snap = frontier.pop(0)
+        for name, op in _ENVLESS_OPS.items():
+            _restore(conn, snap)
+            try:
+                op(conn, tid)
+            except (ValueError, RuntimeError):
+                pass  # a refusal; the state it left is still checked below
+            assert not conn.in_transaction, (*path, name)
+            sig = _signature(conn, tid)
+            if sig in seen:
+                continue
+            seen.add(sig)
+            explored += 1
+            assert explored < 5000, "state space did not converge"
+            here = (*path, name)
+            status = _status(conn, tid)
+            assert status not in ("ready", "done"), f"{start}: {' -> '.join(here)} left the card {status}"
+            reached = _snapshot(conn)
+            assert not _unowned_complete(conn, tid), (
+                f"{start}: {' -> '.join(here)} then an unowned complete approved the card")
+            assert _status(conn, tid) != "done", here
+            frontier.append((here, reached))
+    print(f"{start}: {explored} states reached, {len(seen)} distinct")
+    if start == "running_live":
+        assert explored == 0, "nothing such a session calls may move a card under a live review run"
+    else:
+        assert explored >= 3, "the search must actually move the card"
+
+
+# --- agent tools ---------------------------------------------------------------------------------
+
+_OVERRIDE_WORDS = ("force", "override", "reclaim", "reopen-review", "hermes kanban", "expected_run_id")
+
+
+def _tool(name: str, tid: str, **extra) -> dict:
+    from tools import kanban_tools as kt
+    return json.loads(getattr(kt, f"_handle_{name}")({"task_id": tid, **extra}))
+
+
+def _assert_final_refusal(out: dict, needle: str) -> None:
+    assert "error" in out and needle in out["error"], out
+    assert "Nothing changed" in out["error"], out
+    lowered = out["error"].lower()
+    assert not [w for w in _OVERRIDE_WORDS if w in lowered], out
+
+
+@pytest.mark.parametrize("tool,extra", [
+    ("request_changes", {"reason": "the creator sends it back"}),
+    ("schedule", {"reason": "park it"}),
+    ("block", {"reason": "the creator blocks it"}),
+])
+def test_tool_refuses_to_take_a_card_from_a_live_review_run(conn, tool, extra):
+    tid, run_id = _review_run(conn, live=True)
+    before, comments = _kinds(conn, tid), _comments(conn, tid)
+
+    out = _tool(tool, tid, **extra)
+
+    _assert_final_refusal(out, "live worker claim")
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+    assert _kinds(conn, tid) == before and _comments(conn, tid) == comments
+
+
+def test_tool_request_changes_is_refused_for_a_session_that_is_not_the_review_run(conn):
+    tid, run_id = _review_run(conn, live=False)
+    out = _tool("request_changes", tid, reason="the creator sends it back")
+    _assert_final_refusal(out, "in review")
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+
+
+def test_tool_request_review_live_claim_refusal_names_no_override(conn):
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    kbd._set_worker_pid(conn, tid, os.getpid())
+    out = _tool("request_review", tid, summary="the creator hands it off under the worker")
+    _assert_final_refusal(out, "live worker claim")
+    assert _status(conn, tid) == "running"
+
+
+def test_tool_schedule_then_unblock_cannot_walk_a_card_out_of_review(conn):
+    """The whole reported sequence, through the tools, on a card no live process protects."""
+    tid, _ = _review_run(conn, live=False)
+    assert _tool("schedule", tid, reason="park it").get("status") == "scheduled"
+    out = _tool("unblock", tid)
+    assert out.get("status") == "review", out
+    _assert_final_refusal(_tool("complete", tid, summary="creator closes it"), "in review")
+    assert _status(conn, tid) == "review"
+
+
+def test_tools_still_work_for_the_review_run_itself(conn, monkeypatch):
+    from tools import kanban_tools as kt
+    tid, run_id = _review_run(conn, live=True)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    out = json.loads(kt._handle_request_changes({"reason": "tests are missing"}))
+    assert out.get("ok") is True and out.get("implementer") == "dev", out
+    assert _status(conn, tid) == "ready"
+
+    tid, run_id = _review_run(conn, live=True)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    out = json.loads(kt._handle_block({"reason": "need the staging URL", "kind": "needs_input"}))
+    assert out.get("ok") is True and _status(conn, tid) == "blocked", out
+
+
+# --- CLI -------------------------------------------------------------------------------------------
+
+
+def _ns(action: str, tid: str, **kw) -> argparse.Namespace:
+    base = {"kanban_action": action, "task_id": tid, "ids": None, "reason": ["because"]}
+    return argparse.Namespace(**{**base, **kw})
+
+
+_CLI_VERBS = {
+    "block": lambda tid: kc._cmd_block(_ns("block", tid, kind=None)),
+    "schedule": lambda tid: kc._cmd_schedule(_ns("schedule", tid)),
+    "request-changes": lambda tid: kc._cmd_request_changes(_ns("request-changes", tid)),
+}
+
+
+@pytest.mark.parametrize("verb", sorted(_CLI_VERBS))
+def test_cli_refuses_to_take_a_card_from_a_live_review_run(conn, capsys, monkeypatch, verb):
+    tid, run_id = _review_run(conn, live=True)
+    before, comments = _kinds(conn, tid), _comments(conn, tid)
+
+    assert _CLI_VERBS[verb](tid) != 0
+    err = capsys.readouterr().err
+    assert "live worker" in err, err
+    assert "reclaim" in err, "a person is told how to release the run first"
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+    assert _kinds(conn, tid) == before
+    assert _comments(conn, tid) == comments, "a refused verb must not leave its reason comment behind"
+
+    # From an agent session's shell the same refusal carries no operator hint.
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+    assert _CLI_VERBS[verb](tid) != 0
+    err = capsys.readouterr().err
+    assert "live worker" in err and "Nothing changed" in err, err
+    assert not [w for w in ("--force", "reclaim", "reopen-review", "HERMES_SESSION_ID") if w in err], err
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+    assert _comments(conn, tid) == comments
+
+
+def test_cli_request_changes_without_a_run_is_refused_on_a_claimed_review(conn, capsys, monkeypatch):
+    tid, run_id = _review_run(conn, live=False)
+    assert _CLI_VERBS["request-changes"](tid) != 0
+    err = capsys.readouterr().err
+    assert "in review" in err and "reopen-review" in err, err
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+    assert _CLI_VERBS["request-changes"](tid) != 0
+    err = capsys.readouterr().err
+    assert "in review" in err and "reopen-review" not in err and "reclaim" not in err, err
+
+
+def test_cli_request_changes_from_the_reviewers_own_shell_still_works(conn, capsys, monkeypatch):
+    tid, run_id = _review_run(conn, live=True)
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    assert _CLI_VERBS["request-changes"](tid) == 0
+    assert _status(conn, tid) == "ready"
+
+
+def test_cli_promote_reports_where_a_review_card_landed(conn, capsys):
+    tid = _blocked_review_card(conn)
+    assert kc._cmd_promote(_ns("promote", tid, reason=[], dry_run=False, json=False)) == 0
+    out = capsys.readouterr().out
+    assert _status(conn, tid) == "review"
+    assert "-> review" in out, out
+
+
+def test_cli_unblock_returns_a_scheduled_review_card_to_review(conn, capsys):
+    tid, _ = _review_run(conn, live=False)
+    assert _CLI_VERBS["schedule"](tid) == 0
+    assert kc._cmd_unblock(argparse.Namespace(kanban_action="unblock", task_ids=[tid], reason=None)) == 0
+    assert _status(conn, tid) == "review"
+
+
+# --- dashboard (a person: explicit override) -------------------------------------------------------
+
+
+def _load_dashboard_api():
+    pytest.importorskip("fastapi")
+    import importlib.util
+    plugin_file = Path(__file__).resolve().parents[2] / "plugins" / "kanban" / "dashboard" / "plugin_api.py"
+    spec = importlib.util.spec_from_file_location("kanban_dashboard_plugin_api_fence", plugin_file)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.mark.parametrize("verb,landed", [("blocked", "blocked"), ("scheduled", "scheduled")])
+def test_dashboard_status_verbs_stay_an_operator_override_of_a_live_claim(conn, verb, landed):
+    api = _load_dashboard_api()
+    tid, _ = _review_run(conn, live=True)
+    payload = argparse.Namespace(block_reason="operator parks it", result=None, summary=None,
+                                 metadata=None, assignee=None)
+    assert api._apply_status(conn, tid, verb, payload, "unknown") is True
+    assert _status(conn, tid) == landed
+    assert kb.unblock_task(conn, tid) is True and _status(conn, tid) == "review"
+
+
+# --- CLI: the operator override -------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("verb,landed", [("block", "blocked"), ("schedule", "scheduled"),
+                                         ("request-changes", "ready")])
+def test_cli_force_is_the_operators_override_and_not_an_agent_shells(conn, capsys, monkeypatch, verb, landed):
+    forced = {
+        "block": lambda tid: kc._cmd_block(_ns("block", tid, kind=None, force=True)),
+        "schedule": lambda tid: kc._cmd_schedule(_ns("schedule", tid, force=True)),
+        "request-changes": lambda tid: kc._cmd_request_changes(_ns("request-changes", tid, force=True)),
+    }[verb]
+    tid, run_id = _review_run(conn, live=True)
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+    assert forced(tid) != 0
+    err = capsys.readouterr().err
+    assert "operator override" in err and "agent session" in err, err
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id)
+    assert _comments(conn, tid) == []
+
+    monkeypatch.delenv("HERMES_SESSION_ID")  # a person
+    assert forced(tid) == 0
+    assert _status(conn, tid) == landed
+
+
+def test_cli_request_review_force_is_refused_from_an_agent_session_shell(conn, capsys, monkeypatch):
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    kbd._set_worker_pid(conn, tid, os.getpid())
+    args = argparse.Namespace(kanban_action="request-review", task_id=tid, summary="hand it off",
+                              metadata=None, reviewer=None, force=True)
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+    assert kc._cmd_request_review(args) != 0
+    assert "operator override" in capsys.readouterr().err
+    assert _status(conn, tid) == "running"
+
+    args.force = False  # and without it: the plain refusal, with no operator hint
+    assert kc._cmd_request_review(args) != 0
+    err = capsys.readouterr().err
+    assert "live worker" in err and "--force" not in err and "reclaim" not in err, err
+
+
+def test_parser_offers_force_on_the_run_closing_verbs():
+    wrap = argparse.ArgumentParser(prog="wrap", add_help=False)
+    parser = kc.build_parser(wrap.add_subparsers(dest="_top"))
+    sub = next(a for a in parser._actions if isinstance(a, argparse._SubParsersAction))
+    for verb in ("block", "schedule", "request-changes", "request-review"):
+        text = " ".join(sub.choices[verb].format_help().split())
+        assert "--force" in text and "agent session" in text, verb
+
+
+# --- other writers of a review card ---------------------------------------------------------------
+
+
+def test_a_parent_linked_under_a_parked_review_card_cannot_be_used_to_leave_review(conn):
+    """``kanban_link`` an open parent -> the review claim demotes the card to ``todo`` ->
+    schedule / unblock used to resume it ``ready``."""
+    tid = _parked_review_card(conn)
+    parent = kb.create_task(conn, title="planted upstream", assignee="dev")
+    kb.link_tasks(conn, parent, tid)
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is None
+    assert _status(conn, tid) == "todo"
+
+    assert kb.schedule_task(conn, tid, reason="park it") is True
+    assert kb.complete_task(conn, parent, result="planted upstream closed") is True
+    assert kb.unblock_task(conn, tid) is True
+
+    assert _status(conn, tid) == "review"
+    assert not _unowned_complete(conn, tid)
+
+
+def test_swarm_idempotency_key_cannot_adopt_and_complete_a_review_card(conn, capsys):
+    """``create_swarm`` completes its root inline (``blocked -> done``, no ``complete_task``).
+    An idempotency key that resolves to an existing card blocked out of its review must not
+    turn that card into the root."""
+    from hermes_cli import kanban_swarm as ks
+
+    tid = kb.create_task(conn, title="implement the thing", assignee="dev", idempotency_key="planted-key")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    assert kb.request_review(conn, tid, summary="ready", reviewer="orchestrator",
+                             expected_run_id=kb._current_run_id(conn, tid)) is True
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    assert kb.block_task(conn, tid, reason="reviewer needs the staging URL",
+                         expected_run_id=kb._current_run_id(conn, tid)) is True
+    cards_before = conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0]
+
+    with pytest.raises(kb.ReviewApprovalError):
+        ks.create_swarm(conn, goal="g", workers=[ks.SwarmWorkerSpec(profile="dev", title="w", body="b")],
+                        verifier_assignee="dev", synthesizer_assignee="dev", idempotency_key="planted-key")
+    assert _status(conn, tid) == "blocked"
+    assert conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == cards_before, "the swarm rolled back"
+
+    args = argparse.Namespace(kanban_action="swarm", goal="g", worker=["dev:w"], verifier="dev",
+                              synthesizer="dev", tenant=None, created_by=None, priority=0,
+                              idempotency_key="planted-key", json=False)
+    assert kc._cmd_swarm(args) != 0
+    err = capsys.readouterr().err
+    assert "in review" in err and "Nothing changed" in err and "force" not in err.lower(), err
+    assert _status(conn, tid) == "blocked"
+
+
+def test_swarm_idempotency_still_reuses_its_own_root(conn):
+    from hermes_cli import kanban_swarm as ks
+
+    kwargs = dict(goal="g", workers=[ks.SwarmWorkerSpec(profile="dev", title="w", body="b")],
+                  verifier_assignee="dev", synthesizer_assignee="dev", idempotency_key="swarm-key")
+    first = ks.create_swarm(conn, **kwargs)
+    again = ks.create_swarm(conn, **kwargs)
+    assert again.root_id == first.root_id and again.worker_ids == first.worker_ids
+    assert _status(conn, first.root_id) == "done"

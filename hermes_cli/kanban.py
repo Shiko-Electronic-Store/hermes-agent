@@ -401,12 +401,18 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
     if not workers:
         return _err("kanban swarm: at least one --worker is required", 2)
     with kbc.connect_closing() as conn:
-        created = ks.create_swarm(
-            conn, goal=args.goal, workers=workers, verifier_assignee=args.verifier,
-            synthesizer_assignee=args.synthesizer, tenant=args.tenant,
-            created_by=args.created_by or _profile_author(), priority=args.priority,
-            idempotency_key=getattr(args, "idempotency_key", None),
-        )
+        try:
+            created = ks.create_swarm(
+                conn, goal=args.goal, workers=workers, verifier_assignee=args.verifier,
+                synthesizer_assignee=args.synthesizer, tenant=args.tenant,
+                created_by=args.created_by or _profile_author(), priority=args.priority,
+                idempotency_key=getattr(args, "idempotency_key", None),
+            )
+        except kb.ReviewApprovalError as exc:
+            # The idempotency key resolved to an existing card whose review is pending; a swarm
+            # root is completed on creation, which would approve that card unreviewed.
+            return _err(f"kanban swarm: the idempotency key belongs to {exc.task_id}, which is in "
+                        f"review. Nothing changed; its review run or a human operator decides it.")
     if getattr(args, "json", False):
         _print_json(created.as_dict())
     else:
@@ -936,6 +942,15 @@ _AGENT_SHELL_REFUSAL = (
     "card's state instead.")
 
 
+def _live_claim_refusal(verb: str, tid: str, agent_shell: bool) -> str:
+    """``block`` / ``schedule`` / ``request-changes`` on a card a live worker is running, without
+    the run id or ``--force``. Operator hints only for a person (see ``_cmd_complete``)."""
+    return f"cannot {verb} {tid}: a live worker is running it. " + (
+        "Nothing changed; the worker that owns the run decides what happens to it." if agent_shell else
+        f"Wait for the worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
+        f"--force to close its run anyway.")
+
+
 def _cmd_complete(args: argparse.Namespace) -> int:
     """Mark one or more tasks done. Supports a single id or a list."""
     ids, rc = _require_ids(args)
@@ -1041,12 +1056,35 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
     return run
 
 
+def _fenced_bulk(conn, verb: str, force: bool, agent_shell: bool, op):
+    """``(op, fail_msg)`` for a bulk verb that closes a run: the live-claim fence is checked
+    BEFORE ``op`` (which records the reason comment first), so a refused verb changes nothing."""
+    fail_msg: dict[str, str] = {}
+
+    def run(tid):
+        fail_msg[tid] = f"cannot {verb} {tid}"
+        if not force and _worker_run_id_for(tid) is None and kb.claim_is_live(conn, tid):
+            fail_msg[tid] = _live_claim_refusal(verb, tid, agent_shell)
+            return False
+        try:
+            return op(tid)
+        except kb.LiveClaimError:  # the worker went live between the check and the write
+            fail_msg[tid] = _live_claim_refusal(verb, tid, agent_shell)
+            return False
+
+    return run, lambda tid: fail_msg.get(tid, f"cannot {verb} {tid}")
+
+
 def _cmd_block(args: argparse.Namespace) -> int:
     reason = _joined_words(args.reason)
     kind = getattr(args, "kind", None)
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
+    force = bool(getattr(args, "force", False))
+    agent_shell = _agent_session_shell()
+    if force and agent_shell:
+        return _err(f"kanban: block --force {_AGENT_SHELL_REFUSAL}")
     with kbc.connect_closing() as conn:
         def ok_msg(tid):
             # Report where it landed: dependency blocks -> todo, tripped unblock-loop breaker -> triage.
@@ -1063,9 +1101,10 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}"
 
-        op = _commented(conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, ok_msg, lambda tid: f"cannot block {tid}")
+        op, fail_msg = _fenced_bulk(conn, "block", force, agent_shell, _commented(
+            conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
+                conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid), force=force)))
+        return _bulk_apply(ids, op, ok_msg, fail_msg)
 
 
 def _cmd_schedule(args: argparse.Namespace) -> int:
@@ -1073,10 +1112,15 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     author = _profile_author()
     ids = _bulk_ids(args)
     suffix = f": {reason}" if reason else ""
+    force = bool(getattr(args, "force", False))
+    agent_shell = _agent_session_shell()
+    if force and agent_shell:
+        return _err(f"kanban: schedule --force {_AGENT_SHELL_REFUSAL}")
     with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid)))
-        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", lambda tid: f"cannot schedule {tid}")
+        op, fail_msg = _fenced_bulk(conn, "schedule", force, agent_shell, _commented(
+            conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
+                conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force)))
+        return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", fail_msg)
 
 
 def _cmd_unblock(args: argparse.Namespace) -> int:
@@ -1100,6 +1144,9 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
     metadata, rc = _parse_metadata_flag(getattr(args, "metadata", None))
     if rc:
         return rc
+    agent_shell = _agent_session_shell()
+    if bool(getattr(args, "force", False)) and agent_shell:
+        return _err(f"kanban: request-review --force {_AGENT_SHELL_REFUSAL}")
     with kbc.connect_closing() as conn:
         gate_err = _goal_gate_error(
             conn, tid, summary or "", "review handoff",
@@ -1110,6 +1157,8 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
         ok, reason = kb.request_review(
             conn, tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
             expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)), with_reason=True)
+        if not ok and reason == kb.LIVE_CLAIM_HANDOFF_REASON:
+            return _err(_live_claim_refusal("request review for", tid, agent_shell))
         if not ok:
             return _err(f"cannot request review for {tid}: {reason or 'not running/ready?'}")
         persisted_run = kb.latest_run(conn, tid)
@@ -1121,8 +1170,23 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
 def _cmd_request_changes(args: argparse.Namespace) -> int:
     tid = args.task_id
     reason = " ".join(args.reason).strip()
+    force = bool(getattr(args, "force", False))
+    agent_shell = _agent_session_shell()
+    if force and agent_shell:
+        return _err(f"kanban: request-changes --force {_AGENT_SHELL_REFUSAL}")
     with kbc.connect_closing() as conn:
-        ok, detail = kb.request_changes(conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid))
+        try:
+            ok, detail = kb.request_changes(
+                conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force)
+        except kb.LiveClaimError:
+            return _err(_live_claim_refusal("request changes for", tid, agent_shell))
+        except kb.ReviewApprovalError:
+            # The verdict is the review run's: from ``ready`` the card completes with no review.
+            return _err(f"cannot request changes for {tid}: it is in review. " + (
+                "Nothing changed; its review run or a human operator decides it." if agent_shell else
+                f"Its review run requests changes itself; `hermes kanban reclaim {tid}` then "
+                f"`hermes kanban reopen-review {tid}` sends it back to the implementer, or re-run "
+                f"with --force to do that in one step (operator override, no review verdict)."))
         if not ok:
             return _err(f"cannot request changes for {tid}: {detail or 'invalid review state'}")
         print(f"Requested changes for {tid}" + (f"; routed to {detail}" if detail else ""))
@@ -1162,9 +1226,16 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     dry_run = bool(args.dry_run)
 
     results: list[dict[str, object]] = []
+    landed: dict[str, str] = {}
     with kbc.connect_closing() as conn:
         for tid in ids:
+            # A card that left a review run without a verdict resumes in ``review``.
+            landing = kb._resume_status_from_events(conn, tid) if dry_run else None
             ok, err = kb.promote_task(conn, tid, actor=author, reason=reason, dry_run=dry_run)
+            if ok and not dry_run:
+                landed[tid] = getattr(kb.get_task(conn, tid), "status", None) or "ready"
+            elif ok:
+                landed[tid] = landing or "ready"
             results.append({"task_id": tid, "promoted": ok, "dry_run": dry_run,
                             "reason": reason, "error": err})
 
@@ -1179,7 +1250,7 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     suffix = f": {reason}" if reason else ""
     for r in results:
         if r["promoted"]:
-            print(f"{label} {r['task_id']} -> ready{tag}{suffix}")
+            print(f"{label} {r['task_id']} -> {landed.get(str(r['task_id']), 'ready')}{tag}{suffix}")
         else:
             print(f"cannot promote {r['task_id']}: {r['error']}", file=sys.stderr)
     return 0 if not failed else 1

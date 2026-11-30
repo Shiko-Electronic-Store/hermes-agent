@@ -969,12 +969,12 @@ hermes kanban comment <id> "<text>" [--author NAME]
 
 # Bulk verbs — accept multiple ids:
 hermes kanban complete <id>... [--result "..."] [--force]
-hermes kanban block <id> "<reason>" [--ids <id>...]
+hermes kanban block <id> "<reason>" [--ids <id>...] [--force]
 hermes kanban unblock <id>...
 hermes kanban archive <id>...
 
 hermes kanban request-review <id> [--summary "..."] [--metadata JSON] [--reviewer PROFILE]
-hermes kanban request-changes <id> "<required changes>"               # active reviewer -> implementer
+hermes kanban request-changes <id> "<required changes>" [--force]     # active reviewer -> implementer
 hermes kanban reopen-review  <id>... [--reason "..."]                 # changes requested: 'review' -> ready/todo
 
 hermes kanban tail <id>                                # follow a single task's event stream
@@ -1430,6 +1430,8 @@ Runs are exposed on the dashboard (Run History section in the drawer, one colour
 **Live-claim guard on complete.** A `running` task whose worker holds a live claim is only completed by that worker (`kanban_complete` from inside the run) or by an explicit operator override: `hermes kanban complete <id> --force` and the dashboard's "mark done" action. A claim-less `hermes kanban complete <id>` or an orchestrator session's `kanban_complete` is refused, so a second session can no longer close a live worker's run underneath it (the CLI points a person at `--force` / `hermes kanban reclaim`; the tool refusal names no override). Completing `ready` or `blocked` cards without a claim is unchanged.
 
 **Review guard on complete.** A card with a review pending — parked in `review`, `running` under its review run, or `blocked` by a reviewer that gave no verdict — is approved only by that review run (`kanban_complete` from inside it) or by an explicit operator override: `hermes kanban complete <id> --force`, `/kanban complete <id> --force`, and the dashboard's "mark done" action. Any other session's `kanban_complete`, including the session that created the card and was notified of the handoff, is refused and changes nothing; the handoff notification it receives is information only. `complete --force` and `reopen-review` are operator overrides and are refused from an agent session's shell (best effort, not a security boundary). On a human-only review board (`kanban.review_dispatch: false`) approve with `--force` or from the dashboard.
+
+**The same guards on block, schedule and request-changes.** `kanban_block` / `kanban_schedule` (and the CLI verbs) on a `running` task under a live claim need the run itself or an operator override (`--force`, the dashboard): another session cannot close a worker's run from under it. `kanban_request_changes` is the review run's verdict and is refused for any other session, live reviewer or not. Parking never changes the phase: a card that was in its review phase when it was blocked, scheduled or made to wait for a parent returns to `review` on `unblock` / `promote`, not to `ready`. `--force` on these verbs is refused from an agent session's shell, like `complete --force`.
 
 **Reclaimed runs from status changes.** If you drag a running task off `running` in the dashboard (back to `ready`, or straight to `todo`), or archive a task that was still running, the in-flight run closes with `outcome='reclaimed'` rather than being orphaned. The `task_runs` row is always in a terminal state when `tasks.current_run_id` is `NULL`, and vice versa — that invariant holds across CLI, dashboard, dispatcher, and notifier.
 

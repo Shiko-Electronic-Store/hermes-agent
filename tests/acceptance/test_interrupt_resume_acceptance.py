@@ -382,6 +382,7 @@ def test_s2_operator_pause_survives_worker_restart_and_model_switch(
         tid,
         reason="OPERATOR PAUSE: hold for Owner decision",
         kind="needs_input",
+        force=True,  # the operator's override of worker-a's live claim (CLI --force, dashboard)
     )
     task = kb.get_task(h.conn, tid)
     alive_after_pause = h.procs[pid_a].poll() is None

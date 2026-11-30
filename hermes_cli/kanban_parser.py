@@ -323,11 +323,17 @@ _SPECS = [
                   "blocked for a human; 'transient' marks a maybe-flaky failure. "
                   "Repeated same-kind re-blocks after unblock route the task to "
                   "triage to break unblock loops. Omit for a generic block."),
+        _arg("--force", action="store_true",
+             help="Operator override: block a running, claimed task even without owning its "
+                  "run (closes the worker's run). Refused from an agent session's shell."),
     ], help="Mark one or more tasks blocked"),
     _cmd("schedule", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason/timing note (also appended as a comment)"),
         _bulk_ids("schedule"),
+        _arg("--force", action="store_true",
+             help="Operator override: park a running, claimed task even without owning its "
+                  "run (closes the worker's run). Refused from an agent session's shell."),
     ], help="Park one or more tasks in Scheduled (waiting on time, not human input)"),
     _cmd("unblock", [
         _reason("Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons."),
@@ -340,10 +346,15 @@ _SPECS = [
         _arg("--metadata", help="JSON object with structured reviewer handoff facts."),
         _arg("--force", action="store_true",
              help="Override the live-claim guard: move a running, claimed "
-                  "task to review even without owning its run (clears the worker's claim)."),
+                  "task to review even without owning its run (clears the worker's claim). "
+                  "Refused from an agent session's shell."),
     ], help="Move a task to 'review' (implementation done, awaiting review) — NOT a block"),
-    _cmd("request-changes", [_TASK_ID, _arg("reason", nargs="+", help="Concrete changes required before re-review")],
-         help="Reviewer verdict: return the active review run to its implementer"),
+    _cmd("request-changes", [
+        _TASK_ID, _arg("reason", nargs="+", help="Concrete changes required before re-review"),
+        _arg("--force", action="store_true",
+             help="Operator override: send the card back without being its review run (closes "
+                  "the reviewer's run). Refused from an agent session's shell."),
+    ], help="Reviewer verdict: return the active review run to its implementer"),
     _cmd("reopen-review", [
         _TASK_IDS,
         _reason("Optional reason/note — recorded as a comment before reopening. Quote multi-word reasons."),
