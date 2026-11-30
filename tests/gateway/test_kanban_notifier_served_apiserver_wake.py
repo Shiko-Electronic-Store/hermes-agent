@@ -31,6 +31,9 @@ from hermes_constants import get_hermes_home
 from persistence_assembly import open_persistence, profile_scope
 from tests.fixtures.storage_seed import seed_messages, seed_session
 
+# The API server adapter is aiohttp-backed; a core-only test environment (the Forgejo runner) has none.
+pytest.importorskip("aiohttp")
+
 SESSION = "20260918_033413_0665eb"      # the originating (Relay/web-UI) session id
 WORKER_SESSION = "20260918_034333_945a5a"  # the dispatcher-spawned worker's own session
 

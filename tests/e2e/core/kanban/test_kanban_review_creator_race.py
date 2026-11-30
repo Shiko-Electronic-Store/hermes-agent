@@ -50,6 +50,8 @@ pytestmark = [
 REVIEW_SKILL = "sdlc-review"
 REVIEW_MARK = "E2E_REVIEW_LANE_SKILL_8c41e7"
 CREATOR_MARK = "E2E_CREATOR_WAKE_TURN_2b9d30"
+# A worker start takes seconds alone and over 90s beside 32 parallel test files on the CI runner.
+WORKER_TIMEOUT = 150.0
 MAX_TICKS = 2  # the handoff tick, then the review tick: a healthy card is done after the second
 # The creator session is an orchestrator profile: it has the board tools and a terminal, and no
 # HERMES_KANBAN_TASK. ``dispatch_in_gateway: false`` keeps the explicit ticks the only dispatcher.
@@ -133,7 +135,7 @@ def _tick(board: Board, tid: str, ticks: list[dict]) -> dict:
     spawned = [s["task_id"] for s in res.get("spawned", [])]
     if tid in spawned:
         pid = board.events(tid, "spawned")[-1]["payload"]["pid"]
-        board.wait_worker_exit(tid, int(pid))
+        board.wait_worker_exit(tid, int(pid), timeout=WORKER_TIMEOUT)
     task = board.task(tid)
     ticks.append({"tick": len(ticks) + 1, "spawned": spawned.count(tid), "status": task["status"]})
     return task

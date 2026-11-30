@@ -44,6 +44,9 @@ async def drain(adapter):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("raft", [False, True])
 async def test_push_receipt_requires_real_admission_without_displacing_user(raft, monkeypatch):
+    if raft:
+        # The raft route's adapter is aiohttp-backed; a core-only test environment has none.
+        pytest.importorskip("aiohttp")
     runner, adapter, source, key = setup_route(raft)
     if raft:
         monkeypatch.setattr(adapter, "_spawn_bridge", lambda port: None)
