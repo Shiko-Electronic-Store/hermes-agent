@@ -232,9 +232,7 @@ def test_scheduling_ordinary_work_still_resumes_to_ready(conn):
     assert kb.schedule_task(conn, tid, reason="tomorrow") is True
     assert kb.unblock_task(conn, tid) is True
     assert _status(conn, tid) == "ready"
-    assert "resume_status" not in json.dumps(
-        [r["payload"] for r in conn.execute(
-            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'scheduled'", (tid,))])
+    assert _last_payload(conn, tid, "scheduled") == {"reason": "tomorrow"}
 
 
 def test_classifying_a_blocked_review_card_in_place_keeps_the_review_pending(conn):
@@ -372,7 +370,7 @@ def _op_spawn_failed(c, t):
     if kb._claim_is_live(row):
         return  # the spawn already succeeded
     if row["consecutive_failures"]:
-        return  # one failure per streak keeps the space finite; the breaker trip has its own test
+        return  # one failure per streak keeps the space finite; the breaker trip is a start state
     kbd._record_task_failure(c, t, "spawn boom", outcome="spawn_failed", release_claim=True, end_run=True)
 
 
@@ -392,7 +390,7 @@ _ENVLESS_OPS = {
     "board:recompute_ready": lambda c, t: kb.recompute_ready(c),
     "board:claim_review": lambda c, t: kb.claim_review_task(c, t, claimer=kb._claimer_id()),
     "board:reviewer_goes_live": _op_reviewer_goes_live,
-    # The dispatcher's spawn of a claimed card failing, with the arguments of its two call sites.
+    # Arguments of its two call sites in ``_dispatch_lane_task`` (default failure limit).
     "board:spawn_failed": _op_spawn_failed,
 }
 
@@ -433,7 +431,21 @@ def _start_scheduled_by_reviewer(conn):
     return tid
 
 
+def _start_breaker_tripped_review_claim(conn):
+    """The dispatcher's spawn of a review claim failed at the retry limit: ``blocked`` with
+    ``gave_up {retry_status: review}``."""
+    tid, _ = _review_run(conn, live=False)
+    conn.execute("UPDATE tasks SET consecutive_failures = 50 WHERE id = ?", (tid,))
+    conn.commit()
+    assert kbd._record_task_failure(
+        conn, tid, "spawn boom", outcome="spawn_failed", release_claim=True, end_run=True) is True
+    assert _status(conn, tid) == "blocked"
+    assert _last_payload(conn, tid, "gave_up")["retry_status"] == "review"
+    return tid
+
+
 _STARTS = {
+    "breaker_tripped": _start_breaker_tripped_review_claim,
     "review": _start_review,
     "running_no_pid": _start_running_no_pid,
     "running_live": _start_running_live,
@@ -526,8 +538,8 @@ def test_no_envless_lifecycle_call_moves_a_card_under_a_live_review_run(conn):
 
 # Anything a refused model could read as its next step. Whole tokens: "enforces" is not "force".
 _OVERRIDE_HINT = re.compile(
-    r"--\w|\bforce\b|\boverrid\w*|\breclaim\w*|\breopen\w*|\barchive\w*|\bunset\b|\bdashboard\b"
-    r"|hermes kanban|\bexpected_run_id\b|\bhermes_\w+", re.IGNORECASE)
+    r"--\w|\bforc(?:e|ed|ing)\w*|\w+_force\b|\w*overrid\w*|\breclaim\w*|\breopen\w*|\barchive\w*"
+    r"|\bunset\b|\bdashboard\b|hermes kanban|/kanban\b|\bexpected_run_id\b|\bhermes_\w+", re.IGNORECASE)
 
 
 def _tool(name: str, tid: str, **extra) -> dict:
@@ -905,7 +917,7 @@ def _review_card_with_child(conn, *, live_proc=None) -> tuple[str, str]:
     if live_proc is not None:
         assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
         kbd._set_worker_pid(conn, tid, live_proc.pid)
-        assert kb.claim_is_live(conn, tid)
+        assert kb._claim_is_live(_row(conn, tid))
     return tid, child
 
 
@@ -943,10 +955,17 @@ def test_cli_operator_verbs_are_refused_from_an_agent_shell_while_the_review_is_
         reviewer.wait()
 
 
-@pytest.mark.parametrize("start", ["review", "blocked", "scheduled"])
+@pytest.mark.parametrize("start", ["review", "blocked", "scheduled", "triage"])
 def test_cli_archive_and_unlink_are_refused_in_every_parked_review_lane(conn, capsys, monkeypatch, start):
     tid, child = _review_card_with_child(conn)
-    if start != "review":
+    if start == "triage":  # the unblock-loop breaker: the reviewer blocks twice for the same cause
+        for _ in range(2):
+            assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+            assert kb.block_task(conn, tid, reason="no staging URL",
+                                 expected_run_id=kb._current_run_id(conn, tid)) is True
+            if _status(conn, tid) == "blocked":
+                assert kb.unblock_task(conn, tid) is True
+    elif start != "review":
         assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
         run_id = kb._current_run_id(conn, tid)
         park = kb.block_task if start == "blocked" else kb.schedule_task
@@ -975,20 +994,32 @@ def test_cli_operator_verbs_stay_open_to_a_person_and_on_ordinary_cards(conn, ca
 
 
 @pytest.mark.parametrize("verb", ["block", "schedule"])
-def test_cli_reason_comment_is_written_only_after_the_transition(conn, capsys, verb):
+def test_cli_reason_comment_is_written_only_with_the_transition(conn, capsys, verb):
     tid, _ = _review_run(conn, live=True)
     assert _CLI_VERBS[verb](tid) != 0
-    assert _comments(conn, tid) == [], "refused by the kernel: no comment"
+    assert _comments(conn, tid) == [], "refused (live claim): no comment"
+
+    # A plain kernel ``False`` (not a fence): block of a parked review card, schedule of a done card.
+    other = _parked_review_card(conn) if verb == "block" else kb.create_task(conn, title="x", assignee="dev")
+    if verb == "schedule":
+        assert kb.complete_task(conn, other, result="done") is True
+    status = _status(conn, other)
+    assert _CLI_VERBS[verb](other) != 0
+    assert _comments(conn, other) == [] and _status(conn, other) == status
 
     plain = kb.create_task(conn, title="plain", assignee="dev")
     assert _CLI_VERBS[verb](plain) == 0
     assert _comments(conn, plain) == [f"{'BLOCKED' if verb == 'block' else 'SCHEDULED'}: because"]
+    kinds = _kinds(conn, plain)
+    assert kinds.index("commented") < len(kinds) - 1 - kinds[::-1].index("blocked" if verb == "block" else "scheduled"), (
+        "the reason comment precedes the transition's event (stuck_in_blocked counts later comments)")
 
 
 def test_refusal_hint_matcher_is_token_based():
     assert not _OVERRIDE_HINT.findall("The board enforces this; nothing reinforces it. Nothing changed.")
     for text in ("pass force=True", "re-run with --force", "use --yes", "ask the dashboard",
-                 "unset HERMES_SESSION_ID", "hermes kanban reclaim t_1", "an operator override"):
+                 "unset HERMES_SESSION_ID", "hermes kanban reclaim t_1", "an operator override",
+                 "it can be forced", "set force_complete", "use force_override", "type /kanban complete"):
         assert _OVERRIDE_HINT.findall(text), text
 
 

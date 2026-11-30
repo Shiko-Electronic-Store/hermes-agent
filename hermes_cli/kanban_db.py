@@ -2684,12 +2684,12 @@ def in_review_phase(conn: sqlite3.Connection, task_id: str) -> bool:
     """True while the card's review is undecided in ANY lane: :func:`_review_is_pending`
     (``review`` / ``running`` under a review run / ``blocked`` out of one) plus the
     lanes a review-phase card can be parked in (``todo`` behind a parent,
-    ``scheduled``). Read-only; False for an unknown id. For callers that gate
+    ``scheduled``, ``triage`` after the unblock-loop breaker). Read-only; False for an unknown id. For callers that gate
     operator verbs which end the review or release the card's children."""
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if row is None:
         return False
-    if row["status"] in ("todo", "scheduled"):
+    if row["status"] in ("todo", "scheduled", "triage"):
         return _resume_status_from_events(conn, task_id) == "review"
     return _review_is_pending(conn, task_id, row["status"])
 
@@ -2727,16 +2727,6 @@ LIVE_CLAIM_HANDOFF_REASON = (
     "(worker ownership) or force=True (explicit operator "
     "override) instead of clearing the live run's claim"
 )
-
-
-def claim_is_live(conn: sqlite3.Connection, task_id: str) -> bool:
-    """Read-only :func:`_claim_is_live` for a task id (False for an unknown id): lets a
-    caller with side effects of its own (the CLI's reason comment) check the fence first."""
-    trow = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
-        (task_id,),
-    ).fetchone()
-    return trow is not None and _claim_is_live(trow)
 
 
 def _claim_is_live(trow) -> bool:
@@ -3252,6 +3242,7 @@ def edit_task(
 def block_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     kind: Optional[str] = None, expected_run_id: Optional[int] = None, force: bool = False,
+    comment: Optional[tuple[str, str]] = None,
 ) -> bool:
     """``running``/``ready`` -> ``blocked`` (or ``todo`` / ``triage``, see
     :func:`_route_block`). ``kind='dependency'`` with no incomplete parent is
@@ -3273,6 +3264,11 @@ def block_task(
     :func:`complete_task` applies: a session that does not own the run must not
     close it underneath the worker. A review run's phase survives the block
     (``source_status`` on the event), including the in-place classification.
+
+    ``comment=(author, body)`` is recorded in the same transaction, before the
+    block event, only when the transition happens (the CLI's reason comment: a
+    refused call leaves nothing behind, and the comment never post-dates the
+    block it explains, which ``stuck_in_blocked`` relies on).
     """
     if kind is not None and kind not in VALID_BLOCK_KINDS:
         raise ValueError(f"block kind must be one of {sorted(VALID_BLOCK_KINDS)} or None")
@@ -3307,6 +3303,8 @@ def block_task(
             # ``_resume_status_from_events`` reads: carry the phase forward, or a
             # card blocked out of its review run would stop being review-pending.
             resume_status = _resume_status_from_events(conn, task_id)
+            if comment:
+                add_comment(conn, task_id, *comment)
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
                 **({"resume_status": resume_status} if resume_status != "ready" else {}),
@@ -3345,6 +3343,8 @@ def block_task(
             params = (*params, int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
+        if comment:
+            add_comment(conn, task_id, *comment)
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="blocked", status="blocked", summary=reason, synthesize=bool(reason),
         )
@@ -4024,6 +4024,7 @@ def delete_task(conn: sqlite3.Connection, task_id: str) -> bool:
 def schedule_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None,
     expected_run_id: Optional[int] = None, force: bool = False,
+    comment: Optional[tuple[str, str]] = None,
 ) -> bool:
     """Park in ``scheduled`` (waiting on time, not a human; not dispatchable)
     until ``unblock_task`` re-gates it.
@@ -4033,7 +4034,9 @@ def schedule_task(
     otherwise :class:`LiveClaimError`, the fence :func:`complete_task` applies.
     Parking never changes the phase: a card in its review phase (a review run,
     or ``blocked``/``todo`` out of one) records ``resume_status`` on the
-    ``scheduled`` event and ``unblock_task`` returns it to ``review``."""
+    ``scheduled`` event and ``unblock_task`` returns it to ``review``. Ordinary
+    work keeps the plain ``{"reason": ...}`` payload. ``comment`` as in
+    :func:`block_task`."""
     with write_txn(conn):
         trow = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
@@ -4065,6 +4068,8 @@ def schedule_task(
             params.append(int(expected_run_id))
         if conn.execute(sql, params).rowcount != 1:
             return False
+        if comment:
+            add_comment(conn, task_id, *comment)
         run_id = _end_or_synthesize_run(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )

@@ -1083,28 +1083,26 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
     return run
 
 
-def _fenced_bulk(conn, verb: str, agent_shell: bool, op, comment=None):
-    """``(op, fail_msg)`` for a bulk verb that closes a run. The kernel's live-claim refusal
-    becomes the verb's failure line, and ``comment(tid)`` (the reason comment) is written only
-    AFTER the transition happened, so a refused verb changes nothing."""
+def _fenced_bulk(verb: str, agent_shell: bool, op):
+    """``(op, fail_msg)`` for a bulk verb that closes a run: the kernel's live-claim refusal
+    becomes the verb's failure line. The reason comment travels into the kernel call
+    (``comment=``), which records it in the transition's own transaction, so a refused verb
+    changes nothing."""
     fail_msg: dict[str, str] = {}
 
     def run(tid):
         try:
-            ok = op(tid)
+            return op(tid)
         except kb.LiveClaimError:
             fail_msg[tid] = _live_claim_refusal(verb, tid, agent_shell)
             return False
-        if ok and comment is not None:
-            comment(tid)
-        return ok
 
     return run, lambda tid: fail_msg.get(tid, f"cannot {verb} {tid}")
 
 
-def _reason_comment(conn, reason: Optional[str], author, prefix: str):
-    """``comment(tid)`` for :func:`_fenced_bulk`: ``PREFIX: reason``, or None without a reason."""
-    return (lambda tid: kb.add_comment(conn, tid, author, f"{prefix}: {reason}")) if reason else None
+def _reason_comment(reason: Optional[str], author, prefix: str):
+    """``comment=`` for ``block_task`` / ``schedule_task``: ``(author, "PREFIX: reason")`` or None."""
+    return (author, f"{prefix}: {reason}") if reason else None
 
 
 def _cmd_block(args: argparse.Namespace) -> int:
@@ -1133,10 +1131,10 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}"
 
-        op, fail_msg = _fenced_bulk(
-            conn, "block", agent_shell, lambda tid: kb.block_task(
-                conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid), force=force),
-            _reason_comment(conn, reason, author, "BLOCKED"))
+        comment = _reason_comment(reason, author, "BLOCKED")
+        op, fail_msg = _fenced_bulk("block", agent_shell, lambda tid: kb.block_task(
+            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid), force=force,
+            comment=comment))
         return _bulk_apply(ids, op, ok_msg, fail_msg)
 
 
@@ -1150,10 +1148,10 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     if force and agent_shell:
         return _err(f"kanban: schedule --force {_AGENT_SHELL_REFUSAL}")
     with kbc.connect_closing() as conn:
-        op, fail_msg = _fenced_bulk(
-            conn, "schedule", agent_shell, lambda tid: kb.schedule_task(
-                conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force),
-            _reason_comment(conn, reason, author, "SCHEDULED"))
+        comment = _reason_comment(reason, author, "SCHEDULED")
+        op, fail_msg = _fenced_bulk("schedule", agent_shell, lambda tid: kb.schedule_task(
+            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force,
+            comment=comment))
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", fail_msg)
 
 
