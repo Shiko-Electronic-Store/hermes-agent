@@ -431,17 +431,19 @@ def _signature(conn, tid: str):
             kb._has_sticky_block(conn, tid), parents, len(kb.unsatisfied_parents(conn, tid)))
 
 
-@pytest.mark.parametrize("start", sorted(_STARTS))
-def test_no_envless_call_sequence_takes_a_review_card_to_ready_or_done(conn, start):
-    """Breadth-first over every reachable board state (deduplicated), any depth."""
-    tid = _STARTS[start](conn)
-    conn.execute("PRAGMA synchronous = OFF")  # thousands of restores; durability is not under test
-    frontier = [((), _snapshot(conn))]
-    seen = {_signature(conn, tid)}
-    statuses = set()
+def _search(conn, starts: list[str]) -> tuple[int, set[str]]:
+    """Breadth-first over every board state reachable from ``starts`` (deduplicated across them:
+    the lanes converge on one state space, so searching it once per start only costs time)."""
+    frontier = []
+    seen = set()
+    for start in starts:
+        tid = _STARTS[start](conn)
+        seen.add(_signature(conn, tid))
+        frontier.append(((start,), tid, _snapshot(conn)))
+    statuses: set[str] = set()
     explored = 0
     while frontier:
-        path, snap = frontier.pop(0)
+        path, tid, snap = frontier.pop(0)
         for name, op in _ENVLESS_OPS.items():
             _restore(conn, snap)
             try:
@@ -458,21 +460,27 @@ def test_no_envless_call_sequence_takes_a_review_card_to_ready_or_done(conn, sta
             here = (*path, name)
             status = _status(conn, tid)
             statuses.add(status)
-            assert status not in ("ready", "done"), f"{start}: {' -> '.join(here)} left the card {status}"
+            assert status not in ("ready", "done"), f"{' -> '.join(here)} left the card {status}"
             reached = _snapshot(conn)
-            assert not _unowned_complete(conn, tid), (
-                f"{start}: {' -> '.join(here)} then an unowned complete approved the card")
+            assert not _unowned_complete(conn, tid), f"{' -> '.join(here)} then an unowned complete approved the card"
             assert _status(conn, tid) != "done", here
-            frontier.append((here, reached))
+            frontier.append((here, tid, reached))
         snap.close()
-    print(f"{start}: {explored} states reached, {len(seen)} distinct")
-    if start == "running_live":
-        assert explored == 0, "nothing such a session calls may move a card under a live review run"
-    else:
-        # About 300 states today. A floor well below that still fails if a refactor turns most
-        # verbs into silent refusals and the search stops proving anything.
-        assert explored >= 100, f"the search only reached {explored} states"
-        assert {"review", "running", "blocked", "scheduled", "todo", "triage"} <= statuses, statuses
+    return explored, statuses
+
+
+def test_no_envless_call_sequence_takes_a_review_card_to_ready_or_done(conn):
+    conn.execute("PRAGMA synchronous = OFF")  # thousands of restores; durability is not under test
+    explored, statuses = _search(conn, [s for s in sorted(_STARTS) if s != "running_live"])
+    # About 330 states today. A floor well below that still fails if a refactor turns most verbs
+    # into silent refusals and the search stops proving anything.
+    assert explored >= 100, f"the search only reached {explored} states"
+    assert {"review", "running", "blocked", "scheduled", "todo", "triage"} <= statuses, statuses
+
+
+def test_no_envless_call_moves_a_card_under_a_live_review_run(conn):
+    explored, _ = _search(conn, ["running_live"])
+    assert explored == 0, "nothing such a session calls may move a card under a live review run"
 
 
 # --- agent tools ---------------------------------------------------------------------------------
