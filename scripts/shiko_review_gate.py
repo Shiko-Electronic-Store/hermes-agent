@@ -110,6 +110,7 @@ class Config:
     model_timeout_s: int = 300
     max_output_tokens: int = 4000
     max_attempts: int = 3
+    owner_approver: str = ""  # owner-only account that signs off on PRs the gate withholds
 
     @staticmethod
     def load(path: str) -> "Config":
@@ -137,7 +138,8 @@ class Config:
                 min_confidence=float(raw.get("min_confidence", 0.8)),
                 model_timeout_s=int(raw.get("model_timeout_s", 300)),
                 max_output_tokens=int(raw.get("max_output_tokens", 4000)),
-                max_attempts=int(raw.get("max_attempts", 3)))
+                max_attempts=int(raw.get("max_attempts", 3)),
+                owner_approver=str(raw.get("owner_approver", "")))
         except (KeyError, TypeError, ValueError) as e:
             raise GateError(f"invalid config: {e!r}") from None
         for r in cfg.repos:
@@ -149,6 +151,9 @@ class Config:
                 raise GateError(f"{r.full_name}: reviewer_login must not be an allowed author or signer")
             if not r.base_branches:
                 raise GateError(f"{r.full_name}: base_branches must not be empty")
+        if cfg.owner_approver and (cfg.owner_approver == cfg.reviewer_login or any(
+                cfg.owner_approver in r.allowed_authors or cfg.owner_approver in r.allowed_signers for r in cfg.repos)):
+            raise GateError("owner_approver must be separate from the reviewer and from every allowed author/signer")
         if not 0.5 <= cfg.min_confidence <= 1.0:
             raise GateError("min_confidence must be within [0.5, 1.0]")
         if not 1 <= cfg.max_attempts <= 5:
@@ -569,6 +574,8 @@ def review_body(d: Decision, sha: str, cfg: Config, digest: str) -> str:
              "comment": "Automatic review withheld"}[d.action]
     defuse = lambda s: s.replace("<!--", "&lt;!--").replace("-->", "--&gt;")  # noqa: E731 - no forged markers
     detail = "\n".join(f"- {defuse(x)}" for x in d.details)
+    if d.action == "comment" and cfg.owner_approver:
+        detail += f"\n\nAutomatic approval is withheld; owner sign-off for this SHA comes from `{cfg.owner_approver}`."
     return (f"**{title}** for `{sha}`\n\n{defuse(d.reason)}\n\n{detail}\n\n"
             f"Gate v{GATE_VERSION}; model `{cfg.model}`; packet sha256 `{digest or 'n/a'}`. "
             "This approves only the exact head SHA above; any new push needs a new review.\n"

@@ -1,6 +1,7 @@
 {
   "forgejo_url": "https://git.zone4cards.com",
   "reviewer_login": "shiko-review-bot",
+  "owner_approver": "shiko-owner",
   "model_base_url": "https://REPLACE-WITH-OWNER-CHOSEN-ENDPOINT/v1",
   "model": "REPLACE-WITH-REVIEWER-MODEL",
   "min_confidence": 0.8,

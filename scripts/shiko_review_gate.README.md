@@ -67,7 +67,10 @@ If two runs overlap anyway, a run that finds more than one open claim for the SH
 - **"CI green" doesn't prove the tests ran.** A test or source module can exit early on import, or skip itself. Files that control the test runner are protected (see above). Spotting tests that quietly do nothing is left to the model. Making CI assert a minimum number of collected tests would close most of this gap.
 - **Accounts that can delete the reviewer's comments** (repo admins, and possibly writers) can remove the ambiguous-claim hold. At worst this allows extra retries after a transport error, never a second verdict. Keep agent accounts below admin.
 - **The agent fleet can act as `Shiko`.** As of 2026-11-30 the WSL build copy pushes and opens PRs as `Shiko`, the same account that authors most PRs. Anything that only checks "is it `Shiko`" therefore does not separate the owner from the agents. Keep the gate repo, its secrets and the branch protection settings out of reach of every credential the agents hold, including that one.
-- **There is no "Owner GO" path yet for protected-path PRs.** If only `shiko-review-bot` is on the approvals whitelist, a PR the gate withholds (for example one touching `.forgejo/`) cannot get a counted approval. Decide how the owner signs off on those before enabling protection: an owner-only account on the whitelist, or merging those PRs as an admin.
+- **Owner sign-off (decided 2026-11-30): a separate owner-only account approves the PRs the gate withholds.** This covers, for example, any PR touching `.forgejo/` or CI-control files.
+  - The account (suggested name `shiko-owner`) goes on the approvals whitelist next to `shiko-review-bot`. Set it as `owner_approver`, so every withheld COMMENT names it.
+  - Its password, tokens and SSH keys must never be stored on `shiko-hermes-ops`, in WSL, or anywhere else an agent runs. It must not be `Shiko`, which the agents already use.
+  - Its approvals are tied to the head SHA and dismissed on a new push, just like the bot's.
 - **The exact-SHA diff is the source of truth.** The compare API may also list files that were changed and later reverted. The gate only requires every reviewed path to appear there.
 
 ## Where it may run
@@ -97,13 +100,14 @@ jobs:
 ```
 
 ## Owner setup
+0. **Owner sign-off account.** Create `shiko-owner`, used only by the owner and only from the owner's own browser or device. Don't make it an org owner unless needed, and turn on 2FA.
 1. **Reviewer account.** Create the Forgejo user `shiko-review-bot`. It must not be a site admin or a member of `bots`. Give it read access plus permission to review on each gated repo. Create a token with repository read and issue/PR write scopes.
 2. **Gate repo and runner.** Create the owner-only gate repo and runner. Add the two secrets. Copy `shiko_review_gate.py` from a reviewed commit, and write a `gate.json` based on `shiko_review_gate.example.json`. Choose the reviewer model and endpoint there.
 3. **Commit signing.** Either set up commit signing for every allowed actor (signing keys registered on their Forgejo accounts), or set `require_signed_commits: false` and restrict pushes to PR branches to the allowed actors.
 4. **Trial run before any protection change.** Run `--dry-run --no-model --pr N` on a real open PR, then `--dry-run --pr N`. Check the logs against the live-API assumptions below. If any assumption fails, the gate never approves, and enabling protection would block every merge.
 5. **Branch protection** on each gated branch:
    - required approvals: 1
-   - approvals whitelist: `shiko-review-bot` only
+   - approvals whitelist: `shiko-review-bot` and the owner-only account (`shiko-owner`), nobody else
    - dismiss stale approvals: on
    - block on rejected reviews: on
    - required status check: the CI context
@@ -118,7 +122,8 @@ jobs:
 - `git fetch --depth=1 https://.../{repo}.git <sha>` with an `Authorization: token` header works for both the head and the merge base. The tests only exercise `file://`.
 
 ## Acceptance checks only the owner can run
-- [ ] An approval from `Shiko` or `shiko-storeops-bot` does not satisfy the protection rule.
+- [ ] An approval from `Shiko` or `shiko-storeops-bot` does not satisfy the protection rule. An approval from `shiko-owner` or `shiko-review-bot` does.
+- [ ] No credential for `shiko-owner` exists on `shiko-hermes-ops`, in WSL, or in any agent profile.
 - [ ] A gate approval is dismissed when a new commit is pushed, and when the PR is retargeted to another branch.
 - [ ] `shiko-review-bot` can't approve a PR it authored. The gate also refuses this.
 - [ ] Neither secret exists anywhere on `shiko-hermes-ops`, and neither is readable by any `bots` account.

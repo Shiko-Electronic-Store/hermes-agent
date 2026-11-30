@@ -712,6 +712,20 @@ def test_example_config_loads():
     assert cfg.repos[0].require_signed_commits is True
 
 
+@pytest.mark.parametrize("owner", ["shiko-review-bot", "Shiko"])
+def test_owner_approver_must_be_separate(tmp_path, owner):
+    with pytest.raises(gate.GateError):
+        gate.Config.load(_write(tmp_path, owner_approver=owner))
+
+
+def test_withheld_comment_points_to_owner_approver():
+    w = World()
+    w.views[SHA].entries.append(World.entry(".forgejo/workflows/ci.yml"))
+    go(w, cfg=config(owner_approver="shiko-owner"))
+    assert events(w) == ["COMMENT"] and "`shiko-owner`" in last_body(w)
+    assert gate._marks(last_body(w))[0]["sha"] == SHA
+
+
 def test_unreadable_config_exits_2(tmp_path):
     bad = tmp_path / "bad.json"
     bad.write_text("{not json")
