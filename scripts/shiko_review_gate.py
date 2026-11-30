@@ -64,6 +64,8 @@ BUILTIN_PROTECTED = (
     "scripts/shiko_review_gate*", "tests/ci/test_shiko_review_gate*",
     "**/conftest.py", "pytest.ini", "**/pytest.ini", "pyproject.toml", "setup.cfg", "setup.py", "tox.ini",
     "requirements*.txt", "**/requirements*.txt", "uv.lock", "scripts/run_tests*", "scripts/ci/**",
+    ".pytest.ini", "**/.pytest.ini", "**/sitecustomize.py", "**/usercustomize.py", "**/*.pth", "noxfile.py",
+    "makefile", "**/makefile", ".coveragerc", "**/.coveragerc",
     "**/.env", "**/.env.*", "**/*secret*", "**/*credential*", "**/*.pem", "**/*.key", "**/id_rsa*",
     "**/id_ed25519*", "codeowners", "**/codeowners",
 )
@@ -111,8 +113,11 @@ class Config:
 
     @staticmethod
     def load(path: str) -> "Config":
-        with open(path, encoding="utf-8") as f:
-            raw = json.load(f)
+        try:
+            with open(path, encoding="utf-8") as f:
+                raw = json.load(f)
+        except (OSError, ValueError) as e:
+            raise GateError(f"cannot read config: {type(e).__name__}") from None
         try:
             repos = []
             for r in raw["repos"]:
@@ -424,15 +429,16 @@ def ci_gate(pol: RepoPolicy, sha: str, status: dict, runs: list) -> Decision:
             return Decision("skip", f"CI context {ctx!r} not finished")
         if (s.get("status") or s.get("state")) != "success":
             return Decision("skip", f"CI context {ctx!r} not successful")
+        # Any writer can post a status, so these are skips (re-checked next run), never a final verdict on the SHA.
         creator = s.get("creator")
-        if creator and (creator.get("login") or creator.get("username")):
-            return Decision("comment", f"CI context {ctx!r} was posted by a user, not by Actions")
+        if isinstance(creator, dict) and (creator.get("login") or creator.get("username")):
+            return Decision("skip", f"CI context {ctx!r} was posted by a user, not by Actions")
         target = s.get("target_url") or ""
         m = RUN_URL_RE.search(target)
         if not m or f"/{pol.full_name}/actions/runs/{m.group(1)}" not in target:
-            return Decision("comment", f"CI context {ctx!r} does not point at an Actions run of this repo")
+            return Decision("skip", f"CI context {ctx!r} does not point at an Actions run of this repo")
         run = runs_by_num.get(m.group(1))
-        if (run is None or run.get("head_sha") != sha or run.get("status") != "success"
+        if (run is None or (run.get("head_sha") or run.get("commit_sha")) != sha or run.get("status") != "success"
                 or run.get("workflow_id") not in pol.ci_workflows or run.get("event") not in pol.ci_events):
             return Decision("skip", f"CI context {ctx!r}: no matching successful {pol.ci_workflows} run for this sha")
     return Decision("review", "ci ok")
@@ -466,8 +472,11 @@ def content_gate(pol: RepoPolicy, view: DiffView, api_files: list) -> Decision:
     paths = []
     for e in view.entries:
         paths.extend({e["path"], e["old_path"]})
-    if sorted({f.get("filename") for f in api_files}) != sorted({e["path"] for e in view.entries}):
-        return Decision("skip", "API file list and exact-SHA diff disagree")
+    # The exact-SHA git diff is the source of truth. The compare API may list files as strings or objects and may
+    # include files touched then reverted, so only require every reviewed path to be known to the API.
+    api_paths = {f if isinstance(f, str) else (f or {}).get("filename") for f in api_files}
+    if api_paths and not {e["path"] for e in view.entries} <= api_paths:
+        return Decision("skip", "exact-SHA diff has paths the compare API does not list")
     if any(_unsafe_name(p) for p in paths):
         return Decision("comment", "unsafe characters in a file name")
     if len(view.entries) > pol.max_files or len(view.patch.encode()) > pol.max_diff_bytes:
@@ -513,10 +522,22 @@ def decide_from_verdict(cfg: Config, v: dict) -> Decision:
 
 
 def _marks(text: str) -> list[dict]:
-    out = []
-    for m in re.finditer(re.escape(MARK) + r"(\w+)((?: \w+=[\w.-]+)*) -->", text or ""):
-        out.append({"kind": m.group(1), **dict(kv.split("=", 1) for kv in m.group(2).split())})
-    return out
+    """The gate writes exactly one marker, as the last line; only that one counts."""
+    m = re.search(re.escape(MARK) + r"(\w+)((?: \w+=[\w.-]+)*) -->\s*\Z", text or "")
+    if not m:
+        return []
+    return [{"kind": m.group(1), **dict(kv.split("=", 1) for kv in m.group(2).split())}]
+
+
+def _open_claims(cfg: Config, reviews: list, comments: list, sha: str) -> int:
+    mine = lambda x: (x.get("user") or {}).get("login") == cfg.reviewer_login  # noqa: E731
+    claims = sum(1 for c in filter(mine, comments) for mk in _marks(c.get("body")) if mk["kind"] == "claim"
+                 and mk.get("sha") == sha)
+    resolved = sum(1 for c in filter(mine, comments) for mk in _marks(c.get("body")) if mk["kind"] == "release"
+                   and mk.get("sha") == sha)
+    resolved += sum(1 for r in filter(mine, reviews) for mk in _marks(r.get("body")) if mk["kind"] == "review"
+                    and mk.get("sha") == sha and r.get("commit_id") == sha and mk.get("final") == "0")
+    return claims - resolved
 
 
 def ledger_state(cfg: Config, reviews: list, comments: list, sha: str) -> tuple[str, int]:
@@ -525,7 +546,7 @@ def ledger_state(cfg: Config, reviews: list, comments: list, sha: str) -> tuple[
     claims = resolved = 0
     for r in filter(mine, reviews):
         for mk in _marks(r.get("body") or ""):
-            if mk["kind"] == "review" and mk.get("sha") == sha:
+            if mk["kind"] == "review" and mk.get("sha") == sha and r.get("commit_id") == sha:
                 if mk.get("final") == "1":
                     return "reviewed", 0
                 resolved += 1
@@ -554,8 +575,9 @@ def log(event: str, **kw: Any) -> None:
 def review_body(d: Decision, sha: str, cfg: Config, digest: str) -> str:
     title = {"approve": "Automatic review: approved", "request_changes": "Automatic review: changes requested",
              "comment": "Automatic review withheld"}[d.action]
-    detail = "\n".join(f"- {x}" for x in d.details)
-    return (f"**{title}** for `{sha}`\n\n{d.reason}\n\n{detail}\n\n"
+    defuse = lambda s: s.replace("<!--", "&lt;!--").replace("-->", "--&gt;")  # noqa: E731 - no forged markers
+    detail = "\n".join(f"- {defuse(x)}" for x in d.details)
+    return (f"**{title}** for `{sha}`\n\n{defuse(d.reason)}\n\n{detail}\n\n"
             f"Gate v{GATE_VERSION}; model `{cfg.model}`; packet sha256 `{digest or 'n/a'}`. "
             "This approves only the exact head SHA above; any new push needs a new review.\n"
             f"{MARK}review sha={sha} action={d.action} final={int(d.final)} -->")
@@ -598,6 +620,11 @@ def process_pr(cfg: Config, pol: RepoPolicy, fj: Forgejo, n: int, *, dry_run: bo
                 fj.comment(repo, n, f"Automatic review started for `{sha}` (attempt {attempt}).\n"
                                     f"{MARK}claim sha={sha} attempt={attempt} -->")
                 claimed = True
+                # Overlapping runs: proceed only if ours is the single unresolved claim for this sha.
+                if ledger_state(cfg, fj.reviews(repo, n), fj.comments(repo, n), sha)[0] != "ambiguous" or \
+                        _open_claims(cfg, fj.reviews(repo, n), fj.comments(repo, n), sha) != 1:
+                    log("abort", repo=repo, pr=n, sha=sha, reason="concurrent claim for this sha")
+                    return Decision("skip", "concurrent claim")
             try:
                 d = decide_from_verdict(cfg, parse_verdict(model_review(cfg, api_key, nonce, packet, model_opener)))
             except TRANSIENT as e:
@@ -605,9 +632,12 @@ def process_pr(cfg: Config, pol: RepoPolicy, fj: Forgejo, n: int, *, dry_run: bo
             except Exception as e:  # noqa: BLE001 - any unusable reply is a final withhold, never an approval
                 d = Decision("comment", f"model review unusable ({type(e).__name__}); no approval")
         fresh = fj.pull(repo, n)
-        if ((fresh.get("head") or {}).get("sha") != sha or fresh.get("merge_base") != mbase
-                or (fresh.get("base") or {}).get("ref") != base_ref or fresh.get("state") != "open"
-                or fresh.get("draft") or WIP_RE.match(fresh.get("title") or "")):
+        same_head = (fresh.get("head") or {}).get("sha") == sha and fresh.get("state") == "open"
+        unchanged = same_head and fresh.get("merge_base") == mbase and (fresh.get("base") or {}).get("ref") == base_ref \
+            and not fresh.get("draft") and not WIP_RE.match(fresh.get("title") or "")
+        # A final non-approving verdict stands as long as the head is unchanged (no re-roll by toggling draft/WIP).
+        keep = same_head and d.final and d.action in ("request_changes", "comment")
+        if not unchanged and not keep:
             log("abort", repo=repo, pr=n, sha=sha, reason="pull request changed before posting")
             return Decision("skip", "changed before posting")
         if d.action == "approve":
@@ -685,6 +715,9 @@ def main(argv: Optional[list[str]] = None) -> int:
     except GateError as e:
         log("config-error", error=str(e))
         return 2
+    except Exception as e:  # noqa: BLE001 - type only; messages may carry URLs or payloads
+        log("error", error=type(e).__name__)
+        return 1
 
 
 if __name__ == "__main__":

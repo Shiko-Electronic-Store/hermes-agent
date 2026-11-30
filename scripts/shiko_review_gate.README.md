@@ -24,8 +24,7 @@ It needs only the Python standard library and the `git` CLI.
 | Gate | Result when it fails |
 |---|---|
 | PR is open, not draft, title not `WIP:`/`[WIP]`/`Draft:`, base branch gated, merge base known | silent skip |
-| CI verified as above (still pending, failed, or no matching run) | silent skip; it is re-evaluated on the next run |
-| A CI status was posted by a user, or doesn't point at an Actions run of this repo | final `COMMENT` |
+| CI verified as above (still pending, failed, posted by a user, not pointing at an Actions run of this repo, or no matching run) | silent skip; it is re-evaluated on the next run |
 | PR author is in `allowed_authors` and is not the reviewer | final `COMMENT` |
 | Every commit's author and committer email is in `allowed_commit_emails`. Unless `require_signed_commits` is false, every commit is also `verified` and signed by someone in `allowed_signers` | final `COMMENT` |
 | File names: no control characters, already NFKC-normalised, no absolute paths or `..` | final `COMMENT` |
@@ -60,6 +59,13 @@ The ledger is stored in Forgejo, and only markers written by `reviewer_login` co
 
 A claim that isn't matched by a non-final review or a release is *ambiguous*. The gate does nothing more on that SHA until the owner deletes the claim comment or a new commit is pushed.
 
+If two runs overlap anyway, a run that finds more than one open claim for the SHA releases its own claim and stops, so the same SHA is never reviewed twice in parallel. If the head is unchanged, a final REQUEST_CHANGES or COMMENT is still posted after toggling draft or WIP, so toggling cannot re-roll a verdict.
+
+## Known limits
+- **"CI green" doesn't prove the tests ran.** A test or source module can exit early on import, or skip itself. Files that control the test runner are protected (see above). Spotting tests that quietly do nothing is left to the model. Making CI assert a minimum number of collected tests would close most of this gap.
+- **Repo admins can delete the reviewer's claim comments,** which removes the ambiguous-claim hold for that SHA. Keep agent accounts below admin.
+- **The exact-SHA diff is the source of truth.** The compare API may also list files that were changed and later reverted. The gate only requires every reviewed path to appear there.
+
 ## Where it may run
 This is the security boundary. The reviewer token and the model key must be readable only by the owner.
 - **Not on `shiko-hermes-ops`.** The fleet runs there as `ubuntu`, which has passwordless sudo.
@@ -72,6 +78,7 @@ on:
   schedule: [{cron: "*/10 * * * *"}]
   workflow_dispatch: {}
 permissions: {contents: read}
+concurrency: {group: shiko-review-gate, cancel-in-progress: false}  # one run at a time
 jobs:
   gate:
     runs-on: OWNER-ONLY-RUNNER-LABEL
