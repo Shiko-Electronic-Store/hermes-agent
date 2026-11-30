@@ -17,3 +17,16 @@ def test_devnull_stdin_is_not_a_console_on_windows():
     console, isatty = proc.stdout.split()
     assert isatty == "True", "premise: the Windows CRT calls DEVNULL a tty (else this guard is moot)"
     assert console == "False"
+
+
+
+def test_paste_callback_annotation_accepts_native_thread_lock():
+    """Import and resolve this hint on pre-3.13 Python, where Lock is a factory."""
+    import threading
+    from typing import get_type_hints
+
+    from tools.mcp_oauth import _paste_callback_reader
+
+    hint = get_type_hints(_paste_callback_reader)["lock"]
+    assert isinstance(threading.Lock(), hint)
+    assert isinstance(None, hint)

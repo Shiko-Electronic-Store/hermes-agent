@@ -3360,6 +3360,22 @@ def request_review(
                 return _ret(
                     False, "task is not in running/ready (or expected_run_id did not match the current run)",
                 )
+            if expected_run_id is not None and trow["status"] == "running":
+                # An owned retry reached review. Remove only the diagnostic
+                # copied from its immediately preceding rate-limited attempt.
+                # Keep unrelated auth failures and breaker counters intact.
+                conn.execute(
+                    """
+                    UPDATE tasks SET last_failure_error = NULL
+                     WHERE id = ? AND last_failure_error = (
+                         SELECT CASE WHEN outcome = 'rate_limited' THEN substr(error, 1, 500) END
+                           FROM task_runs
+                          WHERE task_id = ? AND ended_at IS NOT NULL
+                          ORDER BY ended_at DESC, id DESC LIMIT 1
+                     )
+                    """,
+                    (task_id, task_id),
+                )
             if isinstance(metadata, dict):
                 staged_copies = _stage_completion_artifacts(
                     conn, task_id, metadata, now, uploaded_by="kanban_request_review",

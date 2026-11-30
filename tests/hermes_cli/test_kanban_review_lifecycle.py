@@ -928,3 +928,35 @@ def test_synthesized_run_for_unassigned_card_keeps_null_profile(kanban_home: Pat
             "SELECT profile, outcome FROM task_runs WHERE task_id = ? ORDER BY id DESC LIMIT 1", (tid,),
         ).fetchone()
         assert (run["outcome"], run["profile"]) == ("blocked", None)
+
+
+
+@pytest.mark.parametrize(
+    ("recorded_error", "expected"),
+    [("429 rate limit exceeded", None), ("403 authentication failed", "403 authentication failed")],
+)
+def test_worker_review_clears_only_previous_rate_limit_stamp(kanban_home, recorded_error, expected):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="retry then review", assignee="worker")
+        assert kb.claim_task(conn, tid)
+        with kb.write_txn(conn):
+            kb._end_run(
+                conn, tid, outcome="rate_limited", status="rate_limited",
+                error="429 rate limit exceeded",
+            )
+            conn.execute(
+                """UPDATE tasks SET status = 'ready', claim_lock = NULL, claim_expires = NULL,
+                   last_failure_error = ?, consecutive_failures = 1 WHERE id = ?""",
+                (recorded_error, tid),
+            )
+        assert kb.claim_task(conn, tid)
+        run_id = kb.get_task(conn, tid).current_run_id
+        assert not kb.request_review(conn, tid, reviewer="reviewer", expected_run_id=run_id + 1)
+        assert kb.get_task(conn, tid).last_failure_error == recorded_error
+        assert kb.request_review(conn, tid, reviewer="reviewer", expected_run_id=run_id)
+        task = kb.get_task(conn, tid)
+        assert task.last_failure_error == expected
+        assert task.consecutive_failures == 1
+        assert kbd.check_respawn_guard(conn, tid, lane="review") == (
+            "blocker_auth" if expected else None
+        )
