@@ -577,9 +577,26 @@ def _cmd_show(args: argparse.Namespace) -> int:
     return 0
 
 
+def _review_phase_refusal(conn, verb: str, tid: str) -> Optional[str]:
+    """Refusal line when an agent session's shell runs an operator verb on a card whose review is
+    undecided (``kb.in_review_phase``), else None. ``assign`` picks the reviewer; ``reclaim`` /
+    ``reassign --reclaim`` / ``archive`` end the review run (and kill a live reviewer); ``archive``
+    and ``unlink`` release the card's children as if it had been approved. Same advisory check
+    as ``complete --force`` (see ``_agent_session_shell``); a person's shell, ``/kanban …`` and the
+    dashboard are unaffected."""
+    if not _agent_session_shell() or not kb.in_review_phase(conn, tid):
+        return None
+    return (f"kanban: {verb} is refused from an agent session's shell while the review of {tid} is "
+            f"pending. Nothing changed. This is final for this session: its review run or a human "
+            f"operator decides the card; report its state instead.")
+
+
 def _cmd_assign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
     with kbc.connect_closing() as conn:
+        refusal = _review_phase_refusal(conn, "assign", args.task_id)
+        if refusal:
+            return _err(refusal)
         ok = kb.assign_task(conn, args.task_id, profile)
     return _ok_or_err(ok, f"no such task: {args.task_id}",
                       f"Assigned {args.task_id} to {profile or '(unassigned)'}")
@@ -607,6 +624,9 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
 
 def _cmd_reclaim(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
+        refusal = _review_phase_refusal(conn, "reclaim", args.task_id)
+        if refusal:
+            return _err(refusal)
         ok = kb.reclaim_task(conn, args.task_id, reason=getattr(args, "reason", None))
     return _ok_or_err(ok, f"cannot reclaim {args.task_id} (not running or unknown id)",
                       f"Reclaimed {args.task_id}")
@@ -616,6 +636,9 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
     reclaim = bool(getattr(args, "reclaim", False))
     with kbc.connect_closing() as conn:
+        refusal = _review_phase_refusal(conn, "reassign", args.task_id)
+        if refusal:
+            return _err(refusal)
         ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim, reason=getattr(args, "reason", None))
     return _ok_or_err(
         ok,
@@ -734,6 +757,10 @@ def _cmd_link(args: argparse.Namespace) -> int:
 
 def _cmd_unlink(args: argparse.Namespace) -> int:
     with kbc.connect_closing() as conn:
+        # Dropping the edge releases the child of a card nobody has reviewed yet.
+        refusal = _review_phase_refusal(conn, "unlink", args.parent_id)
+        if refusal:
+            return _err(refusal)
         ok = kb.unlink_tasks(conn, args.parent_id, args.child_id)
     return _ok_or_err(ok, f"No such link: {args.parent_id} -> {args.child_id}",
                       f"Unlinked {args.parent_id} -> {args.child_id}")
@@ -1056,23 +1083,28 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
     return run
 
 
-def _fenced_bulk(conn, verb: str, force: bool, agent_shell: bool, op):
-    """``(op, fail_msg)`` for a bulk verb that closes a run: the live-claim fence is checked
-    BEFORE ``op`` (which records the reason comment first), so a refused verb changes nothing."""
+def _fenced_bulk(conn, verb: str, agent_shell: bool, op, comment=None):
+    """``(op, fail_msg)`` for a bulk verb that closes a run. The kernel's live-claim refusal
+    becomes the verb's failure line, and ``comment(tid)`` (the reason comment) is written only
+    AFTER the transition happened, so a refused verb changes nothing."""
     fail_msg: dict[str, str] = {}
 
     def run(tid):
-        fail_msg[tid] = f"cannot {verb} {tid}"
-        if not force and _worker_run_id_for(tid) is None and kb.claim_is_live(conn, tid):
-            fail_msg[tid] = _live_claim_refusal(verb, tid, agent_shell)
-            return False
         try:
-            return op(tid)
-        except kb.LiveClaimError:  # the worker went live between the check and the write
+            ok = op(tid)
+        except kb.LiveClaimError:
             fail_msg[tid] = _live_claim_refusal(verb, tid, agent_shell)
             return False
+        if ok and comment is not None:
+            comment(tid)
+        return ok
 
     return run, lambda tid: fail_msg.get(tid, f"cannot {verb} {tid}")
+
+
+def _reason_comment(conn, reason: Optional[str], author, prefix: str):
+    """``comment(tid)`` for :func:`_fenced_bulk`: ``PREFIX: reason``, or None without a reason."""
+    return (lambda tid: kb.add_comment(conn, tid, author, f"{prefix}: {reason}")) if reason else None
 
 
 def _cmd_block(args: argparse.Namespace) -> int:
@@ -1101,9 +1133,10 @@ def _cmd_block(args: argparse.Namespace) -> int:
                 return f"{tid} → triage (unblock loop detected — {verdict}){suffix}"
             return f"Blocked {tid}{suffix}"
 
-        op, fail_msg = _fenced_bulk(conn, "block", force, agent_shell, _commented(
-            conn, reason, author, "BLOCKED", lambda tid: kb.block_task(
-                conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid), force=force)))
+        op, fail_msg = _fenced_bulk(
+            conn, "block", agent_shell, lambda tid: kb.block_task(
+                conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid), force=force),
+            _reason_comment(conn, reason, author, "BLOCKED"))
         return _bulk_apply(ids, op, ok_msg, fail_msg)
 
 
@@ -1117,9 +1150,10 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     if force and agent_shell:
         return _err(f"kanban: schedule --force {_AGENT_SHELL_REFUSAL}")
     with kbc.connect_closing() as conn:
-        op, fail_msg = _fenced_bulk(conn, "schedule", force, agent_shell, _commented(
-            conn, reason, author, "SCHEDULED", lambda tid: kb.schedule_task(
-                conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force)))
+        op, fail_msg = _fenced_bulk(
+            conn, "schedule", agent_shell, lambda tid: kb.schedule_task(
+                conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force),
+            _reason_comment(conn, reason, author, "SCHEDULED"))
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", fail_msg)
 
 
@@ -1267,8 +1301,18 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         if purge_ids:
             return _bulk_apply(purge_ids, lambda tid: kb.delete_archived_task(conn, tid), lambda tid: f"Deleted {tid}",
                                lambda tid: f"cannot delete {tid} (must already be archived)")
-        return _bulk_apply(ids, lambda tid: kb.archive_task(conn, tid),
-                           lambda tid: f"Archived {tid}", lambda tid: f"cannot archive {tid}")
+        refused: dict[str, str] = {}
+
+        def op(tid):
+            # Archiving ends the review run and counts as a satisfied parent for the children.
+            refusal = _review_phase_refusal(conn, "archive", tid)
+            if refusal:
+                refused[tid] = refusal
+                return False
+            return kb.archive_task(conn, tid)
+
+        return _bulk_apply(ids, op, lambda tid: f"Archived {tid}",
+                           lambda tid: refused.get(tid, f"cannot archive {tid}"))
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:

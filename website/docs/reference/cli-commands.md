@@ -854,12 +854,12 @@ Multi-profile, multi-project collaboration board. Each install can host many boa
 | `comment <id> "<text>"` | Append a comment. The next worker that claims the task reads it as part of its `kanban_show()` response. |
 | `complete <id>` | Mark task done. Flags: `--result`, `--summary`, `--metadata`, `--force` (operator override: needed to complete a task a live worker is running, or to approve a task in review without its review run; refused from an agent session's shell). |
 | `block <id> "<reason>"` | Mark task blocked for human input. Also appends the reason as a comment. A running task under a live worker claim needs `--force` (operator override; refused from an agent session's shell). |
-| `request-review <id>` | Move a task to `review` with a reviewer handoff — NOT a block. Flags: `--summary`, `--metadata`, `--reviewer` (reassigns before review dispatch). |
+| `request-review <id>` | Move a task to `review` with a reviewer handoff — NOT a block. Flags: `--summary`, `--metadata`, `--reviewer` (reassigns before review dispatch), `--force` (operator override of a live worker claim; refused from an agent session's shell). |
 | `request-changes <id> <reason>` | Reviewer verdict for an active review run: close the review attempt and route the task back to its original implementer. Only the review run itself, or an operator with `--force`. |
-| `reopen-review <id>...` | Send review task(s) back for changes (`review` → ready/todo). Flag: `--reason` (appended as a comment). Operator verb: refused from an agent session's shell. |
+| `reopen-review <id>...` | Send review task(s) back for changes (`review` → ready/todo). Flag: `--reason` (appended as a comment). Refused from an agent session's shell. |
 | `schedule <id> "<reason>"` | Park time-delay/follow-up work in `scheduled` so it is not shown as a human blocker. A running task under a live worker claim needs `--force`; `unblock` returns the task to the phase it was parked in (`review` or `ready`). |
 | `unblock <id>` | Restore a blocked task to its source phase (`review` or `ready`), or `todo` while dependencies remain open. |
-| `archive <id>` | Hide from default list. `gc` will remove scratch workspaces. |
+| `archive <id>` | Hide from default list. `gc` will remove scratch workspaces. An archived parent counts as satisfied for its children. Refused from an agent session's shell while the task's review is pending (as are `assign`, `reclaim`, `reassign` and `unlink` of its children). |
 | `tail <id>` | Follow a task's event stream. |
 | `dispatch` | One dispatcher pass on the active board. Flags: `--dry-run`, `--max N`, `--failure-limit N`, `--json`. |
 | `context <id>` | Print the full context a worker would see (title + body + parent results + comments). |

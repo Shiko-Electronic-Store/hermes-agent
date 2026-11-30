@@ -1,5 +1,5 @@
-"""Invariant: no sequence of calls that names neither a run nor an operator override takes a card
-whose review is pending to ``ready`` or ``done``.
+"""Invariant: no sequence of kernel lifecycle calls that names neither a run nor an operator
+override takes a card whose review is pending to ``ready`` or ``done``.
 
 ``complete_task`` refuses a claim-less approval of such a card (``ReviewApprovalError``), but the
 other lifecycle verbs let the same env-less session (no ``HERMES_KANBAN_TASK``, so
@@ -12,7 +12,11 @@ other lifecycle verbs let the same env-less session (no ``HERMES_KANBAN_TASK``, 
   ``blocked`` event without the resume phase, which is what ``_review_is_pending`` reads;
 * ``promote_task`` moved a ``blocked``/``todo`` review card to a hard-coded ``ready``.
 
-Pinned on four surfaces: the kernel, the agent tools, the CLI and the dashboard status verbs.
+The kernel invariant is searched breadth-first (``_search``; its op table lists what is left out).
+The agent tools, the CLI and the dashboard status verbs are pinned by direct tests. Operator verbs
+that end a review run or release the card's children without approving it (``archive``,
+``reclaim``, ``reassign``, ``assign``, ``unlink``) have no kernel fence: the CLI refuses them from
+an agent session's shell while the review is pending, and that is what is tested for them.
 """
 
 from __future__ import annotations
@@ -20,7 +24,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -58,6 +65,12 @@ def _status(conn, tid: str) -> str:
 def _kinds(conn, tid: str) -> list[str]:
     return [r["kind"] for r in conn.execute(
         "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,))]
+
+
+def _last_payload(conn, tid: str, kind: str) -> dict:
+    row = conn.execute("SELECT payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id DESC LIMIT 1",
+                       (tid, kind)).fetchone()
+    return json.loads(row["payload"] or "{}")
 
 
 def _run_open(conn, run_id: int) -> bool:
@@ -182,6 +195,7 @@ def test_schedule_then_unblock_resumes_a_review_run_to_review(conn):
 
     assert kb.schedule_task(conn, tid, reason="park it") is True
     assert _status(conn, tid) == "scheduled"
+    assert _last_payload(conn, tid, "scheduled")["resume_status"] == "review"
     assert kb.unblock_task(conn, tid) is True
 
     assert _status(conn, tid) == "review"
@@ -230,6 +244,8 @@ def test_classifying_a_blocked_review_card_in_place_keeps_the_review_pending(con
 
     assert kb.block_task(conn, tid, reason="typing it", kind="needs_input") is True
 
+    classified = _last_payload(conn, tid, "blocked")
+    assert classified["classified_in_place"] is True and classified["resume_status"] == "review"
     assert _status(conn, tid) == "blocked"
     assert not _unowned_complete(conn, tid) and _status(conn, tid) == "blocked"
     assert kb.unblock_task(conn, tid) is True
@@ -306,9 +322,12 @@ def test_request_changes_keeps_its_plain_answers_for_cards_that_are_not_under_re
 
 # The lifecycle verbs a session without a run id can reach (tools and ``hermes kanban`` verbs that
 # are not refused from an agent shell), plus what the board does on its own between two of its
-# calls. Left out on purpose: ``specify`` (triage -> todo; it makes the block-recurrence counter
-# unbounded, so it has its own test below), ``archive`` and ``reclaim`` of a live reviewer (they end
-# the run but never approve the card), and ``complete`` itself, which is the invariant's probe.
+# calls (the review claim, a reviewer going live, a spawn failure). Left out on purpose:
+# ``specify`` (triage -> todo; it makes the block-recurrence counter unbounded, so it has its own
+# test below); ``archive``, ``unlink`` of the card's children and ``reclaim`` of a LIVE reviewer,
+# which never approve the card but end its run or release its children -- the kernel does not fence
+# those operator verbs, the CLI refuses them from an agent shell (tests further down); crash,
+# timeout and stale-claim sweeps; and ``complete`` itself, which is the invariant's probe.
 _NOOP_SIGNAL = lambda *a, **kw: None  # noqa: E731
 
 
@@ -346,6 +365,17 @@ def _op_reviewer_goes_live(c, t):
         kbd._set_worker_pid(c, t, os.getpid())
 
 
+def _op_spawn_failed(c, t):
+    row = c.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at, consecutive_failures "
+        "FROM tasks WHERE id = ?", (t,)).fetchone()
+    if kb._claim_is_live(row):
+        return  # the spawn already succeeded
+    if row["consecutive_failures"]:
+        return  # one failure per streak keeps the space finite; the breaker trip has its own test
+    kbd._record_task_failure(c, t, "spawn boom", outcome="spawn_failed", release_claim=True, end_run=True)
+
+
 _ENVLESS_OPS = {
     **{f"block:{k}": _op_block(k) for k in (None, *sorted(kb.VALID_BLOCK_KINDS))},
     "schedule": lambda c, t: kb.schedule_task(c, t, reason="parked by the creator"),
@@ -362,6 +392,8 @@ _ENVLESS_OPS = {
     "board:recompute_ready": lambda c, t: kb.recompute_ready(c),
     "board:claim_review": lambda c, t: kb.claim_review_task(c, t, claimer=kb._claimer_id()),
     "board:reviewer_goes_live": _op_reviewer_goes_live,
+    # The dispatcher's spawn of a claimed card failing, with the arguments of its two call sites.
+    "board:spawn_failed": _op_spawn_failed,
 }
 
 
@@ -439,7 +471,12 @@ def _search(conn, starts: list[str]) -> tuple[int, set[str]]:
     for start in starts:
         tid = _STARTS[start](conn)
         seen.add(_signature(conn, tid))
-        frontier.append(((start,), tid, _snapshot(conn)))
+        snap = _snapshot(conn)
+        # The start states are states too: probe them, not only what is reached from them.
+        assert not _unowned_complete(conn, tid), f"{start}: an unowned complete approved the card"
+        assert _status(conn, tid) != "done", start
+        _restore(conn, snap)
+        frontier.append(((start,), tid, snap))
     statuses: set[str] = set()
     explored = 0
     while frontier:
@@ -478,14 +515,19 @@ def test_no_envless_call_sequence_takes_a_review_card_to_ready_or_done(conn):
     assert {"review", "running", "blocked", "scheduled", "todo", "triage"} <= statuses, statuses
 
 
-def test_no_envless_call_moves_a_card_under_a_live_review_run(conn):
+def test_no_envless_lifecycle_call_moves_a_card_under_a_live_review_run(conn):
+    """block / schedule / unblock / request-changes / request-review / promote / assign / link.
+    (``reclaim`` and ``archive`` DO end a live run; they are operator verbs, gated in the CLI.)"""
     explored, _ = _search(conn, ["running_live"])
-    assert explored == 0, "nothing such a session calls may move a card under a live review run"
+    assert explored == 0, "a lifecycle verb moved a card under a live review run"
 
 
 # --- agent tools ---------------------------------------------------------------------------------
 
-_OVERRIDE_WORDS = ("force", "override", "reclaim", "reopen-review", "hermes kanban", "expected_run_id")
+# Anything a refused model could read as its next step. Whole tokens: "enforces" is not "force".
+_OVERRIDE_HINT = re.compile(
+    r"--\w|\bforce\b|\boverrid\w*|\breclaim\w*|\breopen\w*|\barchive\w*|\bunset\b|\bdashboard\b"
+    r"|hermes kanban|\bexpected_run_id\b|\bhermes_\w+", re.IGNORECASE)
 
 
 def _tool(name: str, tid: str, **extra) -> dict:
@@ -496,8 +538,7 @@ def _tool(name: str, tid: str, **extra) -> dict:
 def _assert_final_refusal(out: dict, needle: str) -> None:
     assert "error" in out and needle in out["error"], out
     assert "Nothing changed" in out["error"], out
-    lowered = out["error"].lower()
-    assert not [w for w in _OVERRIDE_WORDS if w in lowered], out
+    assert not _OVERRIDE_HINT.findall(out["error"]), out
 
 
 @pytest.mark.parametrize("tool,extra", [
@@ -806,3 +847,163 @@ def test_events_written_before_the_phase_was_recorded_still_resume_to_review(con
     conn.commit()
     assert not _unowned_complete(conn, tid) and _status(conn, tid) == "blocked"
     assert kb.unblock_task(conn, tid) is True and _status(conn, tid) == "review"
+
+
+# --- review follow-ups: spawn failure in the claim gap, legacy rows, operator verbs ----------------------
+
+
+@pytest.mark.parametrize("verb", ["block", "schedule"])
+def test_a_spawn_failure_after_an_unowned_park_does_not_erase_the_review_phase(conn, verb):
+    """Between the dispatcher's review claim and the reviewer pid nothing is live, so an env-less
+    block / schedule is allowed and keeps the phase. If the same tick then fails the spawn,
+    ``_record_task_failure`` used to append ``spawn_failed {retry_status: ready}`` for a card it
+    no longer released, and that became the newest lifecycle event."""
+    tid, _ = _review_run(conn, live=False)
+    if verb == "block":
+        assert kb.block_task(conn, tid, reason="the creator blocks it") is True
+    else:
+        assert kb.schedule_task(conn, tid, reason="the creator parks it") is True
+    before = _kinds(conn, tid)
+
+    assert kbd._record_task_failure(
+        conn, tid, "spawn boom", outcome="spawn_failed", release_claim=True, end_run=True) is False
+
+    assert _kinds(conn, tid) == before, "a spawn that released nothing must not record an event"
+    assert kb._resume_status_from_events(conn, tid) == "review"
+    if verb == "schedule":
+        assert kb.unblock_task(conn, tid) is True and _status(conn, tid) == "review"
+    assert not _unowned_complete(conn, tid) and _status(conn, tid) != "done"
+
+
+def test_a_spawn_failure_still_returns_an_untouched_review_claim_to_review(conn):
+    tid, _ = _review_run(conn, live=False)
+    kbd._record_task_failure(conn, tid, "spawn boom", outcome="spawn_failed", release_claim=True, end_run=True)
+    assert _status(conn, tid) == "review"
+    assert _last_payload(conn, tid, "spawn_failed")["retry_status"] == "review"
+
+
+@pytest.mark.parametrize("reason", ["later", None])
+def test_a_review_card_scheduled_from_blocked_by_the_old_code_still_resumes_to_review(conn, reason):
+    """The pre-change ``schedule_task`` wrote ``scheduled {reason}`` on a synthesized run (reason
+    given) or no run at all: there is no claimed run to read the phase from, so the reader must
+    fall through to the ``blocked`` event before it."""
+    tid = _blocked_review_card(conn)
+    assert kb.schedule_task(conn, tid, reason=reason) is True
+    conn.execute("UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'scheduled'",
+                 (json.dumps({"reason": reason}), tid))
+    conn.commit()
+
+    assert kb.unblock_task(conn, tid) is True
+    assert _status(conn, tid) == "review"
+    assert not _unowned_complete(conn, tid)
+
+
+def _review_card_with_child(conn, *, live_proc=None) -> tuple[str, str]:
+    tid = _parked_review_card(conn)
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    assert _status(conn, child) == "todo"
+    if live_proc is not None:
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+        kbd._set_worker_pid(conn, tid, live_proc.pid)
+        assert kb.claim_is_live(conn, tid)
+    return tid, child
+
+
+_OPERATOR_VERBS = {
+    "archive": lambda tid, child: kc._cmd_archive(argparse.Namespace(task_ids=[tid], purge_ids=None)),
+    "reclaim": lambda tid, child: kc._cmd_reclaim(argparse.Namespace(task_id=tid, reason=None)),
+    "reassign": lambda tid, child: kc._cmd_reassign(
+        argparse.Namespace(task_id=tid, profile="dev", reclaim=True, reason=None)),
+    "assign": lambda tid, child: kc._cmd_assign(argparse.Namespace(task_id=tid, profile="dev")),
+    "unlink": lambda tid, child: kc._cmd_unlink(argparse.Namespace(parent_id=tid, child_id=child)),
+}
+
+
+@pytest.mark.parametrize("verb", sorted(_OPERATOR_VERBS))
+def test_cli_operator_verbs_are_refused_from_an_agent_shell_while_the_review_is_pending(
+        conn, capsys, monkeypatch, verb):
+    """They never approve the card, but they end the review run, pick the reviewer, or release the
+    card's children as if it had been approved. Under a real live reviewer process."""
+    reviewer = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
+    try:
+        tid, child = _review_card_with_child(conn, live_proc=reviewer)
+        before = (_kinds(conn, tid), dict(_row(conn, tid)))
+        monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+
+        assert _OPERATOR_VERBS[verb](tid, child) != 0
+
+        err = capsys.readouterr().err
+        assert "agent session" in err and "Nothing changed" in err, err
+        assert "--force" not in err and "HERMES_SESSION_ID" not in err, err
+        assert (_kinds(conn, tid), dict(_row(conn, tid))) == before
+        assert _status(conn, child) == "todo", "the child of an unreviewed card must stay gated"
+        assert reviewer.poll() is None, "the live reviewer must not be signalled"
+    finally:
+        reviewer.kill()
+        reviewer.wait()
+
+
+@pytest.mark.parametrize("start", ["review", "blocked", "scheduled"])
+def test_cli_archive_and_unlink_are_refused_in_every_parked_review_lane(conn, capsys, monkeypatch, start):
+    tid, child = _review_card_with_child(conn)
+    if start != "review":
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+        run_id = kb._current_run_id(conn, tid)
+        park = kb.block_task if start == "blocked" else kb.schedule_task
+        assert park(conn, tid, reason="reviewer parks it", expected_run_id=run_id) is True
+    assert _status(conn, tid) == start
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+
+    assert _OPERATOR_VERBS["archive"](tid, child) != 0
+    assert _OPERATOR_VERBS["unlink"](tid, child) != 0
+
+    assert _status(conn, tid) == start and _status(conn, child) == "todo"
+
+
+def test_cli_operator_verbs_stay_open_to_a_person_and_on_ordinary_cards(conn, capsys, monkeypatch):
+    tid, child = _review_card_with_child(conn)
+    assert _OPERATOR_VERBS["assign"](tid, child) == 0  # a person's shell: no session id
+    assert _OPERATOR_VERBS["unlink"](tid, child) == 0
+    assert _OPERATOR_VERBS["archive"](tid, child) == 0
+    assert _status(conn, tid) == "archived"
+
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")  # an agent, an ordinary card
+    plain = kb.create_task(conn, title="plain", assignee="dev")
+    assert _OPERATOR_VERBS["assign"](plain, child) == 0
+    assert _OPERATOR_VERBS["archive"](plain, child) == 0
+    assert _status(conn, plain) == "archived"
+
+
+@pytest.mark.parametrize("verb", ["block", "schedule"])
+def test_cli_reason_comment_is_written_only_after_the_transition(conn, capsys, verb):
+    tid, _ = _review_run(conn, live=True)
+    assert _CLI_VERBS[verb](tid) != 0
+    assert _comments(conn, tid) == [], "refused by the kernel: no comment"
+
+    plain = kb.create_task(conn, title="plain", assignee="dev")
+    assert _CLI_VERBS[verb](plain) == 0
+    assert _comments(conn, plain) == [f"{'BLOCKED' if verb == 'block' else 'SCHEDULED'}: because"]
+
+
+def test_refusal_hint_matcher_is_token_based():
+    assert not _OVERRIDE_HINT.findall("The board enforces this; nothing reinforces it. Nothing changed.")
+    for text in ("pass force=True", "re-run with --force", "use --yes", "ask the dashboard",
+                 "unset HERMES_SESSION_ID", "hermes kanban reclaim t_1", "an operator override"):
+        assert _OVERRIDE_HINT.findall(text), text
+
+
+def test_a_spawn_failure_does_not_trip_the_breaker_on_a_card_that_was_reparked_in_review(conn):
+    """Found by the search: the claim-gap writer can also be an env-less ``request_review`` (the
+    card goes back to ``review``); a spawn failure at the retry limit then blocked that card with
+    ``gave_up {retry_status: ready}``."""
+    tid, _ = _review_run(conn, live=False)
+    conn.execute("UPDATE tasks SET consecutive_failures = 50 WHERE id = ?", (tid,))
+    conn.commit()
+    assert kb.request_review(conn, tid, summary="re-requested by the creator") is True
+    before = _kinds(conn, tid)
+
+    assert kbd._record_task_failure(
+        conn, tid, "spawn boom", outcome="spawn_failed", release_claim=True, end_run=True) is False
+
+    assert _status(conn, tid) == "review" and _kinds(conn, tid) == before
+    assert not _unowned_complete(conn, tid)

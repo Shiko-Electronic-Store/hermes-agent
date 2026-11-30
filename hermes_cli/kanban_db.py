@@ -2023,8 +2023,10 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
 
     Two writers did not do that before they were fixed, so their old rows are
     read through: a ``scheduled`` event without ``resume_status`` falls back to
-    the phase of the run it closed, and an in-place ``blocked`` classification
-    without it is skipped in favour of the lifecycle event before it."""
+    the phase of the run it closed when that was a claimed run, and is otherwise
+    (card parked from ``blocked``/``todo``: a synthesized run, or none) skipped
+    in favour of the lifecycle event before it, like an in-place ``blocked``
+    classification without it."""
     rows = conn.execute(
         "SELECT kind, payload, run_id FROM task_events "
         "WHERE task_id = ? AND kind IN ("
@@ -2038,8 +2040,11 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
         if "resume_status" not in payload:
             if row["kind"] == "blocked" and payload.get("classified_in_place"):
                 continue
-            if row["kind"] == "scheduled" and row["run_id"] is not None:
-                return _retry_status_for_run(conn, task_id, int(row["run_id"]))
+            if row["kind"] == "scheduled":
+                if row["run_id"] is not None and _latest_event(
+                        conn, task_id, "claimed", int(row["run_id"])) is not None:
+                    return _retry_status_for_run(conn, task_id, int(row["run_id"]))
+                continue
         for key in ("resume_status", "retry_status", "source_status"):
             if payload.get(key) == "review":
                 return "review"
@@ -2673,6 +2678,20 @@ def _review_is_pending(conn: sqlite3.Connection, task_id: str, status: Optional[
     if status == "blocked":
         return _resume_status_from_events(conn, task_id) == "review"
     return False
+
+
+def in_review_phase(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True while the card's review is undecided in ANY lane: :func:`_review_is_pending`
+    (``review`` / ``running`` under a review run / ``blocked`` out of one) plus the
+    lanes a review-phase card can be parked in (``todo`` behind a parent,
+    ``scheduled``). Read-only; False for an unknown id. For callers that gate
+    operator verbs which end the review or release the card's children."""
+    row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if row is None:
+        return False
+    if row["status"] in ("todo", "scheduled"):
+        return _resume_status_from_events(conn, task_id) == "review"
+    return _review_is_pending(conn, task_id, row["status"])
 
 
 def _refuse_unowned_completion(conn: sqlite3.Connection, task_id: str):

@@ -51,7 +51,7 @@ deadlocks).
 
 | Symptom | Likely cause | Action |
 |---------|--------------|--------|
-| Task RUNNING but no heartbeat in 2+ min | Worker stuck, infinite loop, blocked on input | `hermes kanban show <id>` — read the worker's last events. The dispatcher SIGTERMs tasks that exceed their `max-runtime`; if you need to stop one earlier, `hermes kanban archive <id>` (it ends the worker) and create a re-run task. `hermes kanban block` on a card a live worker is running is the operator's call (`--force`, refused from an agent session). |
+| Task RUNNING but no heartbeat in 2+ min | Worker stuck, infinite loop, blocked on input | `hermes kanban show <id>` — read the worker's last events. The dispatcher SIGTERMs tasks that exceed their `max-runtime`; if you need to stop one earlier, create the re-run task and link it as the parent of the stuck card's children FIRST, then `hermes kanban archive <id>` (it ends the worker, and an archived card counts as finished for its children). Never archive, reclaim or reassign a card that is in review: that is refused from an agent session; report it to the operator instead. `hermes kanban block` on a card a live worker is running is also the operator's call (`--force`). |
 | Same task retried 2+ times | Reproducible failure (missing key, bad spec, broken tool) | `hermes kanban show <id>` to read failure events. Fix root cause before re-running. |
 | RUNNING longer than max_runtime | Task is slow but progressing OR genuinely stuck | Check heartbeats with `hermes kanban tail <id>`. If progressing, the dispatcher will SIGTERM eventually anyway — raise `max-runtime` on a re-created task. |
 | Child task READY but parents still RUNNING for >2× expected | Cascade slow, dependency miswired | Check the dependency graph. Inspect the parent: sometimes it completed but its handoff fields (summary, metadata) were empty so the child has nothing to consume. |
@@ -107,7 +107,10 @@ The kanban dispatcher will SIGTERM (then SIGKILL) any task that exceeds its
 `--max-runtime` automatically. To stop one sooner:
 
 ```bash
-# Archive it: that ends the worker and takes the card off the board.
+# Create the re-run task and link it as the parent of the stuck card's children first:
+# an archived card counts as finished, so its children would start without it.
+# Archive then ends the worker and takes the card off the board.
+# Not for a card in review (refused from an agent session; report it to the operator).
 # (`hermes kanban block` on a card a live worker is running needs an operator's --force.)
 hermes kanban archive <task-id>
 
