@@ -2021,8 +2021,8 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     Every writer of one of these kinds on a card that may be in its review phase
     must carry the phase forward: an event without it reads as ``ready``.
 
-    Two writers did not do that before they were fixed, so their old rows are
-    read through: a ``scheduled`` event without ``resume_status`` falls back to
+    Two writers did not do that before they were fixed (both now always write
+    the key, ``ready`` included), so only their old rows are read through: a ``scheduled`` event without ``resume_status`` falls back to
     the phase of the run it closed when that was a claimed run, and is otherwise
     (card parked from ``blocked``/``todo``: a synthesized run, or none) skipped
     in favour of the lifecycle event before it, like an in-place ``blocked``
@@ -2680,6 +2680,12 @@ def _review_is_pending(conn: sqlite3.Connection, task_id: str, status: Optional[
     return False
 
 
+def _in_review_phase(conn: sqlite3.Connection, task_id: str, status: Optional[str]) -> bool:
+    if status in ("todo", "scheduled", "triage"):
+        return _resume_status_from_events(conn, task_id) == "review"
+    return _review_is_pending(conn, task_id, status)
+
+
 def in_review_phase(conn: sqlite3.Connection, task_id: str) -> bool:
     """True while the card's review is undecided in ANY lane: :func:`_review_is_pending`
     (``review`` / ``running`` under a review run / ``blocked`` out of one) plus the
@@ -2687,11 +2693,7 @@ def in_review_phase(conn: sqlite3.Connection, task_id: str) -> bool:
     ``scheduled``, ``triage`` after the unblock-loop breaker). Read-only; False for an unknown id. For callers that gate
     operator verbs which end the review or release the card's children."""
     row = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
-    if row is None:
-        return False
-    if row["status"] in ("todo", "scheduled", "triage"):
-        return _resume_status_from_events(conn, task_id) == "review"
-    return _review_is_pending(conn, task_id, row["status"])
+    return row is not None and _in_review_phase(conn, task_id, row["status"])
 
 
 def _refuse_unowned_completion(conn: sqlite3.Connection, task_id: str):
@@ -2710,7 +2712,10 @@ def _refuse_unowned_completion(conn: sqlite3.Connection, task_id: str):
     # No live process protects the card, so status alone used to authorise this:
     # an env-less session (the creator woken by the handoff notification) would
     # approve the card without a review.
-    if _review_is_pending(conn, task_id, trow["status"]):
+    # Every lane, parked ones included: a review card in todo / scheduled / triage
+    # cannot be completed anyway, but without this it met the completion gates
+    # (audit events) and got an answer that invites a retry.
+    if _in_review_phase(conn, task_id, trow["status"]):
         raise ReviewApprovalError(task_id)
     return trow
 
@@ -3307,7 +3312,7 @@ def block_task(
                 add_comment(conn, task_id, *comment)
             _append_event(conn, task_id, "blocked", {
                 "kind": kind, "reason": reason, "classified_in_place": True,
-                **({"resume_status": resume_status} if resume_status != "ready" else {}),
+                "resume_status": resume_status,
             })
             return True
         source_status = _retry_status_for_run(conn, task_id) if cur_row["status"] == "running" else "ready"
@@ -3658,7 +3663,8 @@ def promote_task(
             f"unsatisfied parent dependencies: {', '.join(unsatisfied)} "
             f"(the ready -> running claim re-checks parents, so promotion cannot "
             f"bypass them; complete the parents or drop the link with "
-            f"`hermes kanban unlink <parent_id> {task_id}`)"
+            f"`hermes kanban unlink <parent_id> {task_id}` -- an operator's call, refused "
+            f"from an agent session's shell, while that parent's review is pending)"
         )
 
     if dry_run:
@@ -4034,9 +4040,10 @@ def schedule_task(
     otherwise :class:`LiveClaimError`, the fence :func:`complete_task` applies.
     Parking never changes the phase: a card in its review phase (a review run,
     or ``blocked``/``todo`` out of one) records ``resume_status`` on the
-    ``scheduled`` event and ``unblock_task`` returns it to ``review``. Ordinary
-    work keeps the plain ``{"reason": ...}`` payload. ``comment`` as in
-    :func:`block_task`."""
+    ``scheduled`` event and ``unblock_task`` returns it to ``review``. The event
+    always carries ``resume_status`` (``ready`` too): a row without it is a
+    legacy row the reader resolves from older events, and a new row must not be
+    mistaken for one. ``comment`` as in :func:`block_task`."""
     with write_txn(conn):
         trow = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
@@ -4074,9 +4081,7 @@ def schedule_task(
             conn, task_id, outcome="scheduled", status="scheduled", summary=reason, synthesize=bool(reason),
         )
         _append_event(
-            conn, task_id, "scheduled",
-            {"reason": reason, **({"resume_status": resume_status} if resume_status != "ready" else {})},
-            run_id=run_id,
+            conn, task_id, "scheduled", {"reason": reason, "resume_status": resume_status}, run_id=run_id,
         )
         return True
 

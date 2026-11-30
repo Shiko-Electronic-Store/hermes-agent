@@ -207,10 +207,17 @@ def test_schedule_then_unblock_keeps_a_blocked_review_card_in_review(conn):
     tid = _blocked_review_card(conn)
 
     assert kb.schedule_task(conn, tid, reason="park it") is True
+    assert _last_payload(conn, tid, "scheduled")["resume_status"] == "review"
     assert kb.unblock_task(conn, tid) is True
 
     assert _status(conn, tid) == "review"
     assert not _unowned_complete(conn, tid)
+
+
+def test_scheduling_a_dependency_waiting_review_card_records_the_review_phase(conn):
+    tid = _start_dependency_wait(conn)
+    assert kb.schedule_task(conn, tid, reason="park it") is True
+    assert _last_payload(conn, tid, "scheduled")["resume_status"] == "review"
 
 
 def test_unblock_of_a_scheduled_review_card_waits_for_open_parents_then_returns_to_review(conn):
@@ -232,7 +239,7 @@ def test_scheduling_ordinary_work_still_resumes_to_ready(conn):
     assert kb.schedule_task(conn, tid, reason="tomorrow") is True
     assert kb.unblock_task(conn, tid) is True
     assert _status(conn, tid) == "ready"
-    assert _last_payload(conn, tid, "scheduled") == {"reason": "tomorrow"}
+    assert _last_payload(conn, tid, "scheduled") == {"reason": "tomorrow", "resume_status": "ready"}
 
 
 def test_classifying_a_blocked_review_card_in_place_keeps_the_review_pending(conn):
@@ -369,8 +376,11 @@ def _op_spawn_failed(c, t):
         "FROM tasks WHERE id = ?", (t,)).fetchone()
     if kb._claim_is_live(row):
         return  # the spawn already succeeded
-    if row["consecutive_failures"]:
-        return  # one failure per streak keeps the space finite; the breaker trip is a start state
+    if row["consecutive_failures"] >= kbd.DEFAULT_FAILURE_LIMIT:
+        # Past the trip nothing new happens; unblock / reassign reset the counter, so the
+        # space stays finite. Below it, a failure either releases the claim or trips the breaker
+        # -- or, for a card no longer ``running``, must record nothing.
+        return
     kbd._record_task_failure(c, t, "spawn boom", outcome="spawn_failed", release_claim=True, end_run=True)
 
 
@@ -521,15 +531,17 @@ def _search(conn, starts: list[str]) -> tuple[int, set[str]]:
 def test_no_envless_call_sequence_takes_a_review_card_to_ready_or_done(conn):
     conn.execute("PRAGMA synchronous = OFF")  # thousands of restores; durability is not under test
     explored, statuses = _search(conn, [s for s in sorted(_STARTS) if s != "running_live"])
-    # About 330 states today. A floor well below that still fails if a refactor turns most verbs
+    # About 800 states today. A floor well below that still fails if a refactor turns most verbs
     # into silent refusals and the search stops proving anything.
-    assert explored >= 100, f"the search only reached {explored} states"
+    assert explored >= 500, f"the search only reached {explored} states"
     assert {"review", "running", "blocked", "scheduled", "todo", "triage"} <= statuses, statuses
 
 
 def test_no_envless_lifecycle_call_moves_a_card_under_a_live_review_run(conn):
-    """block / schedule / unblock / request-changes / request-review / promote / assign / link.
-    (``reclaim`` and ``archive`` DO end a live run; they are operator verbs, gated in the CLI.)"""
+    """Every op in the table, from a live review run: block, schedule and request-changes are
+    refused by the live-claim fence; request-review by its own live-claim check; unblock and
+    promote do not apply to ``running``; assign and link refuse a running card for reasons of
+    their own. (``reclaim`` and ``archive`` DO end a live run; operator verbs, gated in the CLI.)"""
     explored, _ = _search(conn, ["running_live"])
     assert explored == 0, "a lifecycle verb moved a card under a live review run"
 
@@ -538,7 +550,7 @@ def test_no_envless_lifecycle_call_moves_a_card_under_a_live_review_run(conn):
 
 # Anything a refused model could read as its next step. Whole tokens: "enforces" is not "force".
 _OVERRIDE_HINT = re.compile(
-    r"--\w|\bforc(?:e|ed|ing)\w*|\w+_force\b|\w*overrid\w*|\breclaim\w*|\breopen\w*|\barchive\w*"
+    r"--\w|(?<![a-z])forc(?:e|ed|ing)(?![a-z])|\w*overrid\w*|\breclaim\w*|\breopen\w*|\barchive\w*"
     r"|\bunset\b|\bdashboard\b|hermes kanban|/kanban\b|\bexpected_run_id\b|\bhermes_\w+", re.IGNORECASE)
 
 
@@ -955,10 +967,13 @@ def test_cli_operator_verbs_are_refused_from_an_agent_shell_while_the_review_is_
         reviewer.wait()
 
 
-@pytest.mark.parametrize("start", ["review", "blocked", "scheduled", "triage"])
+@pytest.mark.parametrize("start", ["review", "blocked", "scheduled", "triage", "todo"])
 def test_cli_archive_and_unlink_are_refused_in_every_parked_review_lane(conn, capsys, monkeypatch, start):
     tid, child = _review_card_with_child(conn)
-    if start == "triage":  # the unblock-loop breaker: the reviewer blocks twice for the same cause
+    if start == "todo":  # the review claim found an open parent: dependency wait
+        kb.link_tasks(conn, kb.create_task(conn, title="upstream", assignee="dev"), tid)
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is None
+    elif start == "triage":  # the unblock-loop breaker: the reviewer blocks twice for the same cause
         for _ in range(2):
             assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
             assert kb.block_task(conn, tid, reason="no staging URL",
@@ -1019,14 +1034,16 @@ def test_refusal_hint_matcher_is_token_based():
     assert not _OVERRIDE_HINT.findall("The board enforces this; nothing reinforces it. Nothing changed.")
     for text in ("pass force=True", "re-run with --force", "use --yes", "ask the dashboard",
                  "unset HERMES_SESSION_ID", "hermes kanban reclaim t_1", "an operator override",
-                 "it can be forced", "set force_complete", "use force_override", "type /kanban complete"):
+                 "it can be forced", "set force_complete", "use force_override", "type /kanban complete",
+                 "pass allow_force_close=True", "set kanban_force_complete"):
         assert _OVERRIDE_HINT.findall(text), text
 
 
 def test_a_spawn_failure_does_not_trip_the_breaker_on_a_card_that_was_reparked_in_review(conn):
-    """Found by the search: the claim-gap writer can also be an env-less ``request_review`` (the
-    card goes back to ``review``); a spawn failure at the retry limit then blocked that card with
-    ``gave_up {retry_status: ready}``."""
+    """The claim-gap writer can also be an env-less ``request_review`` (the card goes back to
+    ``review``); a spawn failure at the retry limit then blocked that card with
+    ``gave_up {retry_status: ready}``. The search reaches the same state through two spawn
+    failures in a row."""
     tid, _ = _review_run(conn, live=False)
     conn.execute("UPDATE tasks SET consecutive_failures = 50 WHERE id = ?", (tid,))
     conn.commit()
@@ -1038,3 +1055,28 @@ def test_a_spawn_failure_does_not_trip_the_breaker_on_a_card_that_was_reparked_i
 
     assert _status(conn, tid) == "review" and _kinds(conn, tid) == before
     assert not _unowned_complete(conn, tid)
+
+
+def test_a_ready_card_scheduled_after_a_legacy_promote_resumes_to_ready(conn):
+    """Pre-upgrade: a reviewer-blocked card promoted by the old code (status ``ready``, only a
+    ``promoted_manual`` event, which the reader does not list). Scheduling it now writes
+    ``resume_status: ready``, so ``unblock`` must not dig up the old review marker."""
+    tid = _blocked_review_card(conn)
+    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+    kb._append_event(conn, tid, "promoted_manual", {"actor": "operator", "reason": "old promote"})
+    conn.commit()
+
+    assert kb.schedule_task(conn, tid, reason="wait till monday") is True
+    assert kb.unblock_task(conn, tid) is True
+    assert _status(conn, tid) == "ready"
+
+
+def test_unowned_complete_of_a_parked_review_card_is_the_review_refusal(conn):
+    """A scheduled review card cannot be completed anyway; the refusal must say why (and run no
+    completion gate) instead of reading as an unknown id or a missing result. (A dependency-waiting
+    one gets ``complete_task``'s earlier open-parents answer, which names the blockers.)"""
+    tid = _start_scheduled_by_reviewer(conn)
+    before = _kinds(conn, tid)
+    with pytest.raises(kb.ReviewApprovalError):
+        kb.complete_task(conn, tid)
+    assert _kinds(conn, tid) == before

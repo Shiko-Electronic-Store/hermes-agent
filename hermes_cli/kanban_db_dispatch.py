@@ -1436,21 +1436,13 @@ def _record_task_failure(
         if infrastructure or not (force_trip or failures >= effective_limit):
             if release_claim:
                 # Spawn path: restore the claimed source phase + clear claim.
-                released = conn.execute(
+                conn.execute(
                     "UPDATE tasks SET status = ?, claim_lock = NULL, "
                     "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                     "consecutive_failures = ?, last_failure_error = ? "
                     "WHERE id = ? AND status = 'running'",
                     (retry_status, failures, error, task_id),
-                ).rowcount
-                if released != 1:
-                    # The card left ``running`` between the claim and this failure
-                    # (blocked / scheduled / archived by another writer, which also
-                    # closed the run). Nothing was released, so nothing is recorded:
-                    # the event below would carry a phase read from a run that is no
-                    # longer current (``ready``) and become the newest lifecycle
-                    # event -- erasing the review phase that writer preserved.
-                    return False
+                )
             else:
                 conn.execute(
                     "UPDATE tasks SET consecutive_failures = ?, "
@@ -1470,17 +1462,14 @@ def _record_task_failure(
 
         # Spawn path (release_claim) is still running and also clears claim
         # state; the timeout/crash path already did.
-        tripped = conn.execute(
+        conn.execute(
             "UPDATE tasks SET status = 'blocked', "
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                if release_claim else "")
             + "consecutive_failures = ?, last_failure_error = ? "
             "WHERE id = ? AND status IN ('running', 'ready', 'review')",
             (failures, error, task_id),
-        ).rowcount
-        if release_claim and tripped != 1:
-            # Same as above: the card is no longer this spawn's to block.
-            return False
+        )
         payload = {
             "failures": failures,
             "effective_limit": effective_limit,
