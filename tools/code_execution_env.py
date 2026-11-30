@@ -37,9 +37,12 @@ def is_secret_env_name(name: str) -> bool:
 # Non-secret runtime-location flags that repo-root modules a sandbox script
 # imports may read at import time. HERMES_DELEGATED_CHILD_CONTEXT must ride
 # along or a child that imports Hermes code loses the Kanban mutation guard
-# while still inheriting HERMES_HOME.
+# while still inheriting HERMES_HOME. HERMES_SESSION_ID rides along for the same
+# reason: the Kanban CLI refuses its operator overrides to a process started by an
+# agent session, and a sandbox script that shells out to ``hermes`` is one.
 _HERMES_CHILD_ALLOWED = frozenset({
     "HERMES_HOME", "HERMES_PROFILE", "HERMES_CONFIG", "HERMES_ENV", "HERMES_DELEGATED_CHILD_CONTEXT",
+    "HERMES_SESSION_ID",
 })
 
 # Windows-only: without these the CRT itself fails — socket.socket() raises
@@ -127,6 +130,16 @@ def _build_child_env(*, rpc_endpoint: str, rpc_token: str, tmpdir: str,
     # A local session's client toolchain replaces the daemon's PATH / venv, then the whole scrub (secret
     # names, delegated-child restrictions) runs over the merged environment.
     child_env = _scrub_child_env(toolchain_environ(), toolchain=frozenset(tool_env()))
+    # The os.environ mirror of the session id is last-writer-wins and may belong to another turn on
+    # a multi-session host; this turn's bound value wins, as it does for terminal children
+    # (tools/environments/local.py). The mirror stays as the fallback so the marker is never lost.
+    try:
+        from gateway.session_context import _UNSET, _bound_session_value
+        _bound_sid = _bound_session_value("HERMES_SESSION_ID")
+        if _bound_sid is not _UNSET and _bound_sid:
+            child_env["HERMES_SESSION_ID"] = str(_bound_sid)
+    except Exception:
+        pass
     child_env["HERMES_RPC_SOCKET"] = rpc_endpoint
     child_env["HERMES_RPC_TOKEN"] = rpc_token
     child_env["PYTHONDONTWRITEBYTECODE"] = "1"

@@ -765,8 +765,14 @@ def _handle_complete(args: dict, **kw) -> str:
         # judge by calling kanban_complete before acceptance criteria are met. Only enforce when a judge is
         # actually reachable — see _goal_judge_available for why an unavailable judge fails open.
         task = kb.get_task(conn, tid)
-        _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
         try:
+            # A session that is not the card's run is refused before the judge is consulted:
+            # the judge's "keep working / provide evidence" answer invites the very retry the
+            # refusal forbids, and costs a model call for a caller that cannot complete anyway.
+            # (An open parent keeps its own, more actionable refusal from the kernel.)
+            if _worker_run_id(tid) is None and not kb.unsatisfied_parents(conn, tid):
+                kb.refuse_unowned_completion(conn, tid)
+            _goal_gate("kanban_complete", task, tid, (summary or result or "").strip())
             ok = kb.complete_task(
                 conn, tid, result=result, summary=summary, metadata=metadata,
                 created_cards=created_cards, expected_run_id=_worker_run_id(tid))

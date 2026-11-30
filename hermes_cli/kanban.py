@@ -910,6 +910,25 @@ def _agent_session_shell() -> bool:
     return not _SLASH_INVOCATION.get() and bool((os.environ.get("HERMES_SESSION_ID") or "").strip())
 
 
+def _review_pending_hint(conn, tid: str) -> str:
+    """What a person can do about a card whose review is pending, by the lane it sits in:
+    ``reopen-review`` only applies to a card parked in ``review``."""
+    task = kb.get_task(conn, tid)
+    status = getattr(task, "status", None)
+    force = "re-run with --force to approve it yourself (operator override, no review run)"
+    if status == "running":
+        return (f"Its review run holds it and no live worker is registered for it (still starting, or "
+                f"gone). Wait for it; if it stays that way `hermes kanban reclaim {tid}` returns it to "
+                f"review, or {force}.")
+    if status == "blocked":
+        return (f"Its review run blocked without a verdict; `hermes kanban unblock {tid}` returns it "
+                f"to its review phase, or {force}.")
+    if status == "review":
+        return (f"Its review run approves it or requests changes; `hermes kanban reopen-review {tid}` "
+                f"sends it back to the implementer, or {force}.")
+    return f"Its state has changed since; see `hermes kanban show {tid}`."
+
+
 _AGENT_SHELL_REFUSAL = (
     "is an operator override and is refused from an agent session's shell. Nothing changed. This "
     "is final for this session: a card under a live claim is finished by the worker that owns its "
@@ -940,17 +959,23 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     fail_msg: dict[str, str] = {}
     with kbc.connect_closing() as conn:
         def op(tid):
-            gate_err = _goal_gate_error(
-                conn, tid, (summary or args.result or "").strip(), "completion",
-                "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
-                "Provide evidence matching the task's acceptance criteria.")
-            if gate_err:
-                fail_msg[tid] = gate_err
-                return False
             fail_msg[tid] = f"cannot complete {tid} (unknown id or terminal state)"
             try:
+                run_id = _worker_run_id_for(tid)
+                if run_id is None and not force and not kb.unsatisfied_parents(conn, tid):
+                    # Refused callers do not reach the goal-mode judge (a model call whose
+                    # "provide evidence" answer reads as an invitation to retry). An open
+                    # parent keeps its own refusal from the kernel: --force cannot pass it.
+                    kb.refuse_unowned_completion(conn, tid)
+                gate_err = _goal_gate_error(
+                    conn, tid, (summary or args.result or "").strip(), "completion",
+                    "Re-scope with kanban edit, or record the block with kanban block instead of completing.",
+                    "Provide evidence matching the task's acceptance criteria.")
+                if gate_err:
+                    fail_msg[tid] = gate_err
+                    return False
                 done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
-                                        expected_run_id=_worker_run_id_for(tid), force=force)
+                                        expected_run_id=run_id, force=force)
             except kb.LiveClaimError:
                 fail_msg[tid] = f"cannot complete {tid}: a live worker is running it. " + (
                     "Nothing changed; the worker that owns the run finishes it." if agent_shell else
@@ -962,9 +987,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 # ``kanban_complete`` reads them as its next step.
                 fail_msg[tid] = f"cannot complete {tid}: it is in review. " + (
                     "Nothing changed; its review run or a human operator decides it." if agent_shell else
-                    f"Its review run approves it or requests changes; `hermes kanban reopen-review "
-                    f"{tid}` sends it back to the implementer, or re-run with --force to approve it "
-                    f"yourself (operator override, no review run).")
+                    _review_pending_hint(conn, tid))
                 return False
             except kb.EmptyCompletionError as empty_err:
                 fail_msg[tid] = (f"cannot complete {tid}: {empty_err}. Pass --result/--summary "

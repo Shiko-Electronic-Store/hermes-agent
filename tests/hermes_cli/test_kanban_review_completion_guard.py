@@ -219,6 +219,22 @@ def test_tool_refuses_a_review_card_from_a_session_that_is_not_the_review_run(co
     assert "force" not in lowered and "hermes kanban" not in lowered, out
 
 
+def test_tool_refuses_before_the_goal_judge_is_consulted(conn, monkeypatch):
+    """The goal-mode judge is a model call whose "provide evidence / keep working" answer reads
+    as an invitation to retry; a session that cannot complete the card must not reach it."""
+    from tools import kanban_tools as kt
+
+    def _boom(*a, **kw):
+        raise AssertionError("the goal judge ran for a refused caller")
+
+    monkeypatch.setattr(kt, "_goal_gate", _boom)
+    tid = _parked_review_card(conn)
+    assert "in review" in _tool_complete(tid)["error"]
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    kbd._set_worker_pid(conn, tid, os.getpid())
+    assert "live worker claim" in _tool_complete(tid)["error"]
+
+
 def test_tool_has_no_force_parameter(conn):
     tid = _parked_review_card(conn)
     out = _tool_complete(tid, force=True)
@@ -314,6 +330,87 @@ def test_cli_refusals_give_an_agent_shell_no_operator_hints(conn, capsys, monkey
     monkeypatch.delenv("HERMES_SESSION_ID")
     assert kc._cmd_reopen_review(reopen) == 0  # a person's shell
     assert _status(conn, tid) == "ready"
+
+
+def test_cli_refuses_before_the_goal_gate(conn, capsys, monkeypatch):
+    def _boom(*a, **kw):
+        raise AssertionError("the goal gate ran for a refused caller")
+
+    monkeypatch.setattr(kc, "_goal_gate_error", _boom)
+    tid = _parked_review_card(conn)
+    assert kc._cmd_complete(_complete_args(tid, summary="done, I think")) != 0
+    assert "in review" in capsys.readouterr().err
+    # The explicit operator override is still judged like any other completion.
+    with pytest.raises(AssertionError, match="goal gate ran"):
+        kc._cmd_complete(_complete_args(tid, force=True, summary="operator approves"))
+
+
+def test_cli_hint_for_a_person_fits_the_lane_the_card_is_in(conn, capsys):
+    """``reopen-review`` only works on a card parked in ``review``; a reviewer-blocked card
+    and a card under a dead review run need a different next step."""
+    parked = _parked_review_card(conn)
+    assert kc._cmd_complete(_complete_args(parked)) != 0
+    assert "reopen-review" in capsys.readouterr().err
+
+    blocked = _parked_review_card(conn)
+    assert kb.claim_review_task(conn, blocked, claimer=kb._claimer_id()) is not None
+    assert kb.block_task(conn, blocked, reason="need the staging URL",
+                         expected_run_id=kb._current_run_id(conn, blocked)) is True
+    assert kc._cmd_complete(_complete_args(blocked)) != 0
+    err = capsys.readouterr().err
+    assert "kanban unblock" in err and "reopen-review" not in err, err
+
+    dead = _parked_review_card(conn)
+    assert kb.claim_review_task(conn, dead, claimer=kb._claimer_id()) is not None  # no worker pid
+    assert kc._cmd_complete(_complete_args(dead)) != 0
+    err = capsys.readouterr().err
+    assert "kanban reclaim" in err and "reopen-review" not in err, err
+
+
+def test_an_open_parent_keeps_its_own_refusal(conn, capsys):
+    """--force cannot pass the dependency gate, so a review card with an open parent must be
+    told about the parent, not offered --force (tool and CLI alike)."""
+    tid = _parked_review_card(conn)
+    parent = kb.create_task(conn, title="still open", assignee="dev")
+    kb.link_tasks(conn, parent, tid)
+    assert _status(conn, tid) == "review" and kb.unsatisfied_parents(conn, tid)
+
+    assert kc._cmd_complete(_complete_args(tid)) != 0
+    err = capsys.readouterr().err
+    assert "unsatisfied parent dependencies" in err and "--force" not in err, err
+    out = _tool_complete(tid)
+    assert "unsatisfied parent dependencies" in out["error"], out
+    assert _status(conn, tid) == "review"
+
+
+def test_execute_code_sandbox_keeps_the_agent_session_marker():
+    """A sandbox script that shells out to ``hermes kanban`` is as much the agent as its terminal
+    is: the scrub must not strip the one variable the operator-override refusal keys on."""
+    from tools.code_execution_env import _scrub_child_env
+
+    env = _scrub_child_env(
+        {"HERMES_SESSION_ID": "20261130_154236_abcdef", "HERMES_HOME": "/h", "HERMES_SESSION_KEY": "k",
+         "PATH": "/usr/bin"},
+        is_passthrough=lambda name: False, is_windows=False)
+    assert env.get("HERMES_SESSION_ID") == "20261130_154236_abcdef"
+    assert "HERMES_SESSION_KEY" not in env
+
+
+def test_execute_code_sandbox_gets_this_turns_session_id_not_the_process_mirror(monkeypatch, tmp_path):
+    """On a multi-session host the ``os.environ`` mirror belongs to whichever agent was built
+    last; the sandbox gets the id bound to the running turn, like a terminal child does."""
+    from gateway.session_context import scoped_current_session_id
+    from tools.code_execution_env import _build_child_env
+
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path))
+    monkeypatch.setenv("HERMES_SESSION_ID", "sess-of-another-turn")
+
+    def build():
+        return _build_child_env(rpc_endpoint="x", rpc_token="t", tmpdir=str(tmp_path), child_python="python")
+
+    with scoped_current_session_id("sess-of-this-turn"):
+        assert build()["HERMES_SESSION_ID"] == "sess-of-this-turn"
+    assert build()["HERMES_SESSION_ID"] == "sess-of-another-turn"  # unbound: the mirror is the fallback
 
 
 def test_slash_force_is_a_person_even_inside_the_agent_process(conn, monkeypatch):

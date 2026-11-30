@@ -2680,6 +2680,11 @@ def _refuse_unowned_completion(conn: sqlite3.Connection, task_id: str):
     return trow
 
 
+# Tool and CLI run this before their own gates (the goal-mode judge) for a caller
+# that names no run, so a refused caller triggers none of them either.
+refuse_unowned_completion = _refuse_unowned_completion
+
+
 def _claim_is_live(trow) -> bool:
     """True when a ``running`` task's claim still protects a run: the worker process
     it spawned exists (PID + start-time fingerprint). A claim whose worker is gone,

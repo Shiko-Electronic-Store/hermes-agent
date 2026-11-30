@@ -757,8 +757,11 @@ def test_review_requested_wake_is_informational_for_the_creator(tmp_path, monkey
 
     wake = _wake_text(adapter)
     assert tid in wake and "handed off for review" in wake
-    assert "Information only: no action is needed from this session" in wake
-    assert "Do not complete, approve or re-create this card" in wake
+    assert "Information only: do not complete, approve or re-create this card from this session" in wake
+    # True on a human-only review board too: it promises no review run and asks for no silence.
+    assert "or a person where no review run picks it up" in wake
+    assert "tell them it was handed off for review" in wake
+    assert "no action is needed" not in wake
     assert "decide the next step" not in wake
     # The handoff summary and the standing no-redecompose guidance still ride along.
     assert "PR ready: https://example.invalid/pr/7" in wake

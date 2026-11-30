@@ -615,6 +615,9 @@ class _KanbanNotification:
         # review run the dispatcher claims for the card (or a human) decides it,
         # so the wake must not invite the woken creator session to "decide the
         # next step" -- it used to answer that by completing the card itself.
+        # The text is chosen from the event kind alone, so it reports the handoff
+        # and promises neither a review run (human-only boards, unassigned cards)
+        # nor that the card is still in review when the wake is read.
         # Mixed batches keep the generic text; their other kinds do need a turn.
         _message_key = ("gateway.kanban.wake.review_message" if self.wake_kinds == {"review_requested"}
                         else "gateway.kanban.wake.message")
