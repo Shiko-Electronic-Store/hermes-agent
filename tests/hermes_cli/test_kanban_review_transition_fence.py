@@ -304,8 +304,11 @@ def test_request_changes_keeps_its_plain_answers_for_cards_that_are_not_under_re
 
 # --- kernel: exhaustive search ---------------------------------------------------------------------
 
-# Every verb a session without a run id can reach (tools and ``hermes kanban`` verbs that are not
-# refused from an agent shell), plus what the board does on its own between two of its calls.
+# The lifecycle verbs a session without a run id can reach (tools and ``hermes kanban`` verbs that
+# are not refused from an agent shell), plus what the board does on its own between two of its
+# calls. Left out on purpose: ``specify`` (triage -> todo; it makes the block-recurrence counter
+# unbounded, so it has its own test below), ``archive`` and ``reclaim`` of a live reviewer (they end
+# the run but never approve the card), and ``complete`` itself, which is the invariant's probe.
 _NOOP_SIGNAL = lambda *a, **kw: None  # noqa: E731
 
 
@@ -435,6 +438,7 @@ def test_no_envless_call_sequence_takes_a_review_card_to_ready_or_done(conn, sta
     conn.execute("PRAGMA synchronous = OFF")  # thousands of restores; durability is not under test
     frontier = [((), _snapshot(conn))]
     seen = {_signature(conn, tid)}
+    statuses = set()
     explored = 0
     while frontier:
         path, snap = frontier.pop(0)
@@ -453,17 +457,22 @@ def test_no_envless_call_sequence_takes_a_review_card_to_ready_or_done(conn, sta
             assert explored < 5000, "state space did not converge"
             here = (*path, name)
             status = _status(conn, tid)
+            statuses.add(status)
             assert status not in ("ready", "done"), f"{start}: {' -> '.join(here)} left the card {status}"
             reached = _snapshot(conn)
             assert not _unowned_complete(conn, tid), (
                 f"{start}: {' -> '.join(here)} then an unowned complete approved the card")
             assert _status(conn, tid) != "done", here
             frontier.append((here, reached))
+        snap.close()
     print(f"{start}: {explored} states reached, {len(seen)} distinct")
     if start == "running_live":
         assert explored == 0, "nothing such a session calls may move a card under a live review run"
     else:
-        assert explored >= 3, "the search must actually move the card"
+        # About 300 states today. A floor well below that still fails if a refactor turns most
+        # verbs into silent refusals and the search stops proving anything.
+        assert explored >= 100, f"the search only reached {explored} states"
+        assert {"review", "running", "blocked", "scheduled", "todo", "triage"} <= statuses, statuses
 
 
 # --- agent tools ---------------------------------------------------------------------------------
@@ -750,3 +759,42 @@ def test_swarm_idempotency_still_reuses_its_own_root(conn):
     again = ks.create_swarm(conn, **kwargs)
     assert again.root_id == first.root_id and again.worker_ids == first.worker_ids
     assert _status(conn, first.root_id) == "done"
+
+
+def test_specifying_a_review_card_out_of_triage_returns_it_to_review(conn):
+    """The unblock-loop breaker routes a twice-blocked review run to ``triage``; ``specify``
+    (``triage -> todo``) must not turn it into ordinary work."""
+    tid = _blocked_review_card(conn, kind=None)
+    assert kb.unblock_task(conn, tid) is True and _status(conn, tid) == "review"
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    assert kb.block_task(conn, tid, reason="still no staging URL",
+                         expected_run_id=kb._current_run_id(conn, tid)) is True
+    assert _status(conn, tid) == "triage"
+
+    assert kb.specify_triage_task(conn, tid, body="clarified by the creator") is True
+    kb.recompute_ready(conn)
+
+    assert _status(conn, tid) == "review"
+    assert not _unowned_complete(conn, tid)
+
+
+def test_events_written_before_the_phase_was_recorded_still_resume_to_review(conn):
+    """Cards parked by the previous code: a ``scheduled`` event with only a reason, and an
+    in-place classification with no ``resume_status``."""
+    tid, run_id = _review_run(conn, live=False)
+    assert kb.schedule_task(conn, tid, reason="parked before the upgrade", expected_run_id=run_id) is True
+    conn.execute("UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'scheduled'",
+                 (json.dumps({"reason": "parked before the upgrade"}), tid))
+    conn.commit()
+    assert kb.unblock_task(conn, tid) is True
+    assert _status(conn, tid) == "review"
+
+    tid = _blocked_review_card(conn, kind=None)
+    assert kb.block_task(conn, tid, reason="typed before the upgrade", kind="needs_input") is True
+    conn.execute(
+        "UPDATE task_events SET payload = ? WHERE id = (SELECT MAX(id) FROM task_events WHERE task_id = ?)",
+        (json.dumps({"kind": "needs_input", "reason": "typed before the upgrade", "classified_in_place": True}),
+         tid))
+    conn.commit()
+    assert not _unowned_complete(conn, tid) and _status(conn, tid) == "blocked"
+    assert kb.unblock_task(conn, tid) is True and _status(conn, tid) == "review"

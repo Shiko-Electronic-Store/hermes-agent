@@ -2019,19 +2019,31 @@ def _resume_status_from_events(conn: sqlite3.Connection, task_id: str) -> str:
     """``review`` when the newest lifecycle event carries a review
     ``resume_status``/``retry_status``/``source_status``, else ``ready`` (legacy).
     Every writer of one of these kinds on a card that may be in its review phase
-    must carry the phase forward: an event without it reads as ``ready``."""
-    row = conn.execute(
-        "SELECT payload FROM task_events "
+    must carry the phase forward: an event without it reads as ``ready``.
+
+    Two writers did not do that before they were fixed, so their old rows are
+    read through: a ``scheduled`` event without ``resume_status`` falls back to
+    the phase of the run it closed, and an in-place ``blocked`` classification
+    without it is skipped in favour of the lifecycle event before it."""
+    rows = conn.execute(
+        "SELECT kind, payload, run_id FROM task_events "
         "WHERE task_id = ? AND kind IN ("
         "'blocked', 'block_loop_detected', 'dependency_wait', 'gave_up', "
         "'unblocked', 'changes_requested', 'review_reopened', 'status', 'reclaimed', "
         "'stale', 'timed_out', 'crashed', 'spawn_failed', 'rate_limited', 'scheduled'"
-        ") ORDER BY id DESC LIMIT 1", (task_id,),
-    ).fetchone()
-    payload = _json_dict(_row_get(row, "payload"))
-    for key in ("resume_status", "retry_status", "source_status"):
-        if payload.get(key) == "review":
-            return "review"
+        ") ORDER BY id DESC LIMIT 8", (task_id,),
+    ).fetchall()
+    for row in rows:
+        payload = _json_dict(row["payload"])
+        if "resume_status" not in payload:
+            if row["kind"] == "blocked" and payload.get("classified_in_place"):
+                continue
+            if row["kind"] == "scheduled" and row["run_id"] is not None:
+                return _retry_status_for_run(conn, task_id, int(row["run_id"]))
+        for key in ("resume_status", "retry_status", "source_status"):
+            if payload.get(key) == "review":
+                return "review"
+        return "ready"
     return "ready"
 
 
