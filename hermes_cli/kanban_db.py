@@ -2760,8 +2760,9 @@ def _claim_protects_run(conn: sqlite3.Connection, task_id: str) -> bool:
 
     * the dispatcher's claim before the worker pid is published (``claimed`` carries
       ``spawning``; workspace resolution -- possibly a slow ``git worktree add`` -- and the
-      spawn run in between), while the claim is unexpired: a dispatcher that died mid-spawn
-      holds the card until ``release_stale_claims`` takes the expired claim back;
+      spawn run in between), while the claim is unexpired AND the dispatcher process that
+      holds the claim (its lock is ``host:pid``) is alive -- one that died mid-spawn protects
+      nothing;
     * a worker another host spawned (the lock is not this host's): its pid means nothing
       here, so an unexpired claim is the only evidence, as ``release_stale_claims`` treats it.
     """
@@ -2786,7 +2787,14 @@ def _claim_protects_run(conn: sqlite3.Connection, task_id: str) -> bool:
     if _latest_event(conn, task_id, "spawned", run_id) is not None:
         return False  # a pid was announced and is gone again: a crashed worker, not a pending spawn
     expires = _to_epoch(row["claim_expires"])
-    return expires is not None and expires > time.time()
+    if expires is None or expires <= time.time():
+        return False
+    try:
+        dispatcher_pid = int(str(row["claim_lock"]).rsplit(":", 1)[1])
+    except (IndexError, ValueError):
+        return True  # not a host:pid lock; the claim's expiry is the only evidence
+    from hermes_cli.kanban_db_dispatch import _pid_alive
+    return _pid_alive(dispatcher_pid)
 
 
 def _claim_is_live(trow) -> bool:
@@ -4018,6 +4026,9 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None, forc
     An archived card counts as a finished parent. While its review is pending
     (:func:`in_review_phase`) archiving would release its children unreviewed and end
     the review run, so it needs ``force=True`` (operator), else :class:`ReviewApprovalError`.
+    Even forced, it does not release them: each child still waiting on it (``todo`` /
+    ``ready``) is parked ``blocked`` as ``needs_input`` (sticky), so starting work on an
+    output nobody reviewed is a second, explicit decision (``unblock`` the child).
 
     Clearing ``worker_pid`` in the DB alone left the OS process running past its
     own archive — it kept executing (and pushing work) against a task nothing
@@ -4030,7 +4041,8 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None, forc
     termination outcome lands as its own ``archive_worker_termination`` event so
     the ``archived`` event stays atomic with the status flip.
     """
-    if not force and in_review_phase(conn, task_id):
+    unreviewed = in_review_phase(conn, task_id)
+    if not force and unreviewed:
         raise ReviewApprovalError(task_id)
     with write_txn(conn):
         row = conn.execute(
@@ -4053,7 +4065,9 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None, forc
             conn, task_id, outcome="reclaimed", status="reclaimed",
             summary="task archived with run still active",
         )
-        _append_event(conn, task_id, "archived", None, run_id=run_id)
+        _append_event(conn, task_id, "archived", {"unreviewed": True} if unreviewed else None, run_id=run_id)
+        if unreviewed:
+            _hold_children_of_unreviewed_parent(conn, task_id)
     if was_running:
         termination = _terminate_reclaimed_worker(prev_pid, prev_lock, signal_fn=signal_fn, started_at=prev_started)
         with write_txn(conn):
@@ -4063,6 +4077,27 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None, forc
     # Reap the workspace on archive too (never-completed tasks kept it forever).
     _cleanup_workspace(conn, task_id)
     return True
+
+
+def _hold_children_of_unreviewed_parent(conn: sqlite3.Connection, parent_id: str) -> None:
+    """Park every child still waiting on ``parent_id`` as a sticky ``needs_input`` block.
+    Caller holds the write txn. ``recompute_ready`` never promotes a sticky block."""
+    children = conn.execute(
+        "SELECT t.id FROM task_links l JOIN tasks t ON t.id = l.child_id "
+        "WHERE l.parent_id = ? AND t.status IN ('todo', 'ready')", (parent_id,),
+    ).fetchall()
+    for child in children:
+        held = conn.execute(
+            "UPDATE tasks SET status = 'blocked', block_kind = 'needs_input', block_recurrences = 1 "
+            "WHERE id = ? AND status IN ('todo', 'ready')", (child["id"],),
+        ).rowcount
+        if held:
+            _append_event(conn, child["id"], "blocked", {
+                "kind": "needs_input", "resume_status": "ready",
+                "reason": f"parent {parent_id} was archived before its review gave a verdict; "
+                          f"unblock this card to start on its output anyway",
+                "unreviewed_parent": parent_id,
+            })
 
 
 def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:

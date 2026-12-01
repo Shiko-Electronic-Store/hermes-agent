@@ -382,3 +382,40 @@ def test_a_review_run_arrives_in_review_not_ready(kanban_root, tmp_path):
     tasks = _tasks_by_title(result["board"])
     assert tasks["reviewed task"]["status"] == "review"
     assert tasks["plain task"]["status"] == "ready"
+
+
+
+def test_an_archive_exported_by_the_old_code_brings_review_runs_back_in_review(kanban_root, tmp_path):
+    """The old export scrub sent a running review run to ``ready`` and marked the run
+    ``released``; importing such an archive must not turn it into plain work."""
+    kb.create_board("alpha", name="Alpha Board")
+    with kbc.connect_closing(board="alpha") as conn:
+        tid = kb.create_task(conn, title="reviewed task", assignee="coder")
+        assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+        assert kb.request_review(conn, tid, summary="ready", reviewer="coder",
+                                 expected_run_id=kb._current_run_id(conn, tid)) is True
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    archive = kt.export_board("alpha", str(tmp_path / "alpha"))["archive"]
+
+    # What the pre-change exporter wrote for that card.
+    import tarfile, tempfile, sqlite3 as _sqlite3, os as _os
+    work = Path(tempfile.mkdtemp(dir=tmp_path))
+    with tarfile.open(archive) as tf:
+        tf.extractall(work)
+    dbs = [p for p in work.rglob("*.db")]
+    assert dbs, list(work.rglob("*"))
+    raw = _sqlite3.connect(dbs[0])
+    assert raw.execute("SELECT status FROM tasks WHERE title = 'reviewed task'").fetchone()[0] == "review"
+    raw.execute("UPDATE tasks SET status = 'ready' WHERE title = 'reviewed task'")
+    raw.commit()
+    raw.execute("PRAGMA journal_mode = DELETE")  # import moves kanban.db alone: fold the WAL in
+    raw.close()
+    assert not any(p.name.endswith("-wal") for p in work.rglob("*"))
+    _os.remove(archive)
+    with tarfile.open(archive, "w:gz" if str(archive).endswith("gz") else "w") as tf:
+        for member in sorted(work.iterdir()):
+            tf.add(member, arcname=member.name)
+
+    kanban_root("target")
+    result = kt.import_board(archive)
+    assert _tasks_by_title(result["board"])["reviewed task"]["status"] == "review"

@@ -54,7 +54,7 @@ def goal_loop_run_id(conn, task_id: str):
     """The run a goal-loop worker owns when ``HERMES_KANBAN_RUN_ID`` is missing or malformed:
     the card's current run, but only while its claim lock is the one the dispatcher handed
     this worker (``HERMES_KANBAN_CLAIM_LOCK``) AND the run's published worker is this process
-    (or the launcher that started it). The lock alone is the dispatcher's ``host:pid``, shared by
+    or one of its ancestors (the launcher that started it). The lock alone is the dispatcher's ``host:pid``, shared by
     every claim it makes, so it cannot tell this run from a successor's. None when unproven."""
     lock = (os.environ.get("HERMES_KANBAN_CLAIM_LOCK") or "").strip()
     if not lock:
@@ -65,9 +65,26 @@ def goal_loop_run_id(conn, task_id: str):
         "WHERE t.id = ? AND t.status = 'running' AND t.claim_lock = ?",
         (task_id, lock),
     ).fetchone()
-    if row is None or row["worker_pid"] not in (os.getpid(), os.getppid()):
+    if row is None or row["worker_pid"] not in _own_process_chain():
         return None
     return int(row["current_run_id"])
+
+
+def _own_process_chain(depth: int = 8) -> set:
+    """This process and its ancestors (the dispatcher publishes its launcher's pid, which can
+    be a wrapper a few levels up). Linux ``/proc``; elsewhere this process and its parent."""
+    chain = {os.getpid(), os.getppid()}
+    pid = os.getppid()
+    for _ in range(depth):
+        try:
+            with open(f"/proc/{pid}/stat", "r", encoding="utf-8") as fh:
+                pid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            break
+        if pid <= 1:
+            break
+        chain.add(pid)
+    return chain
 
 
 def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None) -> None:

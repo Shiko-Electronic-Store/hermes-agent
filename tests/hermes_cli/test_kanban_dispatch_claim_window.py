@@ -210,3 +210,21 @@ def test_a_worker_on_another_host_is_protected_while_its_claim_is_unexpired(kanb
         with kb.write_txn(conn):
             conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(_time.time()) - 1, tid))
         assert kb._claim_protects_run(conn, tid) is False
+
+
+
+def test_a_dead_dispatcher_stops_protecting_its_pending_spawn_at_once(kanban_home):
+    """The claim lock is the dispatcher's ``host:pid``. A dispatcher that died mid-spawn does not
+    hold the card until the claim expires."""
+    import subprocess
+    import sys
+    gone = subprocess.Popen([sys.executable, "-c", "pass"])
+    gone.wait()
+    with kbc.connect() as conn:
+        tid = _review_card(conn)
+        host = kb._host_prefix()
+        assert kb.claim_review_task(conn, tid, claimer=f"{host}{gone.pid}", spawning=True) is not None
+        assert kb._claim_protects_run(conn, tid) is False
+        tid = _review_card(conn)
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id(), spawning=True) is not None
+        assert kb._claim_protects_run(conn, tid) is True  # this test process is the live dispatcher

@@ -311,3 +311,23 @@ def test_goal_loop_resolves_its_run_from_the_claim_lock_when_the_run_id_is_missi
         kbd._set_worker_pid(conn, tid, _os.getpid())  # this process is the run's worker
         assert goal_loop_run_id(conn, tid) == run_id
         assert kb.block_task(conn, tid, reason="judge: unachievable", expected_run_id=run_id) is True
+
+
+
+def test_goal_loop_accepts_a_launcher_further_up_its_process_chain(kanban_home, monkeypatch):
+    from hermes_cli import cli_single_query as csq
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="goal", assignee="dev")
+        task = kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        kbd._set_worker_pid(conn, tid, 424242)  # a wrapper some levels above this process
+        monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", task.claim_lock)
+        assert csq.goal_loop_run_id(conn, tid) is None
+        with monkeypatch.context() as m:
+            m.setattr(csq, "_own_process_chain", lambda depth=8: {1111, 424242})
+            assert csq.goal_loop_run_id(conn, tid) == run_id
+    import os as _os
+    chain = csq._own_process_chain()
+    assert _os.getpid() in chain and _os.getppid() in chain

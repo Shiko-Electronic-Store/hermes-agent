@@ -107,6 +107,17 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
     for tid in review_runs:
         conn.execute("UPDATE tasks SET status = 'review' WHERE id = ? AND status = 'running'", (tid,))
     conn.execute("UPDATE tasks SET status = 'ready' WHERE status = 'running'")
+    # Archives exported before the phase was kept: the old scrub sent a running review run
+    # to ``ready`` and marked its run ``released``. A ``ready`` card whose newest run is such a
+    # released review run is put back in ``review``.
+    for row in conn.execute(
+        "SELECT t.id, e.payload FROM tasks t "
+        "JOIN task_runs r ON r.id = (SELECT MAX(id) FROM task_runs WHERE task_id = t.id) "
+        "JOIN task_events e ON e.task_id = t.id AND e.run_id = r.id AND e.kind = 'claimed' "
+        "WHERE t.status = 'ready' AND r.status = 'released'"
+    ).fetchall():
+        if _claimed_from_review(row[1]):
+            conn.execute("UPDATE tasks SET status = 'review' WHERE id = ? AND status = 'ready'", (row[0],))
     conn.execute(
         """
         UPDATE task_runs

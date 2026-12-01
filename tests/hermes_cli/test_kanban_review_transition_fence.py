@@ -1237,3 +1237,27 @@ def test_a_crash_trip_never_blocks_a_card_running_under_a_successor(conn):
     before = _kinds(conn, tid)
     assert kbd._record_task_failure(conn, tid, "old worker crashed", outcome="crashed", force_trip=True) is False
     assert _status(conn, tid) == "running" and _run_open(conn, run_id) and _kinds(conn, tid) == before
+
+
+
+def test_a_forced_archive_of_a_card_under_review_keeps_its_children_gated(conn):
+    """The operator may archive an unreviewed card, but starting the work that depends on it is
+    a second, explicit decision: its waiting children are parked as a sticky block."""
+    tid = _parked_review_card(conn)
+    todo_child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    assert _status(conn, todo_child) == "todo"
+
+    assert kb.archive_task(conn, tid, force=True) is True
+    kb.recompute_ready(conn)
+
+    assert _status(conn, todo_child) == "blocked"
+    assert _last_payload(conn, todo_child, "blocked")["unreviewed_parent"] == tid
+    assert kb.unblock_task(conn, todo_child) is True
+    assert _status(conn, todo_child) == "ready"
+
+
+def test_archiving_a_reviewed_or_ordinary_card_still_releases_its_children(conn):
+    plain = kb.create_task(conn, title="plain", assignee="dev")
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[plain])
+    assert kb.archive_task(conn, plain) is True
+    assert _status(conn, child) == "ready"
