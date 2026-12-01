@@ -34,7 +34,10 @@ def fake_server():
                 return
             with sock:
                 try:
-                    state["seen"].append(bs.recv_frame(sock))
+                    frame = bs.recv_frame(sock)
+                    if frame is None:  # the client hung up without sending
+                        continue
+                    state["seen"].append(frame)
                     bs.send_frame(sock, state["reply"])
                 except OSError:
                     pass
@@ -74,11 +77,17 @@ def test_refusals_keep_their_server_side_type(fake_server, remote_type, cls):
     state["reply"] = {"ok": False, "error": {"type": remote_type, "message": "no"}}
 
     with pytest.raises(cls) as info:
-        BoardClient(path).call("complete_task", "t1")
+        BoardClient(path, expected_server_uid=os.getuid()).call("complete_task", "t1")
     assert info.value.remote_type == remote_type
     assert isinstance(info.value, PermissionError) is (cls is BoardPolicyError)
 
 
 def test_no_server_is_unavailable_not_a_crash(tmp_path):
     with pytest.raises(BoardUnavailable):
-        BoardClient(tmp_path / "no-such.sock").call("create_task", title="x")
+        BoardClient(tmp_path / "no-such.sock", expected_server_uid=os.getuid()).call("create_task", title="x")
+
+
+@pytest.mark.parametrize("uid", [None, True, "0"])
+def test_the_board_accounts_uid_is_mandatory(uid):
+    with pytest.raises(TypeError):
+        BoardClient("/nonexistent/board.sock", expected_server_uid=uid)

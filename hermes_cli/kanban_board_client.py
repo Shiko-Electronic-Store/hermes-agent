@@ -4,7 +4,7 @@ One request per call over a Unix socket. The server decides who the caller is fr
 peer uid, so nothing here asserts an identity: ``force`` is sent as intent and refused unless the caller's
 account is an operator's. The client checks the other direction: when ``expected_server_uid`` is given, it
 refuses to talk to a socket whose listener runs as anyone else, so an agent cannot stand up a look-alike
-server and collect operator requests or run tokens.
+server and collect operator requests or run tokens. ``expected_server_uid`` is therefore mandatory.
 """
 from __future__ import annotations
 
@@ -42,8 +42,9 @@ _POLICY_TYPES = frozenset({"PolicyRefused", "RunTokenError"})
 
 
 class BoardClient:
-    def __init__(self, socket_path: Path | str, *, expected_server_uid: Optional[int] = None,
-                 timeout: float = 60.0):
+    def __init__(self, socket_path: Path | str, *, expected_server_uid: int, timeout: float = 60.0):
+        if isinstance(expected_server_uid, bool) or not isinstance(expected_server_uid, int):
+            raise TypeError("expected_server_uid must be the board account's uid")
         self.socket_path = str(socket_path)
         self.expected_server_uid = expected_server_uid
         self.timeout = timeout
@@ -56,13 +57,15 @@ class BoardClient:
         except OSError as exc:
             sock.close()
             raise BoardUnavailable(f"kanban board server not reachable at {self.socket_path}: {exc}") from None
-        if self.expected_server_uid is not None:
+        try:
             uid = peer_uid(sock)
-            if uid != self.expected_server_uid:
-                sock.close()
-                raise BoardUnavailable(
-                    f"{self.socket_path} is served by uid {uid}, not the board account "
-                    f"(uid {self.expected_server_uid}); refusing to talk to it")
+        except OSError:
+            uid = None
+        if uid != self.expected_server_uid:  # checked before a single byte is sent
+            sock.close()
+            raise BoardUnavailable(
+                f"{self.socket_path} is served by uid {uid}, not the board account "
+                f"(uid {self.expected_server_uid}); refusing to talk to it")
         return sock
 
     def call(self, verb: str, *args: Any, board: Optional[str] = None, run_token: Optional[str] = None,

@@ -1,28 +1,33 @@
 """Kanban board server: the one writer of the board DB when agents run as their own OS user.
 
 Boundary mode (opt-in, POSIX only). The board's files belong to the server's account; agents keep a
-read-only view of the DB file (a ``?mode=ro`` WAL reader needs no write access while this process keeps a
-connection open) and send every write here over a Unix socket. Who is asking is never taken from the
-request: the kernel reports the peer uid of the connection (``SO_PEERCRED`` / ``getpeereid``), and the
-config maps it to a principal.
+read-only view of the DB file (a ``?mode=ro`` WAL reader needs no write access while some connection keeps
+``-wal``/``-shm`` alive, which this server's keeper connections do) and send every write here over a Unix
+socket. Who is asking is never taken from the request: the kernel reports the peer uid of the connection
+(``SO_PEERCRED`` / ``getpeereid``), and the config maps it to a principal.
 
 * ``operator`` -- a person's uid listed in ``operator_uids``. Any registered verb, ``force`` included.
 * ``agent`` -- a uid listed in ``agent_uids`` (the gateway, its managed workers and their shells). Never
-  ``force``; never a caller-supplied run id. A run-bound verb (one that can end a run) runs as the owning
+  ``force``; never a caller-supplied run id. A run-bound verb (one that can end a run) acts as the owning
   run only when the request carries that run's token, which this server minted at claim time and stores
-  only as a hash (``board_run_tokens``); ``expected_run_id`` is then derived here. Without a token the verb
-  runs run-less, where the kernel's own fences (``LiveClaimError``, ``ReviewApprovalError``) apply. Verbs
-  with no kernel fence that can move a card out of its review phase or release its children are refused
-  while ``in_review_phase`` holds.
-* anything else -- refused.
+  only as a hash (``board_run_tokens``); the run id is then derived here. Without a token a run-bound verb
+  is refused while its card is in the review phase (only the review run or the operator ends a review), and
+  elsewhere runs run-less under the kernel's own fences. Verbs with no kernel fence that can move a card out
+  of its review phase or release its children are refused while ``in_review_phase`` holds.
+* anything else -- refused before its request is read.
 
 Claims (``claim_task``, ``claim_review_task``) are not registered verbs: a claim yields a run that can
 approve a review, so only the server's own dispatcher issues them (:func:`issue_run_token`).
 
-Every event a verb writes is attributed to the authenticated caller in ``board_event_actors``.
+Every event a verb writes is attributed to the authenticated caller in ``board_event_actors``, inside the
+verb's own transaction (a TEMP trigger on the request's connection), so other writers are never stamped.
+
+Every call runs against one resolved board: the request's ``board`` (or the server's current board), pinned
+with ``scoped_current_board`` and injected into the kernel's own ``board`` parameters, which callers may not
+set. The server refuses to start with ``HERMES_KANBAN_*`` path pins in its environment.
 
 Wire format: a 4-byte big-endian length, then a UTF-8 JSON object, both ways. Request
-``{"verb", "args", "kwargs", "board", "run_token"}``; reply ``{"ok": true, "result"}`` or
+``{"v", "verb", "args", "kwargs", "board", "run_token"}``; reply ``{"ok": true, "result"}`` or
 ``{"ok": false, "error": {"type", "message"}}``. ``bytes`` travel as ``{"__bytes__": <base64>}``.
 
 Run with ``python -m hermes_cli.kanban_board_server --config /etc/hermes/board-server.yaml``.
@@ -31,6 +36,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import binascii
 import dataclasses
 import hashlib
 import hmac
@@ -41,6 +47,7 @@ import os
 import secrets
 import socket
 import socketserver
+import sqlite3
 import stat
 import struct
 import sys
@@ -53,9 +60,16 @@ logger = logging.getLogger(__name__)
 
 PROTOCOL_VERSION = 1
 MAX_FRAME_BYTES = 48 * 1024 * 1024
+# An agent's request carries at most one attachment (base64, so 4/3 of it) plus ordinary arguments.
+AGENT_FRAME_OVERHEAD_BYTES = 256 * 1024
 DEFAULT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
+DEFAULT_IO_TIMEOUT_S = 30.0
+DEFAULT_MAX_CONNECTIONS = 64
 OPERATOR = "operator"
 AGENT = "agent"
+# Path pins a worker gets; the server resolves boards itself and must not inherit any of them.
+REFUSED_ENV_PINS = ("HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_KANBAN_WORKSPACES_ROOT",
+                    "HERMES_KANBAN_ATTACHMENTS_ROOT")
 
 _TABLES_SQL = (
     "CREATE TABLE IF NOT EXISTS board_run_tokens ("
@@ -64,6 +78,12 @@ _TABLES_SQL = (
     "CREATE TABLE IF NOT EXISTS board_event_actors ("
     " event_id INTEGER PRIMARY KEY, actor TEXT NOT NULL)",
 )
+_ACTOR_SQL = (
+    "CREATE TEMP TABLE IF NOT EXISTS board_actor_ctx (actor TEXT NOT NULL)",
+    "CREATE TEMP TRIGGER IF NOT EXISTS board_actor_attr AFTER INSERT ON main.task_events BEGIN"
+    " INSERT OR IGNORE INTO board_event_actors (event_id, actor) SELECT NEW.id, actor FROM board_actor_ctx;"
+    " END",
+)
 
 # Parameters an agent may never pass, whatever the verb: the override itself, a run identity the server
 # derives from the token, process control, and knobs that would change the kernel's own bookkeeping.
@@ -71,8 +91,9 @@ AGENT_DENIED_PARAMS = frozenset({
     "force", "expected_run_id", "expected_child_run_id", "signal_fn", "claimer", "ttl_seconds",
     "spawning", "force_trip", "failure_limit", "infrastructure", "fire_lifecycle_hook",
 })
-# Never accepted from anyone: not representable on the wire, and the server's defaults apply.
-ALWAYS_DENIED_PARAMS = frozenset({"signal_fn", "conn"})
+# Never accepted from anyone: not representable on the wire, or derived by the server (``board`` is the
+# request's resolved board).
+ALWAYS_DENIED_PARAMS = frozenset({"signal_fn", "conn", "board"})
 
 
 class BoardServerError(Exception):
@@ -92,13 +113,13 @@ class BadRequest(BoardServerError, ValueError):
 
 
 class ConfigError(BoardServerError):
-    """The server config is unsafe or inconsistent."""
+    """The server config or its environment is unsafe or inconsistent."""
 
 
 # --- verb registry -----------------------------------------------------------------------------------
 
 ALLOW = "allow"            # agent may call it (denied params still apply)
-RUN_BOUND = "run_bound"    # agent: token optional; with a token the run id is derived from it
+RUN_BOUND = "run_bound"    # agent: token optional outside review; with a token the run id is derived
 TOKEN_REQUIRED = "token"   # agent: a valid token for the card's current run is mandatory
 NOT_IN_REVIEW = "not_in_review"  # agent: refused while any named card is in its review phase
 OPERATOR_ONLY = "operator_only"
@@ -110,7 +131,7 @@ class Verb:
     resolve: Callable[[], Callable[..., Any]]
     agent: str
     task_params: tuple[str, ...] = ("task_id",)
-    # Where the derived run id goes (RUN_BOUND / TOKEN_REQUIRED); None = the verb has no run parameter.
+    # Where the derived run id goes (RUN_BOUND / TOKEN_REQUIRED).
     run_param: Optional[str] = None
     # Param that names the card whose run the token must match (defaults to the first task param).
     token_task_param: Optional[str] = None
@@ -196,8 +217,12 @@ class BoardServerConfig:
     socket_path: Optional[str] = None
     socket_group: Optional[str] = None
     max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES
+    max_connections: int = DEFAULT_MAX_CONNECTIONS
+    io_timeout_s: float = DEFAULT_IO_TIMEOUT_S
 
     def __post_init__(self):
+        if not isinstance(self.allow_root, bool):
+            raise ConfigError(f"allow_root must be true or false, not {self.allow_root!r}")
         overlap = self.operator_uids & self.agent_uids
         if overlap:
             raise ConfigError(f"uids {sorted(overlap)} are listed as both operator and agent")
@@ -205,6 +230,15 @@ class BoardServerConfig:
             raise ConfigError("uid 0 cannot be an agent uid")
         if not self.operator_uids and not self.allow_root:
             raise ConfigError("no operator: set operator_uids (or allow_root)")
+        for name in ("max_attachment_bytes", "max_connections"):
+            value = getattr(self, name)
+            if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+                raise ConfigError(f"{name} must be a positive integer, not {value!r}")
+        if isinstance(self.io_timeout_s, bool) or not isinstance(self.io_timeout_s, (int, float)) \
+                or self.io_timeout_s <= 0:
+            raise ConfigError(f"io_timeout_s must be a positive number, not {self.io_timeout_s!r}")
+        if self.socket_group is not None and not isinstance(self.socket_group, str):
+            raise ConfigError("socket_group must be a group name")
 
     def principal_for(self, uid: Optional[int]) -> Optional[str]:
         if uid is None:
@@ -214,6 +248,11 @@ class BoardServerConfig:
         if uid in self.agent_uids:
             return AGENT
         return None
+
+    def frame_limit(self, principal: str) -> int:
+        if principal == OPERATOR:
+            return MAX_FRAME_BYTES
+        return min(MAX_FRAME_BYTES, -(-self.max_attachment_bytes // 3) * 4 + AGENT_FRAME_OVERHEAD_BYTES)
 
 
 def _uid_list(raw: Any, key: str) -> frozenset[int]:
@@ -249,44 +288,40 @@ def _check_config_file_is_trusted(path: Path) -> None:
 
 def load_config(path: Path) -> BoardServerConfig:
     path = Path(path)
-    _check_config_file_is_trusted(path)
-    text = path.read_text(encoding="utf-8-sig")
     try:
-        import yaml
-        data = yaml.safe_load(text)
-    except ImportError:
-        data = json.loads(text)
+        _check_config_file_is_trusted(path)
+        text = path.read_text(encoding="utf-8-sig")
+    except OSError as exc:
+        raise ConfigError(f"cannot read {path}: {exc}") from None
+    try:
+        import hermes_yaml
+        data = hermes_yaml.safe_load(text)
+    except Exception as exc:  # any YAML (or JSON, which is YAML) parse failure
+        raise ConfigError(f"{path}: not valid YAML: {exc}") from None
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: expected a mapping")
+    known = {"operator_uids", "agent_uids", "allow_root", "socket_path", "socket_group",
+             "max_attachment_bytes", "max_connections", "io_timeout_s"}
+    unknown = set(data) - known
+    if unknown:
+        raise ConfigError(f"{path}: unknown keys {sorted(unknown)}")
     return BoardServerConfig(
         operator_uids=_uid_list(data.get("operator_uids"), "operator_uids"),
         agent_uids=_uid_list(data.get("agent_uids"), "agent_uids"),
-        allow_root=bool(data.get("allow_root", False)),
+        allow_root=data.get("allow_root", False),
         socket_path=data.get("socket_path"),
         socket_group=data.get("socket_group"),
-        max_attachment_bytes=int(data.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES)),
+        max_attachment_bytes=data.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES),
+        max_connections=data.get("max_connections", DEFAULT_MAX_CONNECTIONS),
+        io_timeout_s=data.get("io_timeout_s", DEFAULT_IO_TIMEOUT_S),
     )
 
 
 # --- run tokens and actors ---------------------------------------------------------------------------
 
-_TABLES_READY: set[str] = set()
-_TABLES_LOCK = threading.Lock()
-
-
-def _db_key(conn) -> str:
-    row = conn.execute("PRAGMA database_list").fetchone()
-    return str(row[2] if row is not None else id(conn))
-
-
 def ensure_tables(conn) -> None:
-    key = _db_key(conn)
-    with _TABLES_LOCK:
-        if key in _TABLES_READY:
-            return
-        for sql in _TABLES_SQL:
-            conn.execute(sql)
-        _TABLES_READY.add(key)
+    for sql in _TABLES_SQL:
+        conn.execute(sql)
 
 
 def _hash_token(token: str) -> str:
@@ -328,17 +363,12 @@ def verify_run_token(conn, task_id: str, token: str) -> tuple[int, Optional[str]
     return run_id, claim_lock
 
 
-def _max_event_id(conn) -> int:
-    return int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM task_events").fetchone()[0])
-
-
-def _record_actor(conn, after_id: int, actor: str) -> None:
-    from hermes_cli.kanban_db_connect import write_txn
-    with write_txn(conn):
-        conn.execute(
-            "INSERT OR IGNORE INTO board_event_actors (event_id, actor) "
-            "SELECT id, ? FROM task_events WHERE id > ?", (actor, after_id),
-        )
+def _bind_actor(conn, actor: str) -> None:
+    """Attribute every event this connection writes from now on to ``actor``, in the writing txn."""
+    for sql in _ACTOR_SQL:
+        conn.execute(sql)
+    conn.execute("DELETE FROM temp.board_actor_ctx")
+    conn.execute("INSERT INTO temp.board_actor_ctx (actor) VALUES (?)", (actor,))
 
 
 # --- wire --------------------------------------------------------------------------------------------
@@ -364,7 +394,10 @@ def to_wire(value: Any) -> Any:
 def from_wire(value: Any) -> Any:
     if isinstance(value, dict):
         if set(value) == {"__bytes__"}:
-            return base64.b64decode(value["__bytes__"], validate=True)
+            try:
+                return base64.b64decode(value["__bytes__"], validate=True)
+            except (binascii.Error, TypeError, ValueError):
+                raise BadRequest("malformed __bytes__ value") from None
         return {k: from_wire(v) for k, v in value.items()}
     if isinstance(value, list):
         return [from_wire(v) for v in value]
@@ -381,24 +414,27 @@ def send_frame(sock: socket.socket, obj: Any) -> None:
 def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
     buf = bytearray()
     while len(buf) < n:
-        chunk = sock.recv(n - len(buf))
+        chunk = sock.recv(min(n - len(buf), 1 << 20))
         if not chunk:
             return None
         buf.extend(chunk)
     return bytes(buf)
 
 
-def recv_frame(sock: socket.socket) -> Optional[Any]:
+def recv_frame(sock: socket.socket, limit: int = MAX_FRAME_BYTES) -> Optional[Any]:
     head = _recv_exact(sock, 4)
     if head is None:
         return None
     (size,) = struct.unpack(">I", head)
-    if size > MAX_FRAME_BYTES:
-        raise BadRequest(f"frame of {size} bytes exceeds {MAX_FRAME_BYTES}")
+    if size > limit:
+        raise BadRequest(f"frame of {size} bytes exceeds this caller's limit of {limit}")
     body = _recv_exact(sock, size)
     if body is None:
         raise BadRequest("connection closed mid-frame")
-    return json.loads(body.decode("utf-8"))
+    try:
+        return json.loads(body.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError, RecursionError) as exc:
+        raise BadRequest(f"frame is not valid JSON: {type(exc).__name__}") from None
 
 
 def peer_uid(sock: socket.socket) -> Optional[int]:
@@ -414,26 +450,25 @@ class BoardServer:
     def __init__(self, config: BoardServerConfig):
         self.config = config
         self._lock = threading.Lock()
-        self._keepers: dict[str, Any] = {}
+        self._keepers: dict[str, sqlite3.Connection] = {}
 
-    def _connect(self, board: Optional[str]):
-        from hermes_cli import kanban_db as kb
-        from hermes_cli import kanban_db_connect as kbc
-        slug = kb._normalize_board_slug(board) if board is not None else None
-        if slug is not None and not kb.board_exists(slug):
-            raise BadRequest(f"no such board: {slug}")
-        key = slug or ""
-        if key not in self._keepers:
-            # Held open for the server's life: the last connection closing would remove -wal/-shm, and a
-            # read-only agent cannot recreate them.
-            self._keepers[key] = kbc.connect(board=slug)
-            ensure_tables(self._keepers[key])
-        return kbc.connect(board=slug)
+    def _keep_open(self, db_path: Path) -> None:
+        """Hold a connection on each board for the server's life: when the last one closes SQLite removes
+        ``-wal``/``-shm``, and a read-only agent cannot recreate them."""
+        key = str(db_path)
+        if key in self._keepers:
+            return
+        keeper = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, check_same_thread=False)
+        keeper.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
+        self._keepers[key] = keeper
 
     def close(self) -> None:
         with self._lock:
-            for keeper in self._keepers.values():
-                keeper.close()
+            for key, keeper in list(self._keepers.items()):
+                try:
+                    keeper.close()
+                except sqlite3.Error:
+                    logger.exception("board server: closing the keeper for %s failed", key)
             self._keepers.clear()
 
     def handle(self, uid: Optional[int], request: Any) -> dict:
@@ -441,16 +476,28 @@ class BoardServer:
             return {"ok": True, "result": to_wire(self._handle(uid, request))}
         except Exception as exc:  # relayed to the caller; the server keeps serving
             if not isinstance(exc, (BoardServerError, ValueError, LookupError, TypeError, PermissionError)):
-                logger.exception("board server: %s failed", (request or {}).get("verb") if isinstance(request, dict) else "?")
+                verb = request.get("verb") if isinstance(request, dict) else "?"
+                logger.exception("board server: %s failed", verb)
             return {"ok": False, "error": {"type": type(exc).__name__, "message": str(exc)}}
 
+    def _resolve_board(self, board: Any) -> str:
+        from hermes_cli import kanban_db as kb
+        if board is not None and not isinstance(board, str):
+            raise BadRequest("board must be a string")
+        slug = kb._normalize_board_slug(board) if board else kb.get_current_board()
+        if not kb.board_exists(slug):
+            raise BadRequest(f"no such board: {slug}")
+        return slug
+
     def _handle(self, uid: Optional[int], request: Any) -> Any:
+        from hermes_cli import kanban_db as kb
+        from hermes_cli import kanban_db_connect as kbc
         principal = self.config.principal_for(uid)
         if principal is None:
             raise PolicyRefused(f"peer uid {uid} is not an operator or agent of this board")
         if not isinstance(request, dict):
             raise BadRequest("request must be a JSON object")
-        if request.get("v", PROTOCOL_VERSION) != PROTOCOL_VERSION:
+        if request.get("v") != PROTOCOL_VERSION:
             raise BadRequest(f"protocol version {request.get('v')!r} not supported")
         verb = VERBS.get(str(request.get("verb")))
         if verb is None:
@@ -464,63 +511,62 @@ class BoardServer:
             raise BadRequest("run_token must be a string")
         if principal == AGENT and verb.agent == OPERATOR_ONLY:
             raise PolicyRefused(f"{verb.name} needs the operator account (peer uid {uid} is an agent)")
-
         if principal == AGENT and verb.name == "promote_task":
             if "actor" in kwargs:
                 raise PolicyRefused("promote_task: an agent may not name the actor")
             kwargs["actor"] = f"agent:{uid}"  # promote_task records it; the caller cannot choose it
+
         fn = verb.resolve()
         with self._lock:
-            conn = self._connect(request.get("board"))
-            try:
-                bound = self._bind(fn, conn, args, kwargs)
-                if principal == AGENT:
-                    self._apply_agent_policy(verb, conn, bound, run_token, uid)
-                else:
-                    self._apply_operator_defaults(verb, bound)
-                before = _max_event_id(conn)
-                actor = f"{principal}:{uid}"
+            slug = self._resolve_board(request.get("board"))
+            with kb.scoped_current_board(slug):
+                conn = kbc.connect(board=slug)
                 try:
+                    self._keep_open(kb.kanban_db_path(board=slug).resolve())
+                    ensure_tables(conn)
+                    bound = self._bind(fn, conn, args, kwargs, slug)
+                    if principal == AGENT:
+                        self._apply_agent_policy(verb, conn, bound, run_token, uid)
+                    elif verb.name == "store_attachment_bytes":
+                        self._cap_attachment(bound)
+                    _bind_actor(conn, f"{principal}:{uid}")
                     return fn(*bound.args, **bound.kwargs)
                 finally:
-                    try:
-                        _record_actor(conn, before, actor)
-                    except Exception:  # the audit row is best effort; never mask the verb's own result
-                        logger.exception("board server: could not attribute events after %d to %s",
-                                         before, actor)
-            finally:
-                conn.close()
+                    conn.close()
 
     @staticmethod
-    def _bind(fn, conn, args, kwargs) -> inspect.BoundArguments:
+    def _bind(fn, conn, args, kwargs, slug: str) -> inspect.BoundArguments:
         bad = ALWAYS_DENIED_PARAMS & set(kwargs)
         if bad:
             raise BadRequest(f"parameter(s) {sorted(bad)} cannot be sent")
+        signature = inspect.signature(fn)
         try:
-            bound = inspect.signature(fn).bind(conn, *args, **kwargs)
+            bound = signature.bind(conn, *args, **kwargs)
         except TypeError as exc:
             raise BadRequest(f"bad arguments: {exc}") from None
+        positional_denied = ALWAYS_DENIED_PARAMS & (set(bound.arguments) - {"conn"})
+        if positional_denied:
+            raise BadRequest(f"parameter(s) {sorted(positional_denied)} cannot be sent")
+        if "board" in signature.parameters:
+            bound.arguments["board"] = slug  # the kernel resolves board paths from it
         for name in ("comment",):  # tuple-typed params arrive as JSON lists
             if isinstance(bound.arguments.get(name), list):
                 bound.arguments[name] = tuple(bound.arguments[name])
         return bound
 
-    def _apply_operator_defaults(self, verb: Verb, bound: inspect.BoundArguments) -> None:
-        if verb.name == "store_attachment_bytes":
-            self._cap_attachment(bound)
-
     def _cap_attachment(self, bound: inspect.BoundArguments) -> None:
         cap = self.config.max_attachment_bytes
         requested = bound.arguments.get("max_bytes")
-        bound.arguments["max_bytes"] = cap if requested is None else min(int(requested), cap)
-        data = bound.arguments.get("data")
-        if not isinstance(data, (bytes, bytearray)):
+        if requested is not None and (isinstance(requested, bool) or not isinstance(requested, int)):
+            raise BadRequest("store_attachment_bytes: max_bytes must be an integer")
+        bound.arguments["max_bytes"] = cap if requested is None else min(requested, cap)
+        if not isinstance(bound.arguments.get("data"), (bytes, bytearray)):
             raise BadRequest("store_attachment_bytes: data must be bytes")
 
     def _apply_agent_policy(self, verb: Verb, conn, bound: inspect.BoundArguments,
                             run_token: Optional[str], uid: int) -> None:
         from hermes_cli import kanban_db as kb
-        sent = set(bound.arguments) - {"conn"}
+        sent = set(bound.arguments) - {"conn", "board"}
         denied = sent & AGENT_DENIED_PARAMS
         if denied:
             raise PolicyRefused(
@@ -540,17 +586,22 @@ class BoardServer:
 
         if verb.agent in (RUN_BOUND, TOKEN_REQUIRED):
             token_task = verb.token_task_param or verb.task_params[0]
-            tid = bound.arguments.get(token_task)
+            tid = str(bound.arguments.get(token_task))
             if run_token is None:
                 if verb.agent == TOKEN_REQUIRED:
                     raise RunTokenError(f"{verb.name} needs the run token of {tid}'s current run")
+                if kb.in_review_phase(conn, tid):
+                    raise RunTokenError(
+                        f"{verb.name}: {tid} is in its review phase; only its review run (with the run "
+                        f"token) or the operator account can act on it")
             else:
-                run_id, claim_lock = verify_run_token(conn, str(tid), run_token)
+                run_id, claim_lock = verify_run_token(conn, tid, run_token)
                 if verb.run_param == "claimer":
                     bound.arguments["claimer"] = claim_lock
                 elif verb.run_param == "run_id":
-                    if int(bound.arguments["run_id"]) != run_id:
-                        raise RunTokenError(f"{verb.name}: run {bound.arguments['run_id']} is not the token's run")
+                    named = bound.arguments.get("run_id")
+                    if isinstance(named, bool) or not isinstance(named, int) or named != run_id:
+                        raise RunTokenError(f"{verb.name}: run {named!r} is not the token's run")
                 else:
                     bound.arguments[verb.run_param] = run_id
 
@@ -560,26 +611,55 @@ class BoardServer:
 
 # --- socket server -----------------------------------------------------------------------------------
 
+def _error(type_name: str, message: str) -> dict:
+    return {"ok": False, "error": {"type": type_name, "message": message}}
+
+
 class _Handler(socketserver.BaseRequestHandler):
     def handle(self):
         sock: socket.socket = self.request
-        uid = peer_uid(sock)
-        board_server: BoardServer = self.server.board_server  # type: ignore[attr-defined]
-        while True:
+        server = self.server
+        board_server: BoardServer = server.board_server  # type: ignore[attr-defined]
+        config = board_server.config
+        if not server.slots.acquire(blocking=False):  # type: ignore[attr-defined]
+            self._reply(sock, _error("BadRequest", "board server busy: too many connections"))
+            return
+        try:
+            sock.settimeout(config.io_timeout_s)
             try:
-                request = recv_frame(sock)
-            except (BadRequest, ValueError, OSError) as exc:
-                try:
-                    send_frame(sock, {"ok": False, "error": {"type": "BadRequest", "message": str(exc)}})
-                except OSError:
-                    pass
-                return
-            if request is None:
-                return
-            try:
-                send_frame(sock, board_server.handle(uid, request))
+                uid = peer_uid(sock)
             except OSError:
                 return
+            principal = config.principal_for(uid)
+            if principal is None:  # refused before anything it sends is read
+                self._reply(sock, _error("PolicyRefused", f"peer uid {uid} is not an operator or agent of this board"))
+                return
+            limit = config.frame_limit(principal)
+            while True:
+                try:
+                    request = recv_frame(sock, limit)
+                except BadRequest as exc:
+                    self._reply(sock, _error("BadRequest", str(exc)))
+                    return
+                except OSError:  # timeout, reset
+                    return
+                if request is None:
+                    return
+                if not self._reply(sock, board_server.handle(uid, request)):
+                    return
+        finally:
+            server.slots.release()  # type: ignore[attr-defined]
+
+    @staticmethod
+    def _reply(sock: socket.socket, reply: dict) -> bool:
+        try:
+            try:
+                send_frame(sock, reply)
+            except BadRequest as exc:  # the result itself is too large to send
+                send_frame(sock, _error("BadRequest", f"reply not sent: {exc}"))
+            return True
+        except OSError:
+            return False
 
 
 class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -587,14 +667,21 @@ class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     allow_reuse_address = False
 
 
+def _check_environment() -> None:
+    if os.name != "posix":
+        raise ConfigError("the kanban board server needs Unix sockets with peer credentials (POSIX only)")
+    pinned = [name for name in REFUSED_ENV_PINS if os.environ.get(name)]
+    if pinned:
+        raise ConfigError(f"unset {', '.join(pinned)}: the board server resolves boards itself")
+
+
 def _prepare_socket_path(path: Path) -> None:
     parent = path.parent
     st = parent.stat()
-    if os.name == "posix":
-        if st.st_uid not in (0, _own_uid()):
-            raise ConfigError(f"{parent} is owned by uid {st.st_uid}, not this account or root")
-        if st.st_mode & stat.S_IWOTH:
-            raise ConfigError(f"{parent} is world-writable")
+    if st.st_uid not in (0, _own_uid()):
+        raise ConfigError(f"{parent} is owned by uid {st.st_uid}, not this account or root")
+    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+        raise ConfigError(f"{parent} is group- or world-writable; another account could replace the socket")
     try:
         existing = path.lstat()
     except FileNotFoundError:
@@ -607,31 +694,39 @@ def _prepare_socket_path(path: Path) -> None:
 def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threading.Event] = None,
           server_box: Optional[list] = None) -> None:
     """Bind ``socket_path`` (mode 0660, group ``socket_group`` when set) and serve until shut down."""
-    if os.name != "posix":
-        raise ConfigError("the kanban board server needs Unix sockets with peer credentials (POSIX only)")
+    _check_environment()
     if config.principal_for(_own_uid()) == AGENT:
         raise ConfigError("the board server must not run as an agent uid")
+    gid = -1
+    if config.socket_group:
+        import grp
+        try:
+            gid = grp.getgrnam(config.socket_group).gr_gid
+        except KeyError:
+            raise ConfigError(f"unknown socket_group {config.socket_group!r}") from None
     socket_path = Path(socket_path)
     _prepare_socket_path(socket_path)
-    old_umask = os.umask(0o117)
+    old_umask = os.umask(0o177)  # owner-only until the group and mode are set below
     try:
         srv = _UnixServer(str(socket_path), _Handler)
     finally:
         os.umask(old_umask)
-    os.chmod(socket_path, 0o660)
-    if config.socket_group:
-        import grp
-        os.chown(socket_path, -1, grp.getgrnam(config.socket_group).gr_gid)
-    srv.board_server = BoardServer(config)  # type: ignore[attr-defined]
-    if server_box is not None:
-        server_box.append(srv)
-    if ready is not None:
-        ready.set()
     try:
-        srv.serve_forever()
+        if gid != -1:
+            os.chown(socket_path, -1, gid)
+        os.chmod(socket_path, 0o660)
+        srv.board_server = BoardServer(config)  # type: ignore[attr-defined]
+        srv.slots = threading.BoundedSemaphore(config.max_connections)  # type: ignore[attr-defined]
+        if server_box is not None:
+            server_box.append(srv)
+        if ready is not None:
+            ready.set()
+        try:
+            srv.serve_forever()
+        finally:
+            srv.board_server.close()  # type: ignore[attr-defined]
     finally:
         srv.server_close()
-        srv.board_server.close()  # type: ignore[attr-defined]
         try:
             socket_path.unlink()
         except FileNotFoundError:
