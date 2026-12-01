@@ -213,7 +213,7 @@ def test_a_worker_on_another_host_is_protected_while_its_claim_is_unexpired(kanb
 
 
 
-def test_a_dead_dispatcher_stops_protecting_its_pending_spawn_at_once(kanban_home):
+def test_a_dead_dispatcher_stops_protecting_its_pending_spawn_after_the_launch_window(kanban_home, monkeypatch):
     """The claim lock is the dispatcher's ``host:pid``. A dispatcher that died mid-spawn does not
     hold the card until the claim expires."""
     import subprocess
@@ -224,6 +224,9 @@ def test_a_dead_dispatcher_stops_protecting_its_pending_spawn_at_once(kanban_hom
         tid = _review_card(conn)
         host = kb._host_prefix()
         assert kb.claim_review_task(conn, tid, claimer=f"{host}{gone.pid}", spawning=True) is not None
+        monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")
+        assert kb._claim_protects_run(conn, tid) is True, "a worker it started may still adopt the run"
+        monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
         assert kb._claim_protects_run(conn, tid) is False
         tid = _review_card(conn)
         assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id(), spawning=True) is not None

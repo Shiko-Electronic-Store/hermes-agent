@@ -114,7 +114,12 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
         "SELECT t.id, e.payload FROM tasks t "
         "JOIN task_runs r ON r.id = (SELECT MAX(id) FROM task_runs WHERE task_id = t.id) "
         "JOIN task_events e ON e.task_id = t.id AND e.run_id = r.id AND e.kind = 'claimed' "
-        "WHERE t.status = 'ready' AND r.status = 'released'"
+        "WHERE t.status = 'ready' AND r.status = 'released' "
+        # ... and nothing decided the card since (a reopen, changes requested, an operator
+        # move, an unblock or promote): then ``ready`` is somebody's decision, not the scrub's.
+        "AND NOT EXISTS (SELECT 1 FROM task_events later WHERE later.task_id = t.id "
+        "  AND later.id > e.id AND later.kind IN ('review_reopened', 'changes_requested', 'status', "
+        "  'unblocked', 'promoted', 'promoted_manual', 'completed', 'review_requested'))"
     ).fetchall():
         if _claimed_from_review(row[1]):
             conn.execute("UPDATE tasks SET status = 'review' WHERE id = ? AND status = 'ready'", (row[0],))

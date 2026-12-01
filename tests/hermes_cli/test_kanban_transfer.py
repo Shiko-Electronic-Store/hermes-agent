@@ -419,3 +419,27 @@ def test_an_archive_exported_by_the_old_code_brings_review_runs_back_in_review(k
     kanban_root("target")
     result = kt.import_board(archive)
     assert _tasks_by_title(result["board"])["reviewed task"]["status"] == "review"
+
+
+
+def test_a_card_reopened_after_an_import_stays_ready_through_the_next_transfer(kanban_root, tmp_path):
+    """The rescue only applies while ``ready`` is the scrub's doing, not an operator's."""
+    kb.create_board("alpha", name="Alpha Board")
+    with kbc.connect_closing(board="alpha") as conn:
+        tid = kb.create_task(conn, title="reviewed task", assignee="coder")
+        assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+        assert kb.request_review(conn, tid, summary="ready", reviewer="coder",
+                                 expected_run_id=kb._current_run_id(conn, tid)) is True
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    archive = kt.export_board("alpha", str(tmp_path / "alpha"))["archive"]
+    kanban_root("middle")
+    first = kt.import_board(archive)
+    with kbc.connect_closing(board=first["board"]) as conn:
+        assert kb.get_task(conn, tid).status == "review"
+        assert kb.reopen_review_task(conn, tid, force=True) is True  # the operator sends it back
+        assert kb.get_task(conn, tid).status == "ready"
+    again = kt.export_board(first["board"], str(tmp_path / "again"))["archive"]
+
+    kanban_root("target")
+    result = kt.import_board(again)
+    assert _tasks_by_title(result["board"])["reviewed task"]["status"] == "ready"

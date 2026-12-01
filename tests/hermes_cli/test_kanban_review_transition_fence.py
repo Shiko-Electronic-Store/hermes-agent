@@ -1240,20 +1240,53 @@ def test_a_crash_trip_never_blocks_a_card_running_under_a_successor(conn):
 
 
 
-def test_a_forced_archive_of_a_card_under_review_keeps_its_children_gated(conn):
-    """The operator may archive an unreviewed card, but starting the work that depends on it is
-    a second, explicit decision: its waiting children are parked as a sticky block."""
+@pytest.mark.parametrize("lane", ["todo", "scheduled", "triage"])
+def test_a_forced_archive_of_a_card_under_review_keeps_its_children_gated(conn, lane):
+    """The operator may archive an unreviewed card, but its output was never approved: it is
+    not a finished parent, in any lane the child waits in, until an operator drops the edge."""
     tid = _parked_review_card(conn)
-    todo_child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
-    assert _status(conn, todo_child) == "todo"
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    if lane == "scheduled":
+        assert kb.schedule_task(conn, child, reason="later") is True
+    elif lane == "triage":
+        conn.execute("UPDATE tasks SET status = 'triage' WHERE id = ?", (child,))
+        conn.commit()
+    counters = conn.execute("SELECT block_kind, block_recurrences FROM tasks WHERE id = ?", (child,)).fetchone()
 
     assert kb.archive_task(conn, tid, force=True) is True
     kb.recompute_ready(conn)
+    if lane == "scheduled":
+        assert kb.unblock_task(conn, child) is True
+    elif lane == "triage":
+        assert kb.specify_triage_task(conn, child, body="clarified") is True
+        kb.recompute_ready(conn)
 
-    assert _status(conn, todo_child) == "blocked"
-    assert _last_payload(conn, todo_child, "blocked")["unreviewed_parent"] == tid
-    assert kb.unblock_task(conn, todo_child) is True
-    assert _status(conn, todo_child) == "ready"
+    assert _status(conn, child) == "todo"
+    assert kb.unsatisfied_parents(conn, child) == [(tid, "archived")]
+    assert tuple(conn.execute("SELECT block_kind, block_recurrences FROM tasks WHERE id = ?",
+                              (child,)).fetchone()) == tuple(counters), "the block counters are untouched"
+    with pytest.raises(kb.ReviewApprovalError):
+        kb.unlink_tasks(conn, tid, child)
+    assert kb.unlink_tasks(conn, tid, child, force=True) is True
+    assert _status(conn, child) == "ready"
+
+
+def test_an_archive_decided_inside_the_write_lock(conn, monkeypatch):
+    """The review check is read under the archive's own write lock, not before it."""
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    real = kb.write_txn
+
+    def racing_write_txn(c, *a, **kw):  # a review is requested just before the archive's txn
+        monkeypatch.setattr(kb, "write_txn", real)
+        kb.request_review(c, tid, summary="ready", reviewer="orchestrator",
+                          expected_run_id=kb._current_run_id(c, tid))
+        return real(c, *a, **kw)
+
+    monkeypatch.setattr(kb, "write_txn", racing_write_txn)
+    with pytest.raises(kb.ReviewApprovalError):
+        kb.archive_task(conn, tid, signal_fn=lambda *a: None)
+    assert _status(conn, tid) == "review"
 
 
 def test_archiving_a_reviewed_or_ordinary_card_still_releases_its_children(conn):
@@ -1261,3 +1294,20 @@ def test_archiving_a_reviewed_or_ordinary_card_still_releases_its_children(conn)
     child = kb.create_task(conn, title="downstream", assignee="dev", parents=[plain])
     assert kb.archive_task(conn, plain) is True
     assert _status(conn, child) == "ready"
+
+
+
+def test_a_review_card_waiting_on_an_unreviewed_archive_keeps_its_review_phase(conn):
+    """The child can itself be a review card parked behind the archived one."""
+    parent = _parked_review_card(conn)
+    child = _parked_review_card(conn)
+    kb.link_tasks(conn, parent, child)
+    assert kb.claim_review_task(conn, child, claimer=kb._claimer_id()) is None  # demoted: dependency wait
+    assert _status(conn, child) == "todo"
+
+    assert kb.archive_task(conn, parent, force=True) is True
+    kb.recompute_ready(conn)
+
+    assert _status(conn, child) == "todo" and kb.in_review_phase(conn, child)
+    assert kb.unlink_tasks(conn, parent, child, force=True) is True
+    assert _status(conn, child) == "review"
