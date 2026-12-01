@@ -9,7 +9,7 @@ import argparse
 from typing import Optional
 
 from hermes_cli import kanban_db as kb
-from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_board_route as _route
 from hermes_cli.kanban_output import _err, _fmt_counts, _json_out
 
 
@@ -27,7 +27,8 @@ def _board_task_counts(slug: str) -> dict[str, int]:
     try:
         if not kb.kanban_db_path(board=slug).exists():
             return {}
-        with kbc.connect_closing(board=slug) as conn:
+        # Read-only with a board server (the agent account cannot open the DB for writing).
+        with _route.connect_closing(board=slug) as conn:
             rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
         return {r["status"]: int(r["n"]) for r in rows}
     except Exception:

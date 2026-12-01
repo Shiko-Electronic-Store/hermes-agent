@@ -78,8 +78,17 @@ class BoardClient:
                    "kwargs": to_wire(kwargs), "board": board, "run_token": run_token}
         sock = self._connect()
         try:
-            send_frame(sock, request)
-            reply = recv_frame(sock, timeout_s=self.timeout)
+            try:
+                send_frame(sock, request)
+            except OSError:
+                # The server stops reading a request it refuses (an agent frame over its limit) and
+                # says why before closing; read that answer instead of surfacing a broken pipe.
+                pass
+            try:
+                reply = recv_frame(sock, timeout_s=self.timeout)
+            except OSError as exc:
+                raise BoardUnavailable(f"kanban board server at {self.socket_path} dropped the request: "
+                                       f"{exc}") from None
         finally:
             sock.close()
         if not isinstance(reply, dict):

@@ -102,13 +102,30 @@ def principal() -> Optional[str]:
     return None if me is None else me.get("principal")
 
 
+class BoardNotReady(RuntimeError):
+    """The board's DB does not exist yet (the board server creates it on first use)."""
+
+
+def current_board() -> str:
+    """The board a routed write targets: the same one the read-only connection opened. A worker whose
+    ``HERMES_KANBAN_DB`` pin outranks ``--board`` (the kernel's fence) stays on its pinned board."""
+    from pathlib import Path
+    from hermes_cli import kanban_db as kb
+    pinned_db = os.environ.get("HERMES_KANBAN_DB", "").strip()
+    if pinned_db and kb.kanban_db_path(board=None).resolve() == Path(pinned_db).resolve():
+        # The read follows the pin (the kernel's fence decided that), so the write does too.
+        return kb._normalize_board_slug(os.environ.get("HERMES_KANBAN_BOARD")) or kb.DEFAULT_BOARD
+    # The read resolved the explicit --board (or board=) when there was one; never fall back past it.
+    return kb._explicit_board_slug(None) or kb.get_current_board()
+
+
 # --- reads -------------------------------------------------------------------------------------------
 
 def _connect_readonly(board: Optional[str] = None) -> sqlite3.Connection:
     from hermes_cli import kanban_db as kb
     path = kb.kanban_db_path(board=board)
     if not path.exists():
-        raise FileNotFoundError(f"kanban board DB {path} does not exist; the board server creates it")
+        raise BoardNotReady(f"kanban board DB {path} does not exist yet; the board server creates it")
     conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
     conn.row_factory = sqlite3.Row
     conn.text_factory = kb._lossy_text
@@ -120,7 +137,8 @@ def connect_closing(board: Optional[str] = None) -> Iterator[sqlite3.Connection]
     """The CLI's board connection: read-only in boundary mode, the kernel's own otherwise."""
     if boundary() is None:
         from hermes_cli import kanban_db_connect as kbc
-        with kbc.connect_closing(board=board) as conn:
+        # Exactly the call the CLI made before boundary mode existed.
+        with (kbc.connect_closing() if board is None else kbc.connect_closing(board=board)) as conn:
             yield conn
         return
     conn = _connect_readonly(board)
@@ -147,22 +165,54 @@ def _kernel_exception(remote_type: str, message: str) -> Optional[BaseException]
     return None
 
 
+def rebuild_result(value: Any) -> Any:
+    """Turn the server's tagged dataclass dicts back into the kernel's own types (``Task``,
+    ``Attachment``...), so CLI code that reads attributes works the same in both modes."""
+    if isinstance(value, list):
+        return [rebuild_result(v) for v in value]
+    if not isinstance(value, dict):
+        return value
+    fields = {k: rebuild_result(v) for k, v in value.items() if k != "__dataclass__"}
+    name = value.get("__dataclass__")
+    if not isinstance(name, str):
+        return fields
+    from hermes_cli import kanban_db, kanban_db_dispatch, kanban_db_notify
+    for module in (kanban_db, kanban_db_dispatch, kanban_db_notify):
+        cls = getattr(module, name, None)
+        if isinstance(cls, type) and dataclasses.is_dataclass(cls):
+            known = {f.name for f in dataclasses.fields(cls) if f.init}
+            return cls(**{k: v for k, v in fields.items() if k in known})
+    return fields
+
+
+def own_run_hint(task_id: str) -> Optional[str]:
+    """For an agent account in boundary mode acting on the card its own worker env names: why the CLI
+    cannot act as that run (it carries no run token; the worker's kanban tools do)."""
+    if boundary() is None or principal() == OPERATOR:
+        return None
+    if (os.environ.get("HERMES_KANBAN_TASK") or "").strip() != task_id:
+        return None
+    return ("Nothing changed: with the kanban board server, a worker hands off its own card through its "
+            "kanban tools (they hold the run token); the CLI cannot act as the run.")
+
+
 def write(conn: sqlite3.Connection, verb: str, *args: Any, **kwargs: Any) -> Any:
     """Run one registered kanban write. Outside boundary mode: the kernel function, in-process, on
-    ``conn``. In boundary mode: a request to the board server for the current board."""
+    ``conn``. In boundary mode: a request to the board server for the board the reads use."""
     spec = bs.VERBS[verb]
     b = boundary()
     if b is None:
         return spec.resolve()(conn, *args, **kwargs)
-    from hermes_cli import kanban_db as kb
     from hermes_cli.kanban_board_client import BoardCallError, BoardPolicyError
     if not kwargs.get("force"):
         kwargs.pop("force", None)
     if principal() != OPERATOR:
         for name in _RUN_PARAMS:  # an agent's run comes from its token (agent tools), never from here
             kwargs.pop(name, None)
+        if verb == "promote_task":
+            kwargs.pop("actor", None)  # the server records the agent account as the actor
     try:
-        return client(b).call(verb, *args, board=kb.get_current_board(), **kwargs)
+        return rebuild_result(client(b).call(verb, *args, board=current_board(), **kwargs))
     except BoardPolicyError:
         raise
     except BoardCallError as exc:

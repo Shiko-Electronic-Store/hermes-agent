@@ -35,6 +35,7 @@ from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
 from hermes_cli.kanban_parser import build_parser
+from hermes_cli.kanban_board_client import BoardCallError as _BoardCallError
 from hermes_cli.kanban_board_client import BoardUnavailable as _BoardUnavailable
 
 
@@ -452,8 +453,13 @@ def _cmd_list(args: argparse.Namespace) -> int:
     if args.mine and not assignee:
         assignee = _profile_author()
     with _route.connect_closing() as conn:
-        # Cheap mini-dispatch so list reflects dependencies cleared since the last tick.
-        _route.write(conn, "recompute_ready")
+        # Cheap mini-dispatch so list reflects dependencies cleared since the last tick. With a board
+        # server it is best effort: listing is a read and must work while the server is down.
+        try:
+            _route.write(conn, "recompute_ready")
+        except (_BoardUnavailable, _BoardCallError) as exc:
+            print(f"kanban: board server did not refresh readiness ({exc}); the list may be stale",
+                  file=sys.stderr)
         tasks = kb.list_tasks(
             conn, assignee=assignee, status=args.status, tenant=args.tenant, session_id=args.session,
             include_archived=args.archived, order_by=getattr(args, "sort", None),
@@ -1006,7 +1012,8 @@ def _live_claim_refusal(verb: str, tid: str, agent_shell: bool) -> str:
     """``block`` / ``schedule`` / ``request-changes`` on a card a live worker is running, without
     the run id or ``--force``. Operator hints only for a person (see ``_cmd_complete``)."""
     return f"cannot {verb} {tid}: a live worker is running it. " + (
-        "Nothing changed; the worker that owns the run decides what happens to it." if agent_shell else
+        _route.own_run_hint(tid) or "Nothing changed; the worker that owns the run decides what happens to it."
+        if agent_shell else
         f"Wait for the worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
         f"--force to close its run anyway.")
 
@@ -1053,7 +1060,8 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                                         expected_run_id=run_id, force=force)
             except kb.LiveClaimError:
                 fail_msg[tid] = f"cannot complete {tid}: a live worker is running it. " + (
-                    "Nothing changed; the worker that owns the run finishes it." if agent_shell else
+                    _route.own_run_hint(tid) or "Nothing changed; the worker that owns the run finishes it."
+                    if agent_shell else
                     f"Wait for the worker, `hermes kanban reclaim {tid}` to release it, or re-run with "
                     f"--force to close its run and complete anyway.")
                 return False
@@ -1113,6 +1121,13 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
     """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
     def run(tid):
+        if reason and _route.boundary() is not None:
+            # The board server may refuse the transition (policy); record the reason only once it
+            # happened, so a refused call leaves nothing behind.
+            ok = op(tid)
+            if ok:
+                _route.write(conn, "add_comment", tid, author, f"{prefix}: {reason}")
+            return ok
         if reason:
             _route.write(conn, "add_comment", tid, author, f"{prefix}: {reason}")
         return op(tid)
