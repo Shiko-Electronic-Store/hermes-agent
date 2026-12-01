@@ -14,6 +14,7 @@ from pathlib import Path
 
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_board_route as _route
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli.kanban_output import _err, _fmt_ts, _print_json
@@ -46,7 +47,7 @@ def _cmd_tail(args: argparse.Namespace) -> int:
 
     def tick():
         nonlocal last_id
-        with kbc.connect_closing() as conn:
+        with _route.connect_closing() as conn:
             events = kb.list_events(conn, args.task_id)
         for e in events:
             if e.id > last_id:
@@ -81,7 +82,7 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
     except Exception:
         default_assignee = max_in_progress_per_profile = max_in_progress = None
         max_spawn = getattr(args, "max", None)
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         res = kbd.dispatch_once(
             conn,
             dry_run=args.dry_run,
@@ -208,7 +209,7 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         """Is there a ready+assigned+unclaimed task the dispatcher would spawn for?
         Control-plane lanes pulled via ``claim_task`` are correctly idle, not stuck."""
         try:
-            with kbc.connect_closing() as conn:
+            with _route.connect_closing() as conn:
                 return kbd.has_spawnable_ready(conn)
         except Exception:
             return False
@@ -271,12 +272,12 @@ def _cmd_watch(args: argparse.Namespace) -> int:
     kinds = {k.strip() for k in args.kinds.split(",") if k.strip()} if args.kinds else None
     print(f"Watching kanban events (initial board '{kb.get_current_board()}'). Ctrl-C to stop.", flush=True)
     # Seed cursor at the latest id so we don't replay history.
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         cursor = int(conn.execute("SELECT COALESCE(MAX(id), 0) AS m FROM task_events").fetchone()["m"])
 
     def tick():
         nonlocal cursor
-        with kbc.connect_closing() as conn:
+        with _route.connect_closing() as conn:
             rows = conn.execute(
                 "SELECT e.id, e.task_id, e.kind, e.payload, e.created_at,        t.assignee, "
                 "t.tenant FROM task_events e LEFT JOIN tasks t ON t.id = e.task_id WHERE e.id > ? "
@@ -311,7 +312,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
         return _err("kanban gc: retention days must be >= 0 (0 disables that sweep)", 2)
     scratch_root = kb.workspaces_root()
     removed_ws = 0
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         rows = conn.execute(
             "SELECT id, workspace_kind, workspace_path, branch_name FROM tasks "
             "WHERE status = 'archived'"
@@ -345,7 +346,7 @@ def _cmd_gc(args: argparse.Namespace) -> int:
 
     removed_events = 0
     if event_days:
-        with kbc.connect_closing() as conn:
+        with _route.connect_closing() as conn:
             removed_events = kb.gc_events(conn, older_than_seconds=event_days * 24 * 3600)
     removed_logs = kb.gc_worker_logs(older_than_seconds=log_days * 24 * 3600) if log_days else 0
     print(f"GC complete: {removed_ws} workspace(s), "
