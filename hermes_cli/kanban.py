@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 from typing import Optional
 
+from hermes_cli import kanban_board_route as _route
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
@@ -34,6 +35,7 @@ from hermes_cli.kanban_ops import (
     _cmd_daemon, _kanban_config, _cmd_dispatch, _cmd_gc, _cmd_repair, _cmd_tail, _cmd_watch,
 )
 from hermes_cli.kanban_parser import build_parser
+from hermes_cli.kanban_board_client import BoardUnavailable as _BoardUnavailable
 
 
 # --- Flag parsing helpers ---
@@ -154,6 +156,24 @@ def kanban_command(args: argparse.Namespace) -> int:
     if _is_delegated_child_cli_mutation(args):
         return _err("kanban: delegate_task child contexts cannot mutate Kanban tasks via the CLI")
 
+    # Boundary mode: writes go to the board server, reads use a read-only connection, and actions
+    # whose writes are not routed yet are refused here rather than failing half-way.
+    try:
+        boundary = _route.boundary()
+    except _route.BoundaryConfigError as exc:
+        return _err(f"kanban: {exc}", 2)
+    if boundary is not None:
+        refused = None
+        if action == "boards":
+            sub_action = getattr(args, "boards_action", None) or "list"
+            if sub_action not in _BOUNDARY_BOARD_READS:
+                refused = f"boards {sub_action}"
+        elif action not in _route.READ_ACTIONS and action not in _route.ROUTED_ACTIONS:
+            refused = action
+        if refused:
+            return _err(f"kanban: `{refused}` is not available through the board server; "
+                        f"the board account (or the board server itself) does this", 2)
+
     # `boards …` manages board metadata and the current-board pointer itself, so it must ignore
     # the `--board` routing override (else `--board beta boards show` reports beta).
     if action == "boards":
@@ -184,21 +204,26 @@ def kanban_command(args: argparse.Namespace) -> int:
             return _cmd_repair(args)
         # init_db is idempotent (one sqlite_master SELECT when tables exist) and prevents
         # "no such table: tasks" on first use from a fresh HERMES_HOME.
-        try:
-            kb.init_db()
-        except Exception as exc:
-            return _err(f"kanban: could not initialize database: {exc}")
+        if boundary is None:  # in boundary mode the board server owns (and initializes) the DB
+            try:
+                kb.init_db()
+            except Exception as exc:
+                return _err(f"kanban: could not initialize database: {exc}")
 
         handler = _HANDLERS.get(action)
         if not handler:
             return _err(f"kanban: unknown action {action!r}", 2)
         try:
             return int(handler(args) or 0)
-        except (ValueError, RuntimeError, PermissionError) as exc:
+        except (ValueError, RuntimeError, PermissionError, _BoardUnavailable) as exc:
             return _err(f"kanban: {exc}")
 
 
 # --- Handlers ---
+
+# `boards` subcommands that only read board metadata (allowed in boundary mode).
+_BOUNDARY_BOARD_READS = frozenset({"list", "ls", "show", "current"})
+
 
 def _profile_author() -> str:
     """Best-effort author name for an interactive CLI call."""
@@ -311,15 +336,15 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
 
 def _cmd_heartbeat(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
-        ok = kbd.heartbeat_worker(conn, args.task_id, note=getattr(args, "note", None),
+    with _route.connect_closing() as conn:
+        ok = _route.write(conn, "heartbeat_worker", args.task_id, note=getattr(args, "note", None),
                                  expected_run_id=_worker_run_id_for(args.task_id))
     return _ok_or_err(ok, f"cannot heartbeat {args.task_id} (not running?)",
                       f"Heartbeat recorded for {args.task_id}")
 
 
 def _cmd_assignees(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         data = kb.known_assignees(conn)
     if _json_out(args, data):
         return 0
@@ -361,9 +386,8 @@ def _cmd_create(args: argparse.Namespace) -> int:
     if max_retries is not None and max_retries < 1:
         return _err(f"kanban: --max-retries must be >= 1 (got {max_retries}); "
                     "use 1 to trip on the first failure.", 2)
-    with kbc.connect_closing() as conn:
-        task_id = kb.create_task(
-            conn, title=args.title, body=body, assignee=args.assignee,
+    with _route.connect_closing() as conn:
+        task_id = _route.write(conn, "create_task", title=args.title, body=body, assignee=args.assignee,
             created_by=args.created_by or _profile_author(),
             workspace_kind=ws_kind, workspace_path=ws_path, branch_name=branch_name,
             project_id=getattr(args, "project", None), tenant=args.tenant, priority=args.priority,
@@ -400,7 +424,7 @@ def _cmd_swarm(args: argparse.Namespace) -> int:
         return _err(f"kanban swarm: {exc}", 2)
     if not workers:
         return _err("kanban swarm: at least one --worker is required", 2)
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         try:
             created = ks.create_swarm(
                 conn, goal=args.goal, workers=workers, verifier_assignee=args.verifier,
@@ -427,9 +451,9 @@ def _cmd_list(args: argparse.Namespace) -> int:
     assignee = args.assignee
     if args.mine and not assignee:
         assignee = _profile_author()
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         # Cheap mini-dispatch so list reflects dependencies cleared since the last tick.
-        kb.recompute_ready(conn)
+        _route.write(conn, "recompute_ready")
         tasks = kb.list_tasks(
             conn, assignee=assignee, status=args.status, tenant=args.tenant, session_id=args.session,
             include_archived=args.archived, order_by=getattr(args, "sort", None),
@@ -484,7 +508,7 @@ def _cmd_show(args: argparse.Namespace) -> int:
         return rc
     graph = None
     want_json = getattr(args, "json", False)
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         task = kb.get_task(conn, args.task_id)
         if not task:
             return _err(f"no such task: {args.task_id}")
@@ -593,11 +617,11 @@ def _review_phase_refusal(conn, verb: str, tid: str) -> Optional[str]:
 
 def _cmd_assign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         refusal = _review_phase_refusal(conn, "assign", args.task_id)
         if refusal:
             return _err(refusal)
-        ok = kb.assign_task(conn, args.task_id, profile)
+        ok = _route.write(conn, "assign_task", args.task_id, profile)
     return _ok_or_err(ok, f"no such task: {args.task_id}",
                       f"Assigned {args.task_id} to {profile or '(unassigned)'}")
 
@@ -608,8 +632,8 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
         model = None
     provider = getattr(args, "provider", None)
     try:
-        with kbc.connect_closing() as conn:
-            ok = kb.set_model_override(conn, args.task_id, model, provider=provider)
+        with _route.connect_closing() as conn:
+            ok = _route.write(conn, "set_model_override", args.task_id, model, provider=provider)
     except (ValueError, RuntimeError) as exc:
         return _err(f"kanban: {exc}", 2)
     if not ok:
@@ -623,12 +647,12 @@ def _cmd_set_model(args: argparse.Namespace) -> int:
 
 
 def _cmd_reclaim(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         refusal = _review_phase_refusal(conn, "reclaim", args.task_id)
         if refusal:
             return _err(refusal)
         # A person (the agent shell was refused above): the operator override.
-        ok = kb.reclaim_task(conn, args.task_id, reason=getattr(args, "reason", None), force=True)
+        ok = _route.write(conn, "reclaim_task", args.task_id, reason=getattr(args, "reason", None), force=True)
     return _ok_or_err(ok, f"cannot reclaim {args.task_id} (not running or unknown id)",
                       f"Reclaimed {args.task_id}")
 
@@ -636,11 +660,11 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
 def _cmd_reassign(args: argparse.Namespace) -> int:
     profile = _none_profile(args.profile)
     reclaim = bool(getattr(args, "reclaim", False))
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         refusal = _review_phase_refusal(conn, "reassign", args.task_id)
         if refusal:
             return _err(refusal)
-        ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim,
+        ok = _route.write(conn, "reassign_task", args.task_id, profile, reclaim_first=reclaim,
                               reason=getattr(args, "reason", None), force=True)
     return _ok_or_err(
         ok,
@@ -670,7 +694,7 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
 
     diag_config = kd.config_from_runtime_config(load_config())
 
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         # Either one-task mode or fleet mode.
         if getattr(args, "task", None):
             task = kb.get_task(conn, args.task)
@@ -742,8 +766,8 @@ def _cmd_link(args: argparse.Namespace) -> int:
     expected_child_run_id = (
         _worker_run_id_for(args.child_id)
         if args.child_id == os.environ.get("HERMES_KANBAN_TASK") else None)
-    with kbc.connect_closing() as conn:
-        gated = kb.link_tasks(conn, args.parent_id, args.child_id,
+    with _route.connect_closing() as conn:
+        gated = _route.write(conn, "link_tasks", args.parent_id, args.child_id,
                               expected_child_run_id=expected_child_run_id)
     print(f"Linked {args.parent_id} -> {args.child_id}")
     if gated:
@@ -758,20 +782,20 @@ def _cmd_link(args: argparse.Namespace) -> int:
 
 
 def _cmd_unlink(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         # Dropping the edge releases the child of a card nobody has reviewed yet.
         refusal = _review_phase_refusal(conn, "unlink", args.parent_id)
         if refusal:
             return _err(refusal)
         # A person's shell is the operator override; an agent shell lets the kernel re-decide
         # under its write lock (a force-archive may land after the pre-check above).
-        ok = kb.unlink_tasks(conn, args.parent_id, args.child_id, force=not _agent_session_shell())
+        ok = _route.write(conn, "unlink_tasks", args.parent_id, args.child_id, force=not _agent_session_shell())
     return _ok_or_err(ok, f"No such link: {args.parent_id} -> {args.child_id}",
                       f"Unlinked {args.parent_id} -> {args.child_id}")
 
 
 def _cmd_claim(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         task = kb.claim_task(conn, args.task_id, ttl_seconds=args.ttl)
         if task is None:
             existing = kb.get_task(conn, args.task_id)
@@ -794,8 +818,8 @@ def _cmd_comment(args: argparse.Namespace) -> int:
             suffix = f"\n\n[trimmed to {args.max_len} chars by --max-len]"
             body = body[: max(0, args.max_len - len(suffix))].rstrip() + suffix
     author = args.author or _profile_author()
-    with kbc.connect_closing() as conn:
-        kb.add_comment(conn, args.task_id, author, body)
+    with _route.connect_closing() as conn:
+        _route.write(conn, "add_comment", args.task_id, author, body)
     print(f"Comment added to {args.task_id}")
     return 0
 
@@ -814,8 +838,8 @@ def _cmd_attach(args: argparse.Namespace) -> int:
     content_type = args.content_type or mimetypes.guess_type(name)[0]
     uploaded_by = args.author or _profile_author()
     try:
-        with kbc.connect_closing() as conn:
-            att_id = kb.store_attachment_bytes(conn, args.task_id, name, data, content_type=content_type,
+        with _route.connect_closing() as conn:
+            att_id = _route.write(conn, "store_attachment_bytes", args.task_id, name, data, content_type=content_type,
                                                uploaded_by=uploaded_by)
     except kb.AttachmentTooLarge as exc:
         return _err(f"kanban: {exc}")
@@ -824,7 +848,7 @@ def _cmd_attach(args: argparse.Namespace) -> int:
 
 
 def _cmd_attachments(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         if kb.get_task(conn, args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
         atts = kb.list_attachments(conn, args.task_id)
@@ -842,8 +866,8 @@ def _cmd_attachments(args: argparse.Namespace) -> int:
 
 
 def _cmd_attach_rm(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
-        removed = kb.delete_attachment(conn, args.attachment_id)
+    with _route.connect_closing() as conn:
+        removed = _route.write(conn, "delete_attachment", args.attachment_id)
     if removed is None:
         return _err(f"no such attachment: {args.attachment_id}")
     print(f"Deleted attachment {args.attachment_id} ({removed.filename}) from {removed.task_id}")
@@ -944,6 +968,10 @@ def _agent_session_shell() -> bool:
     trust boundary: a command can unset the variable. It stops an agent that was refused by
     ``kanban_complete`` from simply re-running the completion as ``hermes kanban complete --force``.
     """
+    if _route.boundary() is not None:
+        # Boundary mode: the board server says who this process is (the kernel-reported uid), and it
+        # enforces the same answer on every write; the env var and the slash marker no longer count.
+        return _route.principal() != _route.OPERATOR
     return not _SLASH_INVOCATION.get() and bool((os.environ.get("HERMES_SESSION_ID") or "").strip())
 
 
@@ -1003,7 +1031,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     if rc:
         return rc
     fail_msg: dict[str, str] = {}
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         def op(tid):
             fail_msg[tid] = f"cannot complete {tid} (unknown id or terminal state)"
             try:
@@ -1020,7 +1048,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 if gate_err:
                     fail_msg[tid] = gate_err
                     return False
-                done = kb.complete_task(conn, tid, result=args.result, summary=summary, metadata=metadata,
+                done = _route.write(conn, "complete_task", tid, result=args.result, summary=summary, metadata=metadata,
                                         expected_run_id=run_id, force=force)
             except kb.LiveClaimError:
                 fail_msg[tid] = f"cannot complete {tid}: a live worker is running it. " + (
@@ -1070,9 +1098,8 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     metadata, rc = _parse_metadata_flag(raw_metadata)
     if rc:
         return rc
-    with kbc.connect_closing() as conn:
-        ok = kb.edit_task(
-            conn, args.task_id, title=title, body=body, priority=priority,
+    with _route.connect_closing() as conn:
+        ok = _route.write(conn, "edit_task", args.task_id, title=title, body=body, priority=priority,
             result=result, summary=summary, metadata=metadata,
         )
     return _ok_or_err(
@@ -1086,7 +1113,7 @@ def _commented(conn, reason: Optional[str], author, prefix: str, op):
     """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
     def run(tid):
         if reason:
-            kb.add_comment(conn, tid, author, f"{prefix}: {reason}")
+            _route.write(conn, "add_comment", tid, author, f"{prefix}: {reason}")
         return op(tid)
     return run
 
@@ -1123,7 +1150,7 @@ def _cmd_block(args: argparse.Namespace) -> int:
     agent_shell = _agent_session_shell()
     if force and agent_shell:
         return _err(f"kanban: block --force {_AGENT_SHELL_REFUSAL}")
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         def ok_msg(tid):
             # Report where it landed: dependency blocks -> todo, tripped unblock-loop breaker -> triage.
             landed = kb.get_task(conn, tid)
@@ -1140,8 +1167,7 @@ def _cmd_block(args: argparse.Namespace) -> int:
             return f"Blocked {tid}{suffix}"
 
         comment = _reason_comment(reason, author, "BLOCKED")
-        op, fail_msg = _fenced_bulk("block", agent_shell, lambda tid: kb.block_task(
-            conn, tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid), force=force,
+        op, fail_msg = _fenced_bulk("block", agent_shell, lambda tid: _route.write(conn, "block_task", tid, reason=reason, kind=kind, expected_run_id=_worker_run_id_for(tid), force=force,
             comment=comment))
         return _bulk_apply(ids, op, ok_msg, fail_msg)
 
@@ -1155,10 +1181,9 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     agent_shell = _agent_session_shell()
     if force and agent_shell:
         return _err(f"kanban: schedule --force {_AGENT_SHELL_REFUSAL}")
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         comment = _reason_comment(reason, author, "SCHEDULED")
-        op, fail_msg = _fenced_bulk("schedule", agent_shell, lambda tid: kb.schedule_task(
-            conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force,
+        op, fail_msg = _fenced_bulk("schedule", agent_shell, lambda tid: _route.write(conn, "schedule_task", tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force,
             comment=comment))
         return _bulk_apply(ids, op, lambda tid: f"Scheduled {tid}{suffix}", fail_msg)
 
@@ -1172,8 +1197,8 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
     reason = _stripped_or_none(getattr(args, "reason", None))
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
-    with kbc.connect_closing() as conn:
-        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: kb.unblock_task(conn, tid))
+    with _route.connect_closing() as conn:
+        op = _commented(conn, reason, author, "UNBLOCK", lambda tid: _route.write(conn, "unblock_task", tid))
         return _bulk_apply(ids, op, lambda tid: f"Unblocked {tid}{suffix}",
                            lambda tid: f"cannot unblock {tid} (not blocked/scheduled?)")
 
@@ -1187,15 +1212,14 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
     agent_shell = _agent_session_shell()
     if bool(getattr(args, "force", False)) and agent_shell:
         return _err(f"kanban: request-review --force {_AGENT_SHELL_REFUSAL}")
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         gate_err = _goal_gate_error(
             conn, tid, summary or "", "review handoff",
             "Record the block with kanban block instead of requesting review.",
             "Provide acceptance evidence matching the task.")
         if gate_err:
             return _err(gate_err)
-        ok, reason = kb.request_review(
-            conn, tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
+        ok, reason = _route.write(conn, "request_review", tid, summary=summary, metadata=metadata, reviewer=getattr(args, "reviewer", None),
             expected_run_id=_worker_run_id_for(tid), force=bool(getattr(args, "force", False)), with_reason=True)
         if not ok and reason == kb.LIVE_CLAIM_HANDOFF_REASON:
             return _err(_live_claim_refusal("request review for", tid, agent_shell))
@@ -1214,10 +1238,9 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
     agent_shell = _agent_session_shell()
     if force and agent_shell:
         return _err(f"kanban: request-changes --force {_AGENT_SHELL_REFUSAL}")
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         try:
-            ok, detail = kb.request_changes(
-                conn, tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force)
+            ok, detail = _route.write(conn, "request_changes", tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force)
         except kb.LiveClaimError:
             return _err(_live_claim_refusal("request changes for", tid, agent_shell))
         except kb.ReviewApprovalError:
@@ -1246,12 +1269,12 @@ def _cmd_reopen_review(args: argparse.Namespace) -> int:
         reason = str(kb.redact_review_value(reason.strip())).strip() or None
     author = _profile_author() if reason else None
     suffix = f": {reason}" if reason else ""
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         def op(tid):
-            if not kb.reopen_review_task(conn, tid, force=True):
+            if not _route.write(conn, "reopen_review_task", tid, force=True):
                 return False
             if reason:
-                kb.add_comment(conn, tid, author or "operator", f"CHANGES REQUESTED: {reason}")
+                _route.write(conn, "add_comment", tid, author or "operator", f"CHANGES REQUESTED: {reason}")
             return True
 
         return _bulk_apply(ids, op, lambda tid: f"Reopened {tid}{suffix}",
@@ -1267,11 +1290,11 @@ def _cmd_promote(args: argparse.Namespace) -> int:
 
     results: list[dict[str, object]] = []
     landed: dict[str, str] = {}
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         for tid in ids:
             # A card that left a review run without a verdict resumes in ``review``.
             landing = kb._resume_status_from_events(conn, tid) if dry_run else None
-            ok, err = kb.promote_task(conn, tid, actor=author, reason=reason, dry_run=dry_run)
+            ok, err = _route.write(conn, "promote_task", tid, actor=author, reason=reason, dry_run=dry_run)
             if ok and not dry_run:
                 landed[tid] = getattr(kb.get_task(conn, tid), "status", None) or "ready"
             elif ok:
@@ -1303,7 +1326,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("choose either task_ids to archive or --rm archived task_ids")
     if not ids and not purge_ids:
         return _err("at least one task_id is required")
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         if purge_ids:
             refused: dict[str, str] = {}
 
@@ -1313,7 +1336,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
                 if refusal:
                     refused[tid] = refusal
                     return False
-                return kb.delete_archived_task(conn, tid, force=True)
+                return _route.write(conn, "delete_archived_task", tid, force=True)
 
             return _bulk_apply(purge_ids, purge, lambda tid: f"Deleted {tid}",
                                lambda tid: refused.get(tid, f"cannot delete {tid} (must already be archived)"))
@@ -1325,14 +1348,14 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             if refusal:
                 refused[tid] = refusal
                 return False
-            return kb.archive_task(conn, tid, force=not _agent_session_shell())
+            return _route.write(conn, "archive_task", tid, force=not _agent_session_shell())
 
         return _bulk_apply(ids, op, lambda tid: f"Archived {tid}",
                            lambda tid: refused.get(tid, f"cannot archive {tid}"))
 
 
 def _cmd_stats(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         stats = kb.board_stats(conn)
     if _json_out(args, stats):
         return 0
@@ -1376,14 +1399,13 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
         if value
     }
     from hermes_cli.kanban_notify_thread import resolve_subscribe_thread
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         if kb.get_task(conn, args.task_id) is None:
             return _err(f"no such task: {args.task_id}")
         thread_id = resolve_subscribe_thread(conn, args)
         user_id, user_id_alt = _caller_identity_for_target(
             args.platform, args.chat_id, thread_id, args.user_id, getattr(args, "user_id_alt", None))
-        kbn.add_notify_sub(
-            conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
+        _route.write(conn, "add_notify_sub", task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
             chat_type=args.chat_type, thread_id=thread_id, user_id=user_id,
             user_id_alt=user_id_alt,
             notifier_profile=args.notifier_profile or _profile_author(),
@@ -1395,7 +1417,7 @@ def _cmd_notify_subscribe(args: argparse.Namespace) -> int:
 
 
 def _cmd_notify_list(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         subs = kbn.list_notify_subs(conn, args.task_id)
     if _json_out(args, subs):
         return 0
@@ -1417,8 +1439,8 @@ def _cmd_notify_list(args: argparse.Namespace) -> int:
 
 def _cmd_notify_unsubscribe(args: argparse.Namespace) -> int:
     from hermes_cli.kanban_notify_thread import resolve_unsubscribe_thread
-    with kbc.connect_closing() as conn:
-        ok = kbn.remove_notify_sub(conn, task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
+    with _route.connect_closing() as conn:
+        ok = _route.write(conn, "remove_notify_sub", task_id=args.task_id, platform=args.platform, chat_id=args.chat_id,
                                   thread_id=resolve_unsubscribe_thread(conn, args))
     return _ok_or_err(ok, "(no such subscription)", f"Unsubscribed from {args.task_id}")
 
@@ -1438,7 +1460,7 @@ def _cmd_runs(args: argparse.Namespace) -> int:
     rsk, rc = _run_state_kwargs(args, "runs")
     if rc:
         return rc
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         runs = kb.list_runs(conn, args.task_id, **rsk)
     if _json_out(args, [_obj_dict(r, _RUNS_RUN_FIELDS) for r in runs]):
         return 0
@@ -1461,7 +1483,7 @@ def _cmd_runs(args: argparse.Namespace) -> int:
 
 
 def _cmd_context(args: argparse.Namespace) -> int:
-    with kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         text = kb.build_worker_context(conn, args.task_id)
     print(text)
     return 0

@@ -499,6 +499,8 @@ class BoardServer:
             raise BadRequest("request must be a JSON object")
         if request.get("v") != PROTOCOL_VERSION:
             raise BadRequest(f"protocol version {request.get('v')!r} not supported")
+        if request.get("verb") == "whoami":  # how the server sees the caller; touches no board
+            return {"principal": principal, "uid": uid}
         verb = VERBS.get(str(request.get("verb")))
         if verb is None:
             raise BadRequest(f"unknown verb {request.get('verb')!r}")
