@@ -305,5 +305,9 @@ def test_goal_loop_resolves_its_run_from_the_claim_lock_when_the_run_id_is_missi
         monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "someone-else:1")
         assert goal_loop_run_id(conn, tid) is None
         monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", task.claim_lock)
+        assert goal_loop_run_id(conn, tid) is None, "the lock alone is shared by every claim of the dispatcher"
+        import os as _os
+        from hermes_cli import kanban_db_dispatch as kbd
+        kbd._set_worker_pid(conn, tid, _os.getpid())  # this process is the run's worker
         assert goal_loop_run_id(conn, tid) == run_id
         assert kb.block_task(conn, tid, reason="judge: unachievable", expected_run_id=run_id) is True

@@ -52,16 +52,22 @@ def _interrupt_agent_for_signal(agent, signum) -> None:
 
 def goal_loop_run_id(conn, task_id: str):
     """The run a goal-loop worker owns when ``HERMES_KANBAN_RUN_ID`` is missing or malformed:
-    the current run of its card, but only while the card's claim lock is the one the
-    dispatcher handed this worker (``HERMES_KANBAN_CLAIM_LOCK``). None when that cannot be shown."""
+    the card's current run, but only while its claim lock is the one the dispatcher handed
+    this worker (``HERMES_KANBAN_CLAIM_LOCK``) AND the run's published worker is this process
+    (or the launcher that started it). The lock alone is the dispatcher's ``host:pid``, shared by
+    every claim it makes, so it cannot tell this run from a successor's. None when unproven."""
     lock = (os.environ.get("HERMES_KANBAN_CLAIM_LOCK") or "").strip()
     if not lock:
         return None
     row = conn.execute(
-        "SELECT current_run_id FROM tasks WHERE id = ? AND status = 'running' AND claim_lock = ?",
+        "SELECT t.current_run_id, r.worker_pid FROM tasks t "
+        "JOIN task_runs r ON r.id = t.current_run_id "
+        "WHERE t.id = ? AND t.status = 'running' AND t.claim_lock = ?",
         (task_id, lock),
     ).fetchone()
-    return int(row["current_run_id"]) if row and row["current_run_id"] is not None else None
+    if row is None or row["worker_pid"] not in (os.getpid(), os.getppid()):
+        return None
+    return int(row["current_run_id"])
 
 
 def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None) -> None:

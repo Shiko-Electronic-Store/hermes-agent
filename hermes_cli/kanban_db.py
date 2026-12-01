@@ -2759,9 +2759,9 @@ def _claim_protects_run(conn: sqlite3.Connection, task_id: str) -> bool:
     cases it cannot see:
 
     * the dispatcher's claim before the worker pid is published (``claimed`` carries
-      ``spawning``; workspace resolution and the spawn run in between) -- bounded by the
-      crash grace, the same launch window ``detect_crashed_workers`` gives a fresh spawn, so a
-      dispatcher that died mid-spawn does not hold the card forever;
+      ``spawning``; workspace resolution -- possibly a slow ``git worktree add`` -- and the
+      spawn run in between), while the claim is unexpired: a dispatcher that died mid-spawn
+      holds the card until ``release_stale_claims`` takes the expired claim back;
     * a worker another host spawned (the lock is not this host's): its pid means nothing
       here, so an unexpired claim is the only evidence, as ``release_stale_claims`` treats it.
     """
@@ -2779,13 +2779,14 @@ def _claim_protects_run(conn: sqlite3.Connection, task_id: str) -> bool:
         return expires is not None and expires > time.time()
     if not host_local or row["current_run_id"] is None:
         return False
-    claimed = _latest_event(conn, task_id, "claimed", int(row["current_run_id"]))
+    run_id = int(row["current_run_id"])
+    claimed = _latest_event(conn, task_id, "claimed", run_id)
     if claimed is None or not _json_dict(_row_get(claimed, "payload")).get("spawning"):
         return False
-    started = conn.execute(
-        "SELECT started_at FROM task_runs WHERE id = ?", (int(row["current_run_id"]),)).fetchone()
-    started_at = _to_epoch(_row_get(started, "started_at"))
-    return started_at is not None and time.time() - started_at < _resolve_crash_grace_seconds()
+    if _latest_event(conn, task_id, "spawned", run_id) is not None:
+        return False  # a pid was announced and is gone again: a crashed worker, not a pending spawn
+    expires = _to_epoch(row["claim_expires"])
+    return expires is not None and expires > time.time()
 
 
 def _claim_is_live(trow) -> bool:

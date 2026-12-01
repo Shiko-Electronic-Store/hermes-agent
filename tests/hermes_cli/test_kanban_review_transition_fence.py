@@ -64,7 +64,6 @@ def _live_pid() -> int:
 
 @pytest.fixture
 def conn(tmp_path, monkeypatch):
-    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")  # the spawn window stays open
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -366,6 +365,8 @@ def _op_block(kind):
 
 
 def _op_reclaim(c, t):
+    # Without force a review run is refused (ReviewApprovalError, a ValueError the search
+    # swallows) -- that is the point; the operator's forced reclaim is ``_op_operator_reclaim``.
     row = c.execute(
         "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (t,)).fetchone()
     if kb._claim_is_live(row):
@@ -417,6 +418,9 @@ _ENVLESS_OPS = {
     "request_review": lambda c, t: kb.request_review(c, t, summary="re-requested by the creator"),
     "promote": lambda c, t: kb.promote_task(c, t, actor="orchestrator", reason="unstick"),
     "reclaim": _op_reclaim,
+    "operator:reclaim": lambda c, t: (None if kb._claim_is_live(c.execute(
+        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (t,)).fetchone())
+        else kb.reclaim_task(c, t, reason="operator reclaims", signal_fn=_NOOP_SIGNAL, force=True)),
     "assign": lambda c, t: kb.assign_task(c, t, "dev"),
     "link_open_parent": _op_link_open_parent,
     "unlink_parents": _op_unlink_parents,
@@ -1221,3 +1225,15 @@ def test_a_crash_trip_on_a_card_that_left_the_lane_records_nothing(conn):
     before = _kinds(conn, tid)
     assert kbd._record_task_failure(conn, tid, "boom", outcome="crashed", force_trip=True) is False
     assert _kinds(conn, tid) == before and _status(conn, tid) == "todo"
+
+
+
+def test_a_crash_trip_never_blocks_a_card_running_under_a_successor(conn):
+    """Crash / timeout accounting runs after the sweep's commit: if the card was claimed again
+    in between, the trip must not block the successor's live run."""
+    tid, run_id = _review_run(conn, live=True)
+    conn.execute("UPDATE tasks SET consecutive_failures = 50 WHERE id = ?", (tid,))
+    conn.commit()
+    before = _kinds(conn, tid)
+    assert kbd._record_task_failure(conn, tid, "old worker crashed", outcome="crashed", force_trip=True) is False
+    assert _status(conn, tid) == "running" and _run_open(conn, run_id) and _kinds(conn, tid) == before

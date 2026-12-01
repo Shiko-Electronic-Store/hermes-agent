@@ -858,8 +858,9 @@ def reconcile_orphaned_running(conn: sqlite3.Connection) -> list[str]:
     A task ``running`` with NULL ``claim_lock``/``claim_expires`` (crash
     mid-claim, manual SQL, DB restore) is a zombie forever: ``release_stale_claims``
     needs ``claim_expires``, ``detect_crashed_workers`` needs a host-local lock +
-    pid, ``detect_stale_running`` is off by default. Orphans go back to ``ready``
-    with a comment, leaked run closed, ``reconciled`` event; a row with a live
+    pid, ``detect_stale_running`` is off by default. Orphans go back to the phase
+    their run was claimed from (``review`` for a review run, else ``ready``) with a
+    comment, leaked run closed, ``reconciled`` event; a row with a live
     host-local PID is deferred so no duplicate spawns beside it.
     """
     now = int(time.time())
@@ -1488,13 +1489,15 @@ def _record_task_failure(
             + ("claim_lock = NULL, claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
                if release_claim else "")
             + "consecutive_failures = ?, last_failure_error = ? "
-            "WHERE id = ? AND status IN ('running', 'ready', 'review')",
+            "WHERE id = ? AND status IN " + ("('running', 'ready', 'review')" if release_claim
+                                             else "('ready', 'review')"),
             (failures, error, task_id),
         ).rowcount
         if tripped != 1:
-            # Crash path: the card left running/ready/review between the sweep and this
-            # accounting (another writer parked it). Nothing to block; a ``gave_up`` event
-            # would be the newest lifecycle event and misstate its phase.
+            # Crash / timeout / stale-claim path (``release_claim=False``): the sweep already
+            # put the card back in ``ready``/``review``. Anything else -- parked by another
+            # writer, or ``running`` again under a successor's claim -- is not this failure's
+            # card to block; a ``gave_up`` event would also misstate its phase.
             return False
         payload = {
             "failures": failures,

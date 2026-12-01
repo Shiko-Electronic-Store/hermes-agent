@@ -142,7 +142,6 @@ def test_dispatcher_review_claim_is_owned_until_the_reviewer_pid_is_published(
     """Between the dispatcher's review claim and the reviewer pid (workspace resolution, spawn)
     no worker process exists yet, but the run is the dispatcher's: an env-less session must not
     close it. Then the spawn fails in the same tick: the card returns to review."""
-    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")
     calls = {
         "block": lambda c, t: kb.block_task(c, t, reason="the creator blocks it"),
         "schedule": lambda c, t: kb.schedule_task(c, t, reason="the creator parks it"),
@@ -168,20 +167,27 @@ def test_dispatcher_review_claim_is_owned_until_the_reviewer_pid_is_published(
             kb.complete_task(conn, tid, result="the creator approves it")
 
 
-def test_the_spawn_window_protection_ends_with_the_crash_grace(kanban_home, monkeypatch):
-    """A dispatcher that died mid-spawn does not hold the card forever."""
+def test_the_spawn_window_protection_ends_with_the_claim(kanban_home, monkeypatch):
+    """A dispatcher that died mid-spawn holds the card only until its claim expires (then
+    ``release_stale_claims`` takes it back); a worker that was announced and died is not pending."""
+    import time as _time
     with kbc.connect() as conn:
         tid = _review_card(conn)
         assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id(), spawning=True) is not None
-        monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")
         assert kb._claim_protects_run(conn, tid) is True
-        monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(_time.time()) - 1, tid))
+        assert kb._claim_protects_run(conn, tid) is False
+
+        tid = _review_card(conn)
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id(), spawning=True) is not None
+        with kb.write_txn(conn):
+            kb._append_event(conn, tid, "spawned", {"pid": 999999}, run_id=kb._current_run_id(conn, tid))
         assert kb._claim_protects_run(conn, tid) is False
 
 
 def test_a_claim_without_a_spawn_is_not_protected(kanban_home, monkeypatch):
     """``hermes kanban claim`` / library claims never get a worker: nothing to protect."""
-    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")
     with kbc.connect() as conn:
         tid = kb.create_task(conn, title="by hand", assignee="worker-a")
         assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
