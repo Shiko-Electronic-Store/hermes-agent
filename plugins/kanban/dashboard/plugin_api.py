@@ -672,6 +672,9 @@ def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
     if not blockers:
         return None
     detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
+    if any(status.startswith("archived without review") for _, status in blockers):
+        return (f"cannot move {task_id} to {s!r}: unsatisfied parent dependencies: {detail}; "
+                f"remove that link to release it on purpose")
     return f"cannot move {task_id} to {s!r}: unsatisfied parent dependencies: {detail}; complete the parents first (done or archived)"
 
 
@@ -763,6 +766,13 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             resume_status = kanban_db._retry_status_for_run(conn, task_id, prev["current_run_id"])
             if resume_status == "review":
                 effective_status = "review" if kanban_db._parents_satisfied(conn, task_id) else "todo"
+        # Restoring a card that was archived before its review gave a verdict: it goes back to
+        # its review (and the status event says so), not to implementation work -- else a later
+        # plain archive would count it as finished and release its children unreviewed.
+        restore_review = (prev["status"] == "archived" and new_status in ("ready", "todo")
+                          and kanban_db._archived_unreviewed(conn, task_id))
+        if restore_review:
+            effective_status = "review" if kanban_db._parents_satisfied(conn, task_id) else "todo"
         # Never promote to 'ready' unless all parents are done/archived — otherwise the
         # dispatcher spawns a child whose upstream work hasn't completed.
         if effective_status == "ready" and not kanban_db._parents_satisfied(conn, task_id):
@@ -784,9 +794,12 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
                 conn, task_id, outcome="reclaimed", status="reclaimed",
                 summary=f"status changed to {effective_status} (dashboard/direct)")
             terminations.append((prev["worker_pid"], prev["claim_lock"], prev["worker_started_at"]))
+        status_payload = {"status": effective_status, "requested_status": new_status}
+        if restore_review:
+            status_payload["resume_status"] = "review"
         conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
-            (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
+            (task_id, run_id, json.dumps(status_payload), int(time.time())))
         if reopening_satisfied_parent:
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.

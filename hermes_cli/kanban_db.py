@@ -1566,7 +1566,7 @@ def link_tasks(
             raise ValueError(f"linking {parent_id} -> {child_id} would create a cycle")
         _link(conn, parent_id, child_id)
         # If child was ready but parent is not yet terminal, demote child to todo
-        # (archived counts as terminal, matching _parents_satisfied/recompute_ready).
+        # (see _parent_finished, matching _parents_satisfied/recompute_ready).
         if not _parent_finished(conn, parent_id, _task_status(conn, parent_id)):
             cur = conn.execute(
                 "UPDATE tasks SET status = 'todo' WHERE id = ? AND status = 'ready'",
@@ -1613,9 +1613,10 @@ def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str, *, for
     pending the edge is what holds the child back from unreviewed work: dropping it needs
     ``force=True`` (operator: CLI from a person's shell, dashboard), else
     :class:`ReviewApprovalError`."""
-    if not force and in_review_phase(conn, parent_id):
-        raise ReviewApprovalError(parent_id)
     with write_txn(conn):
+        # Decided under the write lock (a force-archive may land between a pre-read and here).
+        if not force and in_review_phase(conn, parent_id):
+            raise ReviewApprovalError(parent_id)
         cur = conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (parent_id, child_id),
         )
@@ -2130,17 +2131,18 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 # archived again is finished. ``gc_events`` never prunes ``archived`` events.
 _PARENT_FINISHED_SQL = (
     "(p.status = 'done' OR (p.status = 'archived' AND COALESCE(("
-    "SELECT json_extract(ae.payload, '$.unreviewed') FROM task_events ae "
+    "SELECT CASE WHEN json_valid(ae.payload) THEN json_extract(ae.payload, '$.unreviewed') END "
+    "FROM task_events ae "
     "WHERE ae.task_id = p.id AND ae.kind = 'archived' ORDER BY ae.id DESC LIMIT 1), 0) != 1))"
 )
 
 
 def _archived_unreviewed(conn: sqlite3.Connection, task_id: str) -> bool:
     row = conn.execute(
-        "SELECT json_extract(payload, '$.unreviewed') AS unreviewed FROM task_events "
+        "SELECT payload FROM task_events "
         "WHERE task_id = ? AND kind = 'archived' ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
-    return bool(row is not None and row["unreviewed"] == 1)
+    return row is not None and _json_dict(row["payload"]).get("unreviewed") is True
 
 
 def _parent_finished(conn: sqlite3.Connection, parent_id: str, status: Optional[str]) -> bool:
@@ -2160,7 +2162,8 @@ def _parents_satisfied(conn: sqlite3.Connection, task_id: str) -> bool:
 
 def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[str, str]]:
     """``(parent_id, status)`` for every direct parent :func:`_parents_satisfied`
-    still counts as open (``done`` / ``archived`` release the child), in id
+    still counts as open (``done`` / ``archived`` release the child, except an archive
+    made before its review gave a verdict), in id
     order, so a refusal or a board view can name the blockers instead of the
     caller guessing. Read-only."""
     rows = conn.execute(
@@ -2171,7 +2174,7 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
     ).fetchall()
     # An archived parent here was archived before its review gave a verdict: say so, the
     # generic "complete the parents first (done or archived)" hint cannot apply to it.
-    return [(row["id"], "archived without review (unlink needs an operator)" if row["status"] == "archived"
+    return [(row["id"], "archived without review" if row["status"] == "archived"
              else row["status"]) for row in rows]
 
 

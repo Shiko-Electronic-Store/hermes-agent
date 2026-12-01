@@ -763,7 +763,9 @@ def _cmd_unlink(args: argparse.Namespace) -> int:
         refusal = _review_phase_refusal(conn, "unlink", args.parent_id)
         if refusal:
             return _err(refusal)
-        ok = kb.unlink_tasks(conn, args.parent_id, args.child_id, force=True)
+        # A person's shell is the operator override; an agent shell lets the kernel re-decide
+        # under its write lock (a force-archive may land after the pre-check above).
+        ok = kb.unlink_tasks(conn, args.parent_id, args.child_id, force=not _agent_session_shell())
     return _ok_or_err(ok, f"No such link: {args.parent_id} -> {args.child_id}",
                       f"Unlinked {args.parent_id} -> {args.child_id}")
 
@@ -1043,8 +1045,12 @@ def _cmd_complete(args: argparse.Namespace) -> int:
                 blockers = kb.unsatisfied_parents(conn, tid)
                 if blockers:
                     detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
-                    fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
-                                     f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
+                    if agent_shell or any(status.startswith("archived without review") for _, status in blockers):
+                        fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}. "
+                                         f"Nothing changed; report the card's state.")
+                    else:
+                        fail_msg[tid] = (f"cannot complete {tid}: unsatisfied parent dependencies: {detail}; "
+                                         f"complete the parents first, or `hermes kanban unlink <parent> {tid}`.")
             return done
 
         return _bulk_apply(ids, op, lambda tid: f"Completed {tid}", fail_msg.__getitem__)
@@ -1319,7 +1325,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             if refusal:
                 refused[tid] = refusal
                 return False
-            return kb.archive_task(conn, tid, force=True)
+            return kb.archive_task(conn, tid, force=not _agent_session_shell())
 
         return _bulk_apply(ids, op, lambda tid: f"Archived {tid}",
                            lambda tid: refused.get(tid, f"cannot archive {tid}"))

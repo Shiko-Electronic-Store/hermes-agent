@@ -851,6 +851,10 @@ def _handle_complete(args: dict, **kw) -> str:
             blockers = kb.unsatisfied_parents(conn, tid)
             if blockers:
                 detail = ", ".join(f"{pid} ({status})" for pid, status in blockers)
+                if any(status.startswith("archived without review") for _, status in blockers):
+                    raise _Reject(
+                        f"could not complete {tid}: unsatisfied parent dependencies: {detail}. "
+                        f"Nothing changed. This is final for this session: report the card's state.")
                 raise _Reject(
                     f"could not complete {tid}: unsatisfied parent dependencies: "
                     f"{detail}; complete the parents first (done or archived)")

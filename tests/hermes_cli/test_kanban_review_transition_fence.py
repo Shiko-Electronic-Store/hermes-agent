@@ -1262,7 +1262,7 @@ def test_a_forced_archive_of_a_card_under_review_keeps_its_children_gated(conn, 
         kb.recompute_ready(conn)
 
     assert _status(conn, child) == "todo"
-    assert kb.unsatisfied_parents(conn, child) == [(tid, "archived without review (unlink needs an operator)")]
+    assert kb.unsatisfied_parents(conn, child) == [(tid, "archived without review")]
     assert tuple(conn.execute("SELECT block_kind, block_recurrences FROM tasks WHERE id = ?",
                               (child,)).fetchone()) == tuple(counters), "the block counters are untouched"
     with pytest.raises(kb.ReviewApprovalError):
@@ -1364,3 +1364,45 @@ def test_the_open_parents_diagnostic_names_an_unreviewed_archive(conn):
     assert graph["parents"][0].get("unreviewed_archive") is True
     diags = kd.compute_task_diagnostics(kb.get_task(conn, child), [], [], graph=graph)
     assert "running_with_open_parents" in [d.kind for d in diags]
+
+
+
+def test_a_malformed_archived_payload_does_not_stop_the_board(conn):
+    tid = kb.create_task(conn, title="imported", assignee="dev")
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", (tid,))
+    conn.execute("INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'archived', 'not json', 0)",
+                 (tid,))
+    conn.commit()
+    kb.recompute_ready(conn)
+    assert _status(conn, child) == "ready"
+
+
+def test_agent_facing_refusals_do_not_suggest_unlinking_an_unreviewed_archive(conn, capsys, monkeypatch):
+    tid = _parked_review_card(conn)
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    assert kb.archive_task(conn, tid, force=True) is True
+    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (child,))  # an operator moved it by hand
+    conn.commit()
+    out = _tool("complete", child, summary="done")
+    assert "archived without review" in out["error"] and "Nothing changed" in out["error"], out
+    assert "complete the parents first" not in out["error"]
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+    assert kc._cmd_complete(argparse.Namespace(kanban_action="complete", task_ids=[child], result="x",
+                                               summary=None, metadata=None, force=False)) != 0
+    err = capsys.readouterr().err
+    assert "unlink" not in err and "Nothing changed" in err, err
+
+
+def test_dashboard_restore_of_an_unreviewed_archive_goes_back_to_review(conn):
+    api = _load_dashboard_api()
+    tid = _parked_review_card(conn)
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    assert kb.archive_task(conn, tid, force=True) is True
+
+    assert api._set_status_direct(conn, tid, "ready") is True
+
+    assert _status(conn, tid) == "review" and kb.in_review_phase(conn, tid)
+    assert kb.archive_task(conn, tid, signal_fn=lambda *a: None, force=True) is True  # still unreviewed
+    kb.recompute_ready(conn)
+    assert _status(conn, child) == "todo"
