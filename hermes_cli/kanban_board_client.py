@@ -1,0 +1,85 @@
+"""Client for the kanban board server (:mod:`hermes_cli.kanban_board_server`).
+
+One request per call over a Unix socket. The server decides who the caller is from the kernel-reported
+peer uid, so nothing here asserts an identity: ``force`` is sent as intent and refused unless the caller's
+account is an operator's. The client checks the other direction: when ``expected_server_uid`` is given, it
+refuses to talk to a socket whose listener runs as anyone else, so an agent cannot stand up a look-alike
+server and collect operator requests or run tokens.
+"""
+from __future__ import annotations
+
+import socket
+from pathlib import Path
+from typing import Any, Optional
+
+from hermes_cli.kanban_board_server import (
+    PROTOCOL_VERSION,
+    from_wire,
+    peer_uid,
+    recv_frame,
+    send_frame,
+    to_wire,
+)
+
+
+class BoardCallError(RuntimeError):
+    """The server refused or the verb raised. ``remote_type`` is the server-side exception class name."""
+
+    def __init__(self, remote_type: str, message: str):
+        super().__init__(message)
+        self.remote_type = remote_type
+
+
+class BoardPolicyError(BoardCallError, PermissionError):
+    """The caller's account may not do this (``PolicyRefused`` / ``RunTokenError`` on the server)."""
+
+
+class BoardUnavailable(ConnectionError):
+    """No server on the socket, or it is not the expected account's."""
+
+
+_POLICY_TYPES = frozenset({"PolicyRefused", "RunTokenError"})
+
+
+class BoardClient:
+    def __init__(self, socket_path: Path | str, *, expected_server_uid: Optional[int] = None,
+                 timeout: float = 60.0):
+        self.socket_path = str(socket_path)
+        self.expected_server_uid = expected_server_uid
+        self.timeout = timeout
+
+    def _connect(self) -> socket.socket:
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.settimeout(self.timeout)
+        try:
+            sock.connect(self.socket_path)
+        except OSError as exc:
+            sock.close()
+            raise BoardUnavailable(f"kanban board server not reachable at {self.socket_path}: {exc}") from None
+        if self.expected_server_uid is not None:
+            uid = peer_uid(sock)
+            if uid != self.expected_server_uid:
+                sock.close()
+                raise BoardUnavailable(
+                    f"{self.socket_path} is served by uid {uid}, not the board account "
+                    f"(uid {self.expected_server_uid}); refusing to talk to it")
+        return sock
+
+    def call(self, verb: str, *args: Any, board: Optional[str] = None, run_token: Optional[str] = None,
+             **kwargs: Any) -> Any:
+        request = {"v": PROTOCOL_VERSION, "verb": verb, "args": to_wire(list(args)),
+                   "kwargs": to_wire(kwargs), "board": board, "run_token": run_token}
+        sock = self._connect()
+        try:
+            send_frame(sock, request)
+            reply = recv_frame(sock)
+        finally:
+            sock.close()
+        if not isinstance(reply, dict):
+            raise BoardCallError("BadReply", "the board server closed the connection without a reply")
+        if reply.get("ok"):
+            return from_wire(reply.get("result"))
+        error = reply.get("error") or {}
+        remote_type = str(error.get("type") or "Error")
+        cls = BoardPolicyError if remote_type in _POLICY_TYPES else BoardCallError
+        raise cls(remote_type, str(error.get("message") or remote_type))
