@@ -583,7 +583,8 @@ def _rule_running_with_open_parents(task, events, runs, now, cfg) -> list[Diagno
         detail="This card is running concurrently with a parent it declares a dependency on, so the "
                "parent's work is not serialised ahead of it and completion will be refused until every "
                "parent is done or archived. Finish the parent, or unlink the edge if it was never meant "
-               "to gate this run.",
+               "to gate this run (an operator's call while that parent's review is pending: unlink is "
+               "then refused from an agent session's shell).",
         actions=[_cli_hint("Unlink the parent that should not gate this run",
                            f"hermes kanban unlink {parent_ids[0]} {task_id}")],
         first_seen_at=seen_at, last_seen_at=now, count=len(parent_ids),

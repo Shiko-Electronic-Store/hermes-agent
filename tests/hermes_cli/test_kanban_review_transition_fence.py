@@ -38,6 +38,30 @@ from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_db_dispatch as kbd
 
 
+@pytest.fixture(scope="module")
+def _live_worker():
+    """A real process standing in for the live worker (implementer or reviewer). Not pytest's own
+    pid: a forced path that wrongly signalled the worker would otherwise signal the test runner."""
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(3600)"])
+    yield proc
+    proc.kill()
+    proc.wait()
+
+
+_LIVE_PID: list[int] = []
+
+
+@pytest.fixture(autouse=True)
+def _live_worker_survives(_live_worker):
+    _LIVE_PID[:] = [_live_worker.pid]
+    yield
+    assert _live_worker.poll() is None, "a test path signalled the live worker"
+
+
+def _live_pid() -> int:
+    return _LIVE_PID[0]
+
+
 @pytest.fixture
 def conn(tmp_path, monkeypatch):
     home = tmp_path / ".hermes"
@@ -93,12 +117,12 @@ def _parked_review_card(conn, *, reviewer: str = "orchestrator") -> str:
 
 
 def _review_run(conn, *, live: bool) -> tuple[str, int]:
-    """A card the dispatcher claimed for review. ``live``: this process stands in for the
+    """A card the dispatcher claimed for review. ``live``: ``_live_worker`` stands in for the
     reviewer; otherwise the claim is committed but no reviewer process exists (yet, or any more)."""
     tid = _parked_review_card(conn)
     assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
     if live:
-        kbd._set_worker_pid(conn, tid, os.getpid())
+        kbd._set_worker_pid(conn, tid, _live_pid())
     row = _row(conn, tid)
     assert row["status"] == "running" and bool(row["worker_pid"]) is live
     return tid, int(row["current_run_id"])
@@ -177,7 +201,7 @@ def test_the_ownership_fence_covers_a_live_implementer_run_too(conn, verb):
     """Same fence as ``complete_task`` / ``request_review``: it is about the live run, not review."""
     tid = kb.create_task(conn, title="implement", assignee="dev")
     assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
-    kbd._set_worker_pid(conn, tid, os.getpid())
+    kbd._set_worker_pid(conn, tid, _live_pid())
     run_id = kb._current_run_id(conn, tid)
     call = {"block": lambda **kw: kb.block_task(conn, tid, reason="x", **kw),
             "schedule": lambda **kw: kb.schedule_task(conn, tid, reason="x", **kw)}[verb]
@@ -367,7 +391,7 @@ def _op_close_parents(c, t):
 def _op_reviewer_goes_live(c, t):
     row = c.execute("SELECT status, worker_pid FROM tasks WHERE id = ?", (t,)).fetchone()
     if row["status"] == "running" and not row["worker_pid"] and kb._retry_status_for_run(c, t) == "review":
-        kbd._set_worker_pid(c, t, os.getpid())
+        kbd._set_worker_pid(c, t, _live_pid())
 
 
 def _op_spawn_failed(c, t):
@@ -591,7 +615,7 @@ def test_tool_request_changes_is_refused_for_a_session_that_is_not_the_review_ru
 def test_tool_request_review_live_claim_refusal_names_no_override(conn):
     tid = kb.create_task(conn, title="implement", assignee="dev")
     assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
-    kbd._set_worker_pid(conn, tid, os.getpid())
+    kbd._set_worker_pid(conn, tid, _live_pid())
     out = _tool("request_review", tid, summary="the creator hands it off under the worker")
     _assert_final_refusal(out, "live worker claim")
     assert _status(conn, tid) == "running"
@@ -750,7 +774,7 @@ def test_cli_force_is_the_operators_override_and_not_an_agent_shells(conn, capsy
 def test_cli_request_review_force_is_refused_from_an_agent_session_shell(conn, capsys, monkeypatch):
     tid = kb.create_task(conn, title="implement", assignee="dev")
     assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
-    kbd._set_worker_pid(conn, tid, os.getpid())
+    kbd._set_worker_pid(conn, tid, _live_pid())
     args = argparse.Namespace(kanban_action="request-review", task_id=tid, summary="hand it off",
                               metadata=None, reviewer=None, force=True)
     monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
@@ -1080,3 +1104,45 @@ def test_unowned_complete_of_a_parked_review_card_is_the_review_refusal(conn):
     with pytest.raises(kb.ReviewApprovalError):
         kb.complete_task(conn, tid)
     assert _kinds(conn, tid) == before
+
+
+def test_a_stale_workers_failure_does_not_end_its_successors_review_run(conn):
+    """The implementer's budget ran out after its card was reclaimed, handed to review and claimed
+    by the reviewer. Its late report names its own run; the reviewer's run must stay untouched."""
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    stale_run = kb._current_run_id(conn, tid)
+    assert kb.request_review(conn, tid, summary="ready", reviewer="orchestrator", expected_run_id=stale_run) is True
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    review_run = kb._current_run_id(conn, tid)
+    before = _kinds(conn, tid)
+
+    assert kbd._record_task_failure(
+        conn, tid, "Iteration budget exhausted", outcome="timed_out", release_claim=True, end_run=True,
+        expected_run_id=stale_run) is False
+
+    assert _status(conn, tid) == "running" and _run_open(conn, review_run)
+    assert _kinds(conn, tid) == before
+    # The owner of the current run still records its own failure.
+    kbd._record_task_failure(conn, tid, "spawn boom", outcome="spawn_failed", release_claim=True,
+                             end_run=True, expected_run_id=review_run)
+    assert _status(conn, tid) == "review" and not _run_open(conn, review_run)
+
+
+def test_the_turn_finalizer_reports_budget_exhaustion_for_its_own_run_only(conn, monkeypatch):
+    from agent import turn_finalizer as tf
+
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    stale_run = kb._current_run_id(conn, tid)
+    assert kb.request_review(conn, tid, summary="ready", reviewer="orchestrator", expected_run_id=stale_run) is True
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    review_run = kb._current_run_id(conn, tid)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(stale_run))
+    import logging
+
+    tf._record_kanban_budget_exhausted(tid, 60, 60, logging.getLogger("test"))
+
+    assert _status(conn, tid) == "running" and _run_open(conn, review_run)
+    assert "timed_out" not in _kinds(conn, tid)

@@ -41,7 +41,7 @@ E2E_OPT_IN = {
     "tests/e2e/core/kanban/test_kanban_review_creator_race.py": (
         "hermes_cli/kanban.py", "hermes_cli/kanban_db.py", "tools/kanban_tools.py"),
 }
-MAX_TARGETS = 150
+MAX_TARGETS = 175
 
 
 class TooManyTargets(Exception):

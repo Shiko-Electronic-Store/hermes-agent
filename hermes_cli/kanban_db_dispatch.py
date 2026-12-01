@@ -1382,6 +1382,7 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    expected_run_id: Optional[int] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1394,6 +1395,12 @@ def _record_task_failure(
     ``blocked`` + ``gave_up``). Threshold: per-task ``max_retries`` >
     ``failure_limit`` > ``DEFAULT_FAILURE_LIMIT``. ``force_trip`` trips
     unconditionally (caller applied its own bounded-retry policy).
+
+    ``expected_run_id`` (spawn path only): the run the caller owns. When the
+    card's current run is another one -- a stale worker reporting after the
+    card was reclaimed and claimed again, possibly by a review run -- nothing
+    is recorded: closing or blocking the successor's run is not this caller's
+    to do.
 
     ``infrastructure=True``: the host refused the spawn (no restart-safe scope,
     #114720) — nothing about the card ran, so the run and event are recorded
@@ -1410,6 +1417,8 @@ def _record_task_failure(
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if row is None:
+            return False
+        if release_claim and expected_run_id is not None and row["current_run_id"] != int(expected_run_id):
             return False
         if release_claim and row["status"] != "running":
             # Spawn path, but the card left ``running`` between the claim and this
