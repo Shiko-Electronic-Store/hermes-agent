@@ -379,7 +379,10 @@ def to_wire(value: Any) -> Any:
     if isinstance(value, bytes):
         return {"__bytes__": base64.b64encode(value).decode("ascii")}
     if dataclasses.is_dataclass(value) and not isinstance(value, type):
-        return {f.name: to_wire(getattr(value, f.name)) for f in dataclasses.fields(value)}
+        # Tagged so a client can rebuild the kernel's own type (kanban_board_route.rebuild_result).
+        out = {f.name: to_wire(getattr(value, f.name)) for f in dataclasses.fields(value)}
+        out["__dataclass__"] = type(value).__name__
+        return out
     if isinstance(value, dict):
         return {str(k): to_wire(v) for k, v in value.items()}
     if isinstance(value, (list, tuple, set, frozenset)):

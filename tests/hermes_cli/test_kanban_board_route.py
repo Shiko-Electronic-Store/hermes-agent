@@ -7,6 +7,7 @@ server's ``SO_PEERCRED`` lookup returns; the client's own check of the server ui
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import shutil
 import sqlite3
@@ -263,3 +264,250 @@ def test_outside_boundary_mode_writes_stay_in_process(conn, capsys):
     tid = kb.create_task(conn, title="t", assignee="dev")
     assert _cli(capsys, "comment", tid, "local")[0] == 0
     assert [c.body for c in kb.list_comments(conn, tid)] == ["local"]
+
+
+# --- review follow-ups ---------------------------------------------------------------------------------
+
+@pytest.fixture
+def readonly_db(conn):
+    """The DB file at 0444 for a test: any write-capable open by the CLI fails, as it would for the agent
+    account on a real host. The server's keeper connection keeps -wal/-shm alive."""
+    path = kb.kanban_db_path(board="default")
+    yield path
+    path.chmod(0o644)
+
+
+def _no_init_db(*_a, **_k):
+    raise AssertionError("init_db must not run in boundary mode")
+
+
+def test_attach_rm_reads_the_rebuilt_attachment(board_server, conn, capsys):
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    kb.store_attachment_bytes(conn, tid, "a.txt", b"abc")
+    att_id = kb.list_attachments(conn, tid)[0].id
+    board_server(as_agent=False)
+
+    rc, out, err = _cli(capsys, "attach-rm", str(att_id))
+
+    assert rc == 0, err
+    assert "a.txt" in out and kb.list_attachments(conn, tid) == []
+
+
+def test_rebuild_result_restores_kernel_types():
+    import dataclasses
+    att = kb.Attachment(**{f.name: f"v_{f.name}" for f in dataclasses.fields(kb.Attachment) if f.init})
+    back = route.rebuild_result(bs.from_wire(bs.to_wire([att, {"plain": 1}])))
+    assert back == [att, {"plain": 1}]
+
+
+def test_an_agent_promotes_outside_review(board_server, conn, capsys):
+    tid = kb.create_task(conn, title="parked", assignee="dev", initial_status="blocked")
+    board_server(as_agent=True)
+
+    rc, _out, err = _cli(capsys, "promote", tid)
+
+    assert rc == 0, err
+    actors = {json.loads(r[0] or "{}").get("actor") for r in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'promoted_manual'", (tid,))}
+    assert actors == {f"agent:{AGENT_UID}"}
+
+
+def test_a_worker_is_told_its_own_handoff_goes_through_its_tools(board_server, conn, monkeypatch, capsys):
+    tid = kb.create_task(conn, title="mine", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    run_id = kb._current_run_id(conn, tid)
+    board_server(as_agent=True)
+    monkeypatch.setattr(kb, "_claim_protects_run", lambda c, t: True)  # this worker is alive
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    rc, _out, err = _cli(capsys, "complete", tid, "--result", "built it")
+
+    assert rc != 0 and "kanban tools" in err and _status(conn, tid) == "running"
+
+
+def test_a_refused_unblock_leaves_no_reason_comment(board_server, conn, capsys):
+    tid, run_id = _review_run(conn)
+    assert kb.block_task(conn, tid, reason="needs the URL", expected_run_id=run_id) is True
+    before = [c.body for c in kb.list_comments(conn, tid)]
+    board_server(as_agent=True)
+
+    rc, _out, _err = _cli(capsys, "unblock", tid, "--reason", "go")
+
+    assert rc != 0 and _status(conn, tid) == "blocked"
+    assert [c.body for c in kb.list_comments(conn, tid)] == before
+
+
+def test_list_works_while_the_board_server_is_down(conn, monkeypatch, capsys, tmp_path):
+    kb.create_task(conn, title="still listed", assignee="dev")
+    monkeypatch.setenv("HERMES_KANBAN_SOCKET", str(tmp_path / "down.sock"))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD_ACCOUNT", str(os.getuid()))
+
+    rc, out, err = _cli(capsys, "list")
+
+    assert rc == 0 and "still listed" in out and "may be stale" in err
+
+
+@pytest.mark.parametrize("argv", [("list",), ("stats",), ("assignees",), ("boards", "list"),
+                                  ("boards", "show"), ("runs", "TID"), ("context", "TID"), ("show", "TID")])
+@pytest.mark.parametrize("as_agent", [True, False])
+def test_reads_never_open_the_db_for_writing(board_server, conn, readonly_db, monkeypatch, capsys,
+                                             argv, as_agent):
+    tid = kb.create_task(conn, title="visible", assignee="dev")
+    board_server(as_agent=as_agent)
+    monkeypatch.setattr(kb, "init_db", _no_init_db)
+    readonly_db.chmod(0o444)
+
+    rc, _out, err = _cli(capsys, *[tid if a == "TID" else a for a in argv])
+
+    assert rc == 0, err
+    assert "Traceback" not in err
+
+
+def test_tail_reads_on_the_read_only_connection(board_server, conn, readonly_db, monkeypatch, capsys):
+    from hermes_cli import kanban_ops
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    board_server(as_agent=True)
+    readonly_db.chmod(0o444)
+    monkeypatch.setattr(kanban_ops, "_poll_loop", lambda interval, tick: (tick(), 0)[1])
+
+    rc, out, err = _cli(capsys, "tail", tid)
+
+    assert rc == 0 and "created" in out, err
+
+
+def test_routed_writes_do_not_initialize_the_db(board_server, conn, monkeypatch, capsys):
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    board_server(as_agent=True)
+    monkeypatch.setattr(kb, "init_db", _no_init_db)
+
+    rc, _out, err = _cli(capsys, "comment", tid, "through the server")
+
+    assert rc == 0, err
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["through the server"]
+
+
+def test_a_board_without_a_db_is_a_message(board_server, conn, capsys):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board("fresh")
+    db = kb.kanban_db_path(board="fresh")
+    if db.exists():
+        db.unlink()
+    board_server(as_agent=True)
+
+    rc, _out, err = _cli(capsys, "--board", "fresh", "stats")
+
+    assert rc != 0 and "does not exist yet" in err and "Traceback" not in err
+
+
+def test_the_write_goes_to_the_board_the_cli_read(board_server, conn, capsys):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board("side")
+    with kbc.connect(board="side") as side:
+        tid = kb.create_task(side, title="on side", assignee="dev")
+    board_server(as_agent=False)
+
+    rc, _out, err = _cli(capsys, "--board", "side", "comment", tid, "hello side")
+
+    assert rc == 0, err
+    with kbc.connect(board="side") as side:
+        assert [c.body for c in kb.list_comments(side, tid)] == ["hello side"]
+
+
+def test_a_pinned_worker_writes_to_its_pinned_board(conn, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path(board="default")))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")
+    with kb.scoped_current_board("side"):
+        assert route.current_board() == "default"
+    monkeypatch.delenv("HERMES_KANBAN_TASK")
+    with kb.scoped_current_board("side"):
+        # Whatever the kernel's fence decides for the read, the write names the same board.
+        read_pinned = kb.kanban_db_path(board=None).resolve() == kb.kanban_db_path(board="default").resolve()
+        assert route.current_board() == ("default" if read_pinned else "side")
+
+
+def test_kernel_errors_from_the_server_keep_their_cli_wording(board_server, conn, monkeypatch, capsys):
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    board_server(as_agent=False)
+    monkeypatch.setattr(kb, "_claim_protects_run", lambda c, t: True)
+
+    rc, _out, err = _cli(capsys, "block", tid, "why")  # LiveClaimError raised by the server's kernel
+
+    assert rc != 0 and "a live worker is running it" in err and "--force" in err
+    assert _status(conn, tid) == "running"
+
+
+def test_an_empty_forced_completion_is_worded_by_the_cli(board_server, conn, capsys):
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    board_server(as_agent=False)
+
+    rc, _out, err = _cli(capsys, "complete", tid, "--force")  # EmptyCompletionError from the server
+
+    assert rc != 0 and "not evidence" in err and _status(conn, tid) == "ready"
+
+
+def test_the_operator_uses_force_from_inside_a_session_shell(board_server, conn, monkeypatch, capsys):
+    """HERMES_SESSION_ID no longer decides: the server says this account is the operator's."""
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    board_server(as_agent=False)
+    monkeypatch.setenv("HERMES_SESSION_ID", "s_operator_chat")
+
+    rc, _out, err = _cli(capsys, "block", tid, "operator says stop", "--force")
+
+    assert rc == 0, err
+    assert _status(conn, tid) == "blocked"
+
+
+def test_the_agent_wording_comes_from_the_server_not_the_env(board_server, conn, monkeypatch, capsys):
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    board_server(as_agent=True)
+    monkeypatch.setattr(kb, "_claim_protects_run", lambda c, t: True)
+
+    rc, _out, err = _cli(capsys, "block", tid, "why")
+
+    assert rc != 0 and "Nothing changed" in err and "--force" not in err
+
+
+def test_the_operator_still_acts_as_a_run_it_names(board_server, conn, monkeypatch, capsys):
+    tid, run_id = _review_run(conn)
+    board_server(as_agent=False)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+
+    rc, _out, err = _cli(capsys, "complete", tid, "--result", "approved")
+
+    assert rc == 0, err
+    assert _status(conn, tid) == "done"
+
+
+def test_an_oversized_agent_attachment_is_a_message_not_a_broken_pipe(conn, monkeypatch, capsys, tmp_path):
+    folder = Path(tempfile.mkdtemp(prefix="kbr-", dir="/var/tmp"))
+    folder.chmod(0o755)
+    path = folder / "board.sock"
+    config = bs.BoardServerConfig(operator_uids=frozenset({OTHER_OPERATOR_UID}),
+                                  agent_uids=frozenset({AGENT_UID}), max_attachment_bytes=1024)
+    monkeypatch.setattr(bs, "peer_uid", lambda sock: AGENT_UID)
+    ready, box = threading.Event(), []
+    thread = threading.Thread(target=bs.serve, args=(config, path),
+                              kwargs={"ready": ready, "server_box": box}, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+    try:
+        monkeypatch.setenv("HERMES_KANBAN_SOCKET", str(path))
+        monkeypatch.setenv("HERMES_KANBAN_BOARD_ACCOUNT", str(os.getuid()))
+        tid = kb.create_task(conn, title="t", assignee="dev")
+        big = tmp_path / "big.bin"
+        big.write_bytes(b"x" * (4 * 1024 * 1024))
+
+        rc, _out, err = _cli(capsys, "attach", tid, str(big))
+
+        assert rc != 0 and "Traceback" not in err and ("limit" in err or "dropped" in err), err
+        assert kb.list_attachments(conn, tid) == []
+    finally:
+        box[0].shutdown()
+        thread.join(10)
+        shutil.rmtree(folder, ignore_errors=True)
