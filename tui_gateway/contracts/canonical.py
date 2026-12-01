@@ -508,6 +508,8 @@ class KanbanRunParams(Params):
     run_id: int
     claim_lock: str
     db: str | None = None
+    # Boundary mode: the board server's token for this run. Held in the owner's memory, never persisted.
+    run_token: str | None = None
 
 
 class KanbanRunResult(Result):

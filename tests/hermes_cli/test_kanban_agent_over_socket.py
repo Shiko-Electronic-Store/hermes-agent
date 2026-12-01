@@ -1,0 +1,411 @@
+"""Agent side in boundary mode: a worker's kanban tools, its turn finalizer, its heartbeats and the
+owner/worker attempt events go to the board server, proven by the run's token, never as direct writes.
+
+The server runs in-process on a real Unix socket. CI has one uid, so the server's ``SO_PEERCRED`` uid
+lookup is patched to the agent account; the peer pid stays real (this process). ``only_server_writes``
+fails any board write transaction that does not run inside the server's request handler, so a write
+that was not routed cannot pass for a routed one.
+"""
+from __future__ import annotations
+
+import ast
+import contextlib
+import json
+import os
+import shutil
+import tempfile
+import threading
+from pathlib import Path
+
+import pytest
+
+from hermes_cli import kanban_board_route as route
+from hermes_cli import kanban_board_server as bs
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_worker_events as events
+
+AGENT_UID = 42001
+OPERATOR_UID = 41001
+
+pytestmark = pytest.mark.skipif(os.name != "posix", reason="boundary mode is POSIX only")
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    hermes = tmp_path / ".hermes"
+    hermes.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(hermes))
+    monkeypatch.setenv("HERMES_PROFILE", "test-worker")
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_SESSION_ID", "HERMES_KANBAN_SOCKET",
+                "HERMES_KANBAN_BOARD_ACCOUNT", "HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_CLAIM_LOCK",
+                *bs.REFUSED_ENV_PINS):
+        monkeypatch.delenv(var, raising=False)
+    route._PRINCIPAL_CACHE.clear()
+    from agent import kanban_run_token
+    kanban_run_token.clear()
+    kb._INITIALIZED_PATHS.clear()
+    kb.init_db()
+    yield hermes
+    kanban_run_token.clear()
+    route._PRINCIPAL_CACHE.clear()
+
+
+@pytest.fixture
+def conn(home):
+    with kbc.connect() as c:
+        yield c
+
+
+_IN_SERVER = threading.local()
+
+
+@pytest.fixture
+def board_server(conn, monkeypatch):
+    """A board server for this test; this process is the agent account (patched SO_PEERCRED uid)."""
+    folder = Path(tempfile.mkdtemp(prefix="kba-", dir="/var/tmp"))
+    folder.chmod(0o755)
+    path = folder / "board.sock"
+    config = bs.BoardServerConfig(operator_uids=frozenset({OPERATOR_UID}), agent_uids=frozenset({AGENT_UID}))
+    monkeypatch.setattr(bs, "peer_uid", lambda sock: AGENT_UID)
+    real_handle = bs.BoardServer._handle
+
+    def handle(self, *args, **kwargs):
+        _IN_SERVER.on = True
+        try:
+            return real_handle(self, *args, **kwargs)
+        finally:
+            _IN_SERVER.on = False
+
+    monkeypatch.setattr(bs.BoardServer, "_handle", handle)
+    ready, box = threading.Event(), []
+    thread = threading.Thread(target=bs.serve, args=(config, path),
+                              kwargs={"ready": ready, "server_box": box}, daemon=True)
+    thread.start()
+    assert ready.wait(10)
+    monkeypatch.setenv("HERMES_KANBAN_SOCKET", str(path))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD_ACCOUNT", str(os.getuid()))
+    route._PRINCIPAL_CACHE.clear()
+    yield path
+    box[0].shutdown()
+    thread.join(10)
+    shutil.rmtree(folder, ignore_errors=True)
+
+
+@pytest.fixture
+def only_server_writes(monkeypatch):
+    """Inside the block, any board write transaction outside the server's handler fails."""
+    real = kbc.write_txn
+
+    @contextlib.contextmanager
+    def guarded(conn, *args, **kwargs):
+        assert getattr(_IN_SERVER, "on", False), "a board write ran outside the board server"
+        with real(conn, *args, **kwargs):
+            yield
+
+    @contextlib.contextmanager
+    def block():
+        monkeypatch.setattr(kbc, "write_txn", guarded)
+        monkeypatch.setattr(kb, "write_txn", guarded)
+        try:
+            yield
+        finally:
+            monkeypatch.setattr(kbc, "write_txn", real)
+            monkeypatch.setattr(kb, "write_txn", real)
+    return block
+
+
+def _row(conn, tid):
+    return conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()
+
+
+def _actors(conn, tid):
+    bs.ensure_tables(conn)
+    return {r[0] for r in conn.execute(
+        "SELECT a.actor FROM board_event_actors a JOIN task_events e ON e.id = a.event_id WHERE e.task_id = ?",
+        (tid,))}
+
+
+def _worker(conn, monkeypatch, *, with_token=True, review=False):
+    """This process as the dispatcher's worker for a fresh card (an implementer run, or a review run)."""
+    tid = kb.create_task(conn, title="work", assignee="test-worker")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    if review:
+        assert kb.request_review(conn, tid, summary="ready", reviewer="test-worker",
+                                 expected_run_id=kb._current_run_id(conn, tid)) is True
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    run_id = int(_row(conn, tid)["current_run_id"])
+    token = bs.issue_run_token(conn, tid, run_id) if with_token else None
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", _row(conn, tid)["claim_lock"])
+    from agent import kanban_run_token
+    kanban_run_token.bind(tid, run_id, token)
+    return tid, run_id, token
+
+
+# --- the worker's tools ----------------------------------------------------------------------------------
+
+def test_a_reviewer_completes_its_own_review_through_the_server(board_server, conn, monkeypatch,
+                                                                only_server_writes):
+    from tools import kanban_tools as kt
+    tid, _run_id, _token = _worker(conn, monkeypatch, review=True)
+
+    with only_server_writes():
+        out = json.loads(kt._handle_complete({"summary": "reviewed: fine", "result": "approved"}))
+
+    assert out.get("ok"), out
+    assert _row(conn, tid)["status"] == "done"
+    assert f"agent:{AGENT_UID}" in _actors(conn, tid)
+
+
+def test_without_its_token_the_worker_cannot_end_its_review(board_server, conn, monkeypatch, only_server_writes):
+    from tools import kanban_tools as kt
+    tid, _run_id, _token = _worker(conn, monkeypatch, with_token=False, review=True)
+
+    with only_server_writes():
+        out = json.loads(kt._handle_complete({"summary": "reviewed: fine", "result": "approved"}))
+
+    assert not out.get("ok") and _row(conn, tid)["status"] == "running"
+
+
+@pytest.mark.parametrize("tool, args, status", [
+    ("_handle_block", {"reason": "need the staging URL"}, "blocked"),
+    ("_handle_request_review", {"summary": "please look"}, "review"),
+])
+def test_worker_lifecycle_tools_go_through_the_server(board_server, conn, monkeypatch, only_server_writes,
+                                                      tool, args, status):
+    from tools import kanban_tools as kt
+    tid, _run_id, _token = _worker(conn, monkeypatch)
+
+    with only_server_writes():
+        out = json.loads(getattr(kt, tool)(dict(args)))
+
+    assert out.get("ok"), out
+    assert _row(conn, tid)["status"] == status
+
+
+def test_worker_comment_heartbeat_and_attach_go_through_the_server(board_server, conn, monkeypatch,
+                                                                   only_server_writes):
+    from tools import kanban_tools as kt
+    tid, _run_id, _token = _worker(conn, monkeypatch)
+    conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+
+    with only_server_writes():
+        assert json.loads(kt._handle_comment({"task_id": tid, "body": "progress"})).get("ok")
+        assert json.loads(kt._handle_heartbeat({"note": "alive"})).get("ok")
+
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["progress"]
+    assert _row(conn, tid)["claim_expires"] > 1, "the claim was extended under the run's own lock"
+
+
+def test_the_auto_heartbeat_and_pid_registration_use_the_token(board_server, conn, monkeypatch,
+                                                               only_server_writes):
+    from tools import kanban_tools as kt
+    _tid, run_id, _token = _worker(conn, monkeypatch)
+    monkeypatch.setattr(kt, "_auto_heartbeat_last_attempt", 0.0)
+
+    with only_server_writes():
+        assert kt.register_current_worker_from_env() is True
+        assert kt.heartbeat_current_worker_from_env() is True
+
+    assert conn.execute("SELECT worker_pid FROM task_runs WHERE id = ?", (run_id,)).fetchone()[0] == os.getpid()
+
+
+def test_a_delegate_child_never_sends_the_token(board_server, conn, monkeypatch):
+    from agent.delegation_context import non_dispatcher_owned_context
+    from tools import kanban_tools as kt
+    tid, _run_id, _token = _worker(conn, monkeypatch)
+    spec = bs.VERBS["complete_task"]
+    with non_dispatcher_owned_context():
+        assert kt._own_run_token(spec, kb.complete_task, (tid,), {}) is None
+    assert kt._own_run_token(spec, kb.complete_task, (tid,), {}) is not None
+    assert kt._own_run_token(spec, kb.complete_task, ("t_other",), {}) is None
+
+
+def test_every_board_write_in_the_tools_is_a_server_verb():
+    """Static: a kernel call on ``conn`` in tools/kanban_tools.py is a registered verb or a known read."""
+    reads = {"get_task", "list_tasks", "list_runs", "list_events", "list_comments", "list_comments_after",
+             "list_attachments", "parent_ids", "child_ids", "unsatisfied_parents", "build_worker_context",
+             "latest_run", "refuse_unowned_completion", "list_notify_subs", "task_graph_context",
+             "goal_run_status", "latest_summary", "known_assignees"}
+    names = {v.name for v in bs.VERBS.values()} | {"_record_task_failure", "write"}
+    source = Path(__file__).resolve().parents[2] / "tools" / "kanban_tools.py"
+    tree = ast.parse(source.read_text(encoding="utf-8"))
+    unknown = set()
+    for node in ast.walk(tree):
+        if (isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.args
+                and isinstance(node.args[0], ast.Name) and node.args[0].id == "conn"):
+            attr = node.func.attr
+            if attr not in names and attr not in reads:
+                unknown.add(attr)
+    assert not unknown, f"unrouted board calls in kanban_tools: {sorted(unknown)}"
+
+
+# --- turn finalizer ---------------------------------------------------------------------------------------
+
+def test_the_budget_exhaustion_record_goes_through_the_server(board_server, conn, monkeypatch, only_server_writes):
+    import logging
+    from agent.turn_finalizer import _record_kanban_budget_exhausted
+    tid, run_id, _token = _worker(conn, monkeypatch)
+
+    with only_server_writes():
+        _record_kanban_budget_exhausted(tid, 50, 50, logging.getLogger("test"))
+
+    run = conn.execute("SELECT outcome, ended_at FROM task_runs WHERE id = ?", (run_id,)).fetchone()
+    assert run[0] == "timed_out" and run[1] is not None
+
+
+# --- attempt events (owner and worker) ---------------------------------------------------------------------
+
+def _context(conn, tid, run_id):
+    row = _row(conn, tid)
+    return {"task_id": tid, "run_id": run_id, "claim_lock": row["claim_lock"], "board": "default",
+            "db": str(kb.kanban_db_path(board="default"))}
+
+
+def test_attempt_events_go_through_the_server_with_the_peer_pid(board_server, conn, monkeypatch,
+                                                               only_server_writes):
+    from gateway.session_kanban import _attempt_event
+    tid, run_id, token = _worker(conn, monkeypatch)
+    context = _context(conn, tid, run_id)
+
+    with only_server_writes():
+        assert _attempt_event("admit_owner", context, token, session_id="s1", request_id="r1",
+                              owner_db="/x", pid=os.getpid()) == events.ADMITTED
+        assert _attempt_event("admit_owner", context, token, session_id="s1", request_id="r1",
+                              owner_db="/x", pid=os.getpid()) == events.ALREADY_ADMITTED
+        bound = _attempt_event("bind_worker", context, token, pid=os.getpid(), started_at="fp")
+        assert bound["status"] == "bound"
+        assert _attempt_event("record_worker_result", context, token, pid=os.getpid(), exit_code=0,
+                              last_output="done") is True
+        assert _attempt_event("record_worker_lost", context, token, reason="gone", pid=123, bound=True) is True
+
+    kinds = [r[0] for r in conn.execute("SELECT kind FROM task_events WHERE task_id=? AND run_id=? ORDER BY id",
+                                        (tid, run_id))]
+    assert kinds[-4:] == ["owner_admitted", "worker_bound", "worker_result", "worker_lost"]
+    bound_payload = json.loads(conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='worker_bound'", (tid,)).fetchone()[0])
+    assert bound_payload["pid"] == os.getpid() and bound_payload["claim_lock"] == context["claim_lock"]
+
+
+def test_an_agent_cannot_bind_another_process_or_name_the_claim(board_server, conn, monkeypatch):
+    from gateway.session_kanban import _attempt_event
+    from hermes_cli.kanban_board_client import BoardPolicyError
+    tid, run_id, token = _worker(conn, monkeypatch)
+    context = _context(conn, tid, run_id)
+
+    with pytest.raises(BoardPolicyError, match="not the calling process"):
+        _attempt_event("bind_worker", context, token, pid=1, started_at="fp")
+    from hermes_cli.kanban_board_client import BoardClient
+    client = BoardClient(board_server, expected_server_uid=os.getuid())
+    with pytest.raises(BoardPolicyError, match="come from the run token"):
+        client.call("bind_worker", tid, board="default", run_token=token, claim_lock="forged", started_at="fp")
+    with pytest.raises(BoardPolicyError):
+        client.call("record_worker_lost", tid, board="default", reason="x")  # no token
+    assert conn.execute("SELECT COUNT(*) FROM task_events WHERE task_id=? AND kind='worker_bound'",
+                        (tid,)).fetchone()[0] == 0
+
+
+def test_attempt_events_stay_in_process_without_a_board_server(conn, monkeypatch):
+    from gateway.session_kanban import _attempt_event
+    tid, run_id, _token = _worker(conn, monkeypatch, with_token=False)
+    context = _context(conn, tid, run_id)
+
+    assert _attempt_event("admit_owner", context, None, session_id="s", request_id="r", owner_db="/x",
+                          pid=os.getpid()) == events.ADMITTED
+    assert _attempt_event("bind_worker", context, None, pid=os.getpid(), started_at="fp")["status"] == "bound"
+    other = {**context, "claim_lock": "someone-else"}
+    assert _attempt_event("record_worker_result", other, None, pid=os.getpid(), exit_code=0) is False
+
+
+# --- token transport ---------------------------------------------------------------------------------------
+
+def test_the_bootstrap_frame_carries_the_token_beside_the_policy():
+    from types import SimpleNamespace
+    from agent import kanban_run_token
+    from gateway.session_managed_worker import _kanban_run_token_field
+    context = {"board": "default", "task_id": "t1", "run_id": 7}
+    policy = SimpleNamespace(kanban_json=json.dumps(context))
+    assert _kanban_run_token_field(policy) == {}
+    kanban_run_token.remember("default", "t1", 7, "tok")
+    try:
+        assert _kanban_run_token_field(policy) == {"kanban_run_token": "tok"}
+        assert "tok" not in policy.kanban_json
+    finally:
+        kanban_run_token.clear()
+
+
+def test_the_worker_accepts_and_keeps_the_token_in_memory(monkeypatch):
+    from agent import kanban_run_token
+    from agent.managed_worker import BOOTSTRAP_FIELDS
+    import agent.managed_worker as mw
+    assert "kanban_run_token" not in BOOTSTRAP_FIELDS
+    source = Path(mw.__file__).read_text(encoding="utf-8")
+    assert "'kanban_run_token'" in source
+    kanban_run_token.bind("t1", 3, "tok-9f3a7c1e5d")
+    try:
+        assert kanban_run_token.for_task("t1") == "tok-9f3a7c1e5d"
+        assert kanban_run_token.for_task("t2") is None
+        assert "tok-9f3a7c1e5d" not in "".join(os.environ.values())
+    finally:
+        kanban_run_token.clear()
+
+
+def test_the_kanban_run_contract_accepts_a_token():
+    from tui_gateway.contracts.canonical import KanbanRunParams
+    assert "run_token" in KanbanRunParams.model_fields if hasattr(KanbanRunParams, "model_fields") \
+        else "run_token" in KanbanRunParams.__annotations__
+
+
+def test_the_board_server_settings_survive_the_multiplex_env_scrub(monkeypatch, tmp_path):
+    """A secondary profile's managed worker gets a scrubbed env; boundary mode must survive it (or be
+    configured in the profile's config.yaml)."""
+    from tools.environments.local import build_subprocess_env, strip_launch_profile_env
+    monkeypatch.setenv("HERMES_KANBAN_SOCKET", "/run/hermes-board/board.sock")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD_ACCOUNT", "hermes-board")
+    env = build_subprocess_env(base=strip_launch_profile_env(os.environ.copy(), tmp_path), scrub_secrets=True)
+    assert env.get("HERMES_KANBAN_SOCKET") == "/run/hermes-board/board.sock"
+    assert env.get("HERMES_KANBAN_BOARD_ACCOUNT") == "hermes-board"
+
+
+# --- Codex ---------------------------------------------------------------------------------------------
+
+def test_a_codex_worker_gets_no_writable_kanban_root_with_a_board_server(monkeypatch):
+    import subprocess
+    from agent.transports import codex_app_server as cas
+    captured = {}
+
+    class FakePopen:
+        def __init__(self, cmd, *args, **kwargs):
+            captured["cmd"] = list(cmd)
+            self.stdin = self.stdout = self.stderr = None
+            self.pid, self.returncode = 1, None
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            pass
+
+        def wait(self, timeout=None):
+            return 0
+
+        def kill(self):
+            pass
+
+    monkeypatch.setattr(subprocess, "Popen", FakePopen)
+    monkeypatch.setenv("HOME", "/users/alice")
+    monkeypatch.setenv("HERMES_HOME", "/users/alice/.hermes")
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_smoke")
+    monkeypatch.setenv("HERMES_KANBAN_DB", "/users/alice/.hermes/kanban/boards/smoke/kanban.db")
+    monkeypatch.setenv("HERMES_KANBAN_SOCKET", "/run/hermes-board/board.sock")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD_ACCOUNT", str(os.getuid()))
+
+    client = cas.CodexAppServerClient(codex_bin="codex")
+    client._closed = True
+
+    cmd = captured["cmd"]
+    assert 'sandbox_mode="workspace-write"' in cmd
+    assert not any("writable_roots" in part for part in cmd)

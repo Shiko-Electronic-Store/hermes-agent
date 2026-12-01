@@ -140,6 +140,11 @@ class Verb:
     token_task_param: Optional[str] = None
     # Agent may pass only these (on top of the task params), when set.
     agent_allowed_params: Optional[frozenset[str]] = None
+    # Filled in by the server for an agent from the verified token (``run_id`` / ``claim_lock``); an
+    # agent may not send them.
+    server_params: tuple[str, ...] = ()
+    # A pid the board relies on for liveness: for an agent it must be the caller's own (kernel-reported).
+    peer_pid_param: Optional[str] = None
 
 
 def _kb(name: str) -> Callable[[], Callable[..., Any]]:
@@ -153,6 +158,13 @@ def _kbd(name: str) -> Callable[[], Callable[..., Any]]:
     def resolve():
         from hermes_cli import kanban_db_dispatch
         return getattr(kanban_db_dispatch, name)
+    return resolve
+
+
+def _kbw(name: str) -> Callable[[], Callable[..., Any]]:
+    def resolve():
+        from hermes_cli import kanban_worker_events
+        return getattr(kanban_worker_events, name)
     return resolve
 
 
@@ -177,6 +189,14 @@ _VERBS = (
     Verb("heartbeat_claim", _kb("heartbeat_claim"), TOKEN_REQUIRED, run_param="claimer"),
     Verb("adopt_worker_pid", _kbd("adopt_worker_pid"), TOKEN_REQUIRED, run_param="run_id",
          peer_pid_param="pid"),
+    # A card attempt's owner (gateway) and worker events, one transaction each.
+    Verb("admit_owner", _kbw("admit_owner"), TOKEN_REQUIRED, server_params=("run_id", "claim_lock"),
+         peer_pid_param="pid"),
+    Verb("bind_worker", _kbw("bind_worker"), TOKEN_REQUIRED, server_params=("run_id", "claim_lock"),
+         peer_pid_param="pid"),
+    Verb("record_worker_result", _kbw("record_worker_result"), TOKEN_REQUIRED,
+         server_params=("run_id", "claim_lock"), peer_pid_param="pid"),
+    Verb("record_worker_lost", _kbw("record_worker_lost"), TOKEN_REQUIRED, server_params=("run_id", "claim_lock")),
     Verb("record_task_failure", _kbd("_record_task_failure"), TOKEN_REQUIRED, run_param="expected_run_id",
          agent_allowed_params=frozenset({"error", "outcome", "event_payload_extra"})),
     # No kernel fence ends these at a pending review; the agent is refused while it is pending.
@@ -561,7 +581,7 @@ class BoardServer:
                     logger.exception("board server: closing the keeper for %s failed", key)
             self._keepers.clear()
 
-    def handle(self, uid: Optional[int], request: Any, *, peer_pid: Optional[int] = None) -> dict:
+    def handle(self, uid: Optional[int], request: Any, peer_pid: Optional[int] = None) -> dict:
         try:
             return {"ok": True, "result": to_wire(self._handle(uid, request, peer_pid=peer_pid))}
         except Exception as exc:  # relayed to the caller; the server keeps serving
@@ -579,7 +599,7 @@ class BoardServer:
             raise BadRequest(f"no such board: {slug}")
         return slug
 
-    def _handle(self, uid: Optional[int], request: Any, *, peer_pid: Optional[int] = None) -> Any:
+    def _handle(self, uid: Optional[int], request: Any, peer_pid: Optional[int] = None) -> Any:
         from hermes_cli import kanban_db as kb
         from hermes_cli import kanban_db_connect as kbc
         principal = self.config.principal_for(uid)
@@ -601,6 +621,11 @@ class BoardServer:
         run_token = request.get("run_token")
         if run_token is not None and not isinstance(run_token, str):
             raise BadRequest("run_token must be a string")
+        if principal == AGENT and verb.server_params:
+            sent_server = set(verb.server_params) & set(kwargs)
+            if sent_server:
+                raise PolicyRefused(f"{verb.name}: {', '.join(sorted(sent_server))} come from the run token, "
+                                    f"not from an agent")
         if principal == AGENT and verb.agent == OPERATOR_ONLY:
             raise PolicyRefused(f"{verb.name} needs the operator account (peer uid {uid} is an agent)")
         if principal == AGENT and verb.name == "promote_task":
@@ -743,7 +768,7 @@ class BoardServer:
             raise BadRequest("store_attachment_bytes: data must be bytes")
 
     def _apply_agent_policy(self, verb: Verb, conn, bound: inspect.BoundArguments,
-                            run_token: Optional[str], uid: int, *, peer_pid: Optional[int] = None) -> None:
+                            run_token: Optional[str], uid: int, peer_pid: Optional[int] = None) -> None:
         from hermes_cli import kanban_db as kb
         sent = set(bound.arguments) - {"conn", "board"}
         denied = sent & AGENT_DENIED_PARAMS
@@ -775,7 +800,9 @@ class BoardServer:
                         f"token) or the operator account can act on it")
             else:
                 run_id, claim_lock = verify_run_token(conn, tid, run_token)
-                if verb.run_param == "claimer":
+                if verb.server_params:
+                    bound.arguments["run_id"], bound.arguments["claim_lock"] = run_id, claim_lock
+                elif verb.run_param == "claimer":
                     bound.arguments["claimer"] = claim_lock
                     bound.arguments["expected_run_id"] = run_id
                 elif verb.run_param == "run_id":
@@ -786,10 +813,12 @@ class BoardServer:
                     bound.arguments[verb.run_param] = run_id
 
         if verb.peer_pid_param is not None:
+            # The board judges liveness by this pid: an agent can only name itself.
             named = bound.arguments.get(verb.peer_pid_param)
-            if (isinstance(peer_pid, bool) or not isinstance(peer_pid, int) or peer_pid <= 0
-                    or isinstance(named, bool) or not isinstance(named, int) or named != peer_pid):
+            if isinstance(peer_pid, bool) or not isinstance(peer_pid, int) or peer_pid <= 0:
                 raise PolicyRefused(f"{verb.name}: pid must match the authenticated peer process")
+            if named is not None and (isinstance(named, bool) or not isinstance(named, int) or named != peer_pid):
+                raise PolicyRefused(f"{verb.name}: pid must match the authenticated peer process ({peer_pid})")
             bound.arguments[verb.peer_pid_param] = peer_pid
         if verb.name == "record_task_failure":
             outcome = bound.arguments.get("outcome")

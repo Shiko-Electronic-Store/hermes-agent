@@ -28,6 +28,8 @@ OPERATOR = bs.OPERATOR
 AGENT = bs.AGENT
 # Run identity a person may still name (the operator); an agent's is derived from its token by the server.
 _RUN_PARAMS = ("expected_run_id", "expected_child_run_id")
+# Worker bookkeeping the server fills in for an agent (claim lock, the TTL it was claimed with).
+_AGENT_DERIVED_PARAMS = ("claimer", "ttl_seconds")
 
 
 class BoundaryConfigError(RuntimeError):
@@ -181,6 +183,11 @@ def _connect_readonly(board: Optional[str], b: Boundary) -> sqlite3.Connection:
     return conn
 
 
+def connect_readonly(board: Optional[str] = None) -> sqlite3.Connection:
+    """A read-only connection to the board's DB (the caller closes it); no write, no init."""
+    return _connect_readonly(board)
+
+
 @contextlib.contextmanager
 def connect_closing(board: Optional[str] = None) -> Iterator[sqlite3.Connection]:
     """The CLI's board connection: read-only in boundary mode, the kernel's own otherwise."""
@@ -246,16 +253,31 @@ def own_run_hint(task_id: str) -> Optional[str]:
             "kanban tools (they hold the run token); the CLI cannot act as the run.")
 
 
-def write(conn: sqlite3.Connection, verb: str, *args: Any, board: Optional[str] = None,
-          **kwargs: Any) -> Any:
+def open_writer() -> Optional[sqlite3.Connection]:
+    """A connection for :func:`write` (closed by the caller): the kernel's own without a board server,
+    None with one (the server owns every write)."""
+    if boundary() is not None:
+        return None
+    from hermes_cli import kanban_db_connect as kbc
+    return kbc.connect()
+
+
+def write(conn: Optional[sqlite3.Connection], verb: str, *args: Any, board: Optional[str] = None,
+          run_token: Optional[str] = None, route_board: Optional[str] = None, **kwargs: Any) -> Any:
     """Run one registered kanban write. Outside boundary mode: the kernel function, in-process, on
-    ``conn``. In boundary mode: a request to the board server for the board the reads use."""
+    ``conn`` (``run_token`` is ignored; the caller's own run-id arguments apply). In boundary mode: a
+    request to the board server for ``route_board`` or the board the reads use; an agent's run
+    identity is ``run_token`` (its own run's), never a run id or claim lock it names."""
     spec = bs.VERBS[verb]
     b = boundary()
     if b is None:
         if board is not None:
             kwargs["board"] = board
         return spec.resolve()(conn, *args, **kwargs)
+    if board is None and route_board is not None:
+        board = route_board
+    if board is None and conn is None:
+        board = current_board()
     if board is None:
         board = getattr(conn, "board_slug", None)
         if board is None:
@@ -268,12 +290,14 @@ def write(conn: sqlite3.Connection, verb: str, *args: Any, board: Optional[str] 
     if not kwargs.get("force"):
         kwargs.pop("force", None)
     if principal() != OPERATOR:
-        for name in _RUN_PARAMS:  # an agent's run comes from its token (agent tools), never from here
-            kwargs.pop(name, None)
+        for name in (*_RUN_PARAMS, *_AGENT_DERIVED_PARAMS, *spec.server_params):
+            kwargs.pop(name, None)  # the server derives these from the token and the peer
         if verb == "promote_task":
             kwargs.pop("actor", None)  # the server records the agent account as the actor
+    else:
+        run_token = None
     try:
-        return rebuild_result(client(b).call(verb, *args, board=board, **kwargs))
+        return rebuild_result(client(b).call(verb, *args, board=board, run_token=run_token, **kwargs))
     except BoardPolicyError:
         raise
     except BoardCallError as exc:

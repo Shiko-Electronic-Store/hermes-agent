@@ -92,7 +92,19 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
             **({'attachments_v1': row['payload']['attachments_v1']} if 'attachments_v1' in row['payload'] else {}),
             'user_id': live.source.user_id, 'chat_id': live.source.chat_id,
             'turn_author': row_turn_author(policy, row),
-            'safe_mode': policy.safe_mode, 'ignore_user_config': policy.ignore_user_config}
+            'safe_mode': policy.safe_mode, 'ignore_user_config': policy.ignore_user_config,
+            **_kanban_run_token_field(policy)}
+
+
+def _kanban_run_token_field(policy):
+    """A card attempt's run token, beside the policy (never inside ``kanban_json``, which persists):
+    the worker keeps it in memory to prove its run to the board server."""
+    context = json.loads(policy.kanban_json or 'null') if getattr(policy, 'kanban_json', None) else None
+    if not context:
+        return {}
+    from agent import kanban_run_token
+    token = kanban_run_token.recall(context['board'], context['task_id'], context['run_id'])
+    return {'kanban_run_token': token} if token else {}
 
 
 def _worker_config(authority, policy):
@@ -725,7 +737,8 @@ async def execute_managed(authority, ref, row, policy):
         worker.worker = (scope['pid'], scope['birth'])
         # The child reads nothing else until the exact reservation has committed.
         frame = await asyncio.to_thread(_bootstrap, authority, ref, row, policy, scope, text)
-        worker.secrets.extend(v for v in (frame['api_key'], scope['secret']) if isinstance(v, str) and v)
+        worker.secrets.extend(v for v in (frame['api_key'], scope['secret'], frame.get('kanban_run_token'))
+                              if isinstance(v, str) and v)
         await asyncio.to_thread(worker.send, frame)
         worker.writer.start()
         while True:

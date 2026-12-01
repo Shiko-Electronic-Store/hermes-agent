@@ -59,33 +59,37 @@ def _record_kanban_budget_exhausted(
     from multiple exit paths.
     """
     try:
-        from hermes_cli import kanban_db as _kb
-        from hermes_cli import kanban_db_connect as _kbc
-        from hermes_cli import kanban_db_dispatch as _kbd
         # The run this worker owns: a stale worker reporting after the card was
         # reclaimed and claimed again must not end its successor's run.
         _raw_run = os.environ.get("HERMES_KANBAN_RUN_ID") if os.environ.get("HERMES_KANBAN_TASK") == kanban_task else None
+        from hermes_cli import kanban_board_route as _route
+        from agent import kanban_run_token as _run_token
+        _in_boundary = _route.boundary() is not None
+        owned_run_id = None
+        if not _in_boundary:
+            try:
+                owned_run_id = int(_raw_run)
+                if owned_run_id <= 0:
+                    raise ValueError("run id must be positive")
+            except (TypeError, ValueError):
+                logger.warning("Cannot record budget-exhausted failure for task %s: no valid owned run id", kanban_task)
+                return
+        # With a board server this is a request proven by the run token (the server derives the
+        # run id); without one, the kernel call on this process's own connection, as before.
+        _conn = _route.open_writer()
         try:
-            owned_run_id = int(_raw_run)
-            if owned_run_id <= 0:
-                raise ValueError("run id must be positive")
-        except (TypeError, ValueError):
-            logger.warning("Cannot record budget-exhausted failure for task %s: no valid owned run id", kanban_task)
-            return
-        _conn = _kbc.connect()
-        try:
-            _kbd._record_task_failure(
+            _route.write(
                 _conn,
+                'record_task_failure',
                 kanban_task,
+                run_token=_run_token.for_task(kanban_task),
                 error=(
                     f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
                     "task could not complete within the allowed iterations"
                 ),
                 outcome="timed_out",
-                release_claim=True,
-                end_run=True,
                 event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
-                expected_run_id=owned_run_id,
+                **({} if _in_boundary else {"release_claim": True, "end_run": True, "expected_run_id": owned_run_id}),
             )
         finally:
             with suppress(Exception):

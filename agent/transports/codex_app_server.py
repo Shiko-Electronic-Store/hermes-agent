@@ -126,15 +126,16 @@ class CodexAppServerClient:
         spawn_env = delegated_child_subprocess_env(spawn_env)
         # Kanban workers must write handoff/status to the board DB outside the
         # workspace: keep the sandbox on, add the Kanban root as writable.
+        # With a kanban board server the board is written through it, so the root stays read-only.
         if owned_task:
-            kanban_db = spawn_env.get("HERMES_KANBAN_DB")
-            default_root = os.path.join(spawn_env.get("HERMES_HOME", os.path.expanduser("~/.hermes")), "kanban")
-            kanban_root = os.path.dirname(kanban_db) if kanban_db else spawn_env.get("HERMES_KANBAN_ROOT", default_root)
-            cmd += [
-                "-c", 'sandbox_mode="workspace-write"',
-                "-c", f'sandbox_workspace_write.writable_roots=["{kanban_root}"]',
-                "-c", "sandbox_workspace_write.network_access=false",
-            ]
+            from hermes_cli import kanban_board_route as _board_route
+            cmd += ["-c", 'sandbox_mode="workspace-write"']
+            if _board_route.boundary() is None:
+                kanban_db = spawn_env.get("HERMES_KANBAN_DB")
+                default_root = os.path.join(spawn_env.get("HERMES_HOME", os.path.expanduser("~/.hermes")), "kanban")
+                kanban_root = os.path.dirname(kanban_db) if kanban_db else spawn_env.get("HERMES_KANBAN_ROOT", default_root)
+                cmd += ["-c", f'sandbox_workspace_write.writable_roots=["{kanban_root}"]']
+            cmd += ["-c", "sandbox_workspace_write.network_access=false"]
         # Codex emits tracing to stderr; default WARN keeps it quiet for users.
         spawn_env.setdefault("RUST_LOG", "warn")
 

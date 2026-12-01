@@ -11,6 +11,21 @@ import sqlite3
 from persistence.core.errors import AuthorityRefusal
 
 
+def _attempt_event(verb, context, token, **fields):
+    """One owner/worker event of this attempt (``hermes_cli.kanban_worker_events``): in-process on the
+    card's DB, or through the board server when one is configured, where ``token`` (this attempt's
+    run token) proves the run and the server supplies the run id, claim lock and caller pid."""
+    from hermes_cli import kanban_board_route as route
+    ids = {'run_id': int(context['run_id']), 'claim_lock': context['claim_lock']}
+    if route.boundary() is None:
+        from hermes_cli.kanban_db_connect import connect_closing
+        from hermes_cli import kanban_worker_events as events
+        with connect_closing(Path(context['db'])) as conn:
+            return getattr(events, verb)(conn, context['task_id'], **ids, **fields)
+    return route.write(None, verb, context['task_id'], run_token=token, route_board=context['board'],
+                       **ids, **fields)
+
+
 def build_kanban_policy(connection, params, config):
     from hermes_cli import kanban_db as kb
     from hermes_cli.profiles import resolve_profile_env
@@ -85,6 +100,12 @@ def kanban_launch_policy(task, cwd, config, private=None):
 async def run_task(connection, params):
     if not connection.native_owner or 'session:create' not in connection.actor.capabilities:
         raise AuthorityRefusal('permission_denied')
+    # The run token proves the attempt to the board server. It stays in this process's memory
+    # (agent.kanban_run_token): never in kanban_json, which the owner store persists.
+    params = dict(params)
+    run_token = params.pop('run_token', None)
+    if run_token is not None and (not isinstance(run_token, str) or not run_token):
+        raise AuthorityRefusal('invalid_params')
     from gateway.run import _load_gateway_config
     from gateway.session_local import create_local_session
     from gateway.session_contract import Submission
@@ -115,33 +136,25 @@ async def run_task(connection, params):
         policy, private = build_kanban_policy(connection, params, _load_gateway_config())
         ref = create_local_session(authority, connection.actor, {'request_id': request_id},
                                    trusted_policy=policy, trusted_secrets=private)
-    from hermes_cli.kanban_db_connect import connect_closing
-    from hermes_cli import kanban_db as kb
     import os
     import psutil
     from hermes_cli.process_identity import worker_birth
+    from hermes_cli import kanban_worker_events as events
+    from agent import kanban_run_token
     context = json.loads(policy.kanban_json)
+    kanban_run_token.remember(context['board'], context['task_id'], context['run_id'], run_token)
 
     def admit_claim():
         # The Kanban DB is the cross-profile dispatch bus (busy_timeout up to 120 s): the claim
-        # check and its marker share one write transaction, off the owner loop.
-        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-            # Either this exact attempt was already admitted to this session (retry after a
-            # crash between session creation and admission), or the claim is still current
-            # now; a reclaimed/closed task never reaches resume/submit.
-            marker = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='owner_admitted' ORDER BY id DESC LIMIT 1",
-                                  (params['task_id'], params['run_id'])).fetchone()
-            if marker:
-                if json.loads(marker[0])['session_id'] != ref.session_id:
-                    raise AuthorityRefusal('stale_kanban_claim')
-            else:
-                task = kb.get_task(conn, params['task_id'])
-                if not (task and task.status == 'running' and task.current_run_id == params['run_id'] and task.claim_lock == params['claim_lock']):
-                    raise AuthorityRefusal('stale_kanban_claim')
-                kb._append_event(conn, task.id, 'owner_admitted',
-                    {'db': owner_db, 'session_id': ref.session_id,
-                     'request_id': request_id, 'pid': os.getpid(), 'birth': worker_birth(psutil.Process())},
-                    run_id=task.current_run_id)
+        # check and its marker share one write transaction, off the owner loop. Either this exact
+        # attempt was already admitted to this session (retry after a crash between session
+        # creation and admission), or the claim is still current now; a reclaimed/closed task
+        # never reaches resume/submit.
+        status = _attempt_event('admit_owner', context, run_token, session_id=ref.session_id,
+                                request_id=request_id, owner_db=owner_db, pid=os.getpid(),
+                                birth=worker_birth(psutil.Process()))
+        if status not in (events.ADMITTED, events.ALREADY_ADMITTED):
+            raise AuthorityRefusal('stale_kanban_claim')
     from gateway.session_runtime_workers import tracked_write
     await tracked_write(authority, admit_claim)
     await connection.resume(ref, {})
@@ -188,23 +201,19 @@ def bind_worker_context(frame):
         value = _worker_terminal_timeout_env(context['max_runtime_seconds'], os.environ.get(key))
         if value:
             env[key] = value
-    from hermes_cli.kanban_db_connect import connect_closing
-    from hermes_cli import kanban_db as kb
-    with connect_closing(Path(context['db'])) as conn:
-        with kb.write_txn(conn):
-            task = kb.get_task(conn, context['task_id'])
-            if (task is None or task.status != 'running' or task.current_run_id != context['run_id']
-                    or task.claim_lock != context['claim_lock']):
-                raise AuthorityRefusal('stale_kanban_claim')
-            # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
-            # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
-            # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
-            from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
-            fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
-            kb._append_event(conn, task.id, 'worker_bound', {'pid': os.getpid(), 'claim_lock': context['claim_lock'],
-                             'started_at': fingerprint}, run_id=context['run_id'])
-            claimed = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' ORDER BY id DESC LIMIT 1",
-                                   (task.id, context['run_id'])).fetchone()
+    # The run token arrives beside the policy, held in this process's memory only (never in env).
+    from agent import kanban_run_token
+    kanban_run_token.bind(context['task_id'], context['run_id'], frame.get('kanban_run_token'))
+    # The dispatcher's spawned worker stays the run's pid (reclaim, timeout and operator
+    # kills target it; ``_watch_submitter`` ties this interpreter's life to it). The bound
+    # interpreter is recorded beside it so a sweep can tell when the attempt is truly gone.
+    from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
+    fingerprint = _process_fingerprint(os.getpid()) or UNVERIFIED_WORKER_FINGERPRINT
+    bound = _attempt_event('bind_worker', context, kanban_run_token.for_task(context['task_id']),
+                           pid=os.getpid(), started_at=fingerprint)
+    if bound.get('status') != 'bound':
+        raise AuthorityRefusal('stale_kanban_claim')
+    claimed = bound.get('claimed')
     # Heartbeats extend the claim by the TTL the dispatcher claimed it with (a spawned worker
     # inherited it from the dispatcher's environment); this daemon's own default is not that.
     expires = json.loads(claimed[0]).get('expires') if claimed else None
@@ -318,15 +327,11 @@ def record_start_failure(frame, exc):
 def _record_worker_result(context, code, last_output):
     _TURNS_DONE.set()
     import os
-    from hermes_cli.kanban_db_connect import connect_closing
-    from hermes_cli import kanban_db as kb
-    with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-        if _bound_worker_matches(conn, context):
-            # Closing a run clears its claim/PID and replaces metadata; keep the
-            # result in the immutable attempt event stream instead.
-            kb._append_event(conn, context['task_id'], 'worker_result',
-                {'pid': os.getpid(), 'claim_lock': context['claim_lock'], 'exit_code': code,
-                 'last_output': last_output}, run_id=context['run_id'])
+    from agent import kanban_run_token
+    # Closing a run clears its claim/PID and replaces metadata; keep the result in the
+    # immutable attempt event stream instead (only from the interpreter worker_bound recorded).
+    _attempt_event('record_worker_result', context, kanban_run_token.for_task(context['task_id']),
+                   pid=os.getpid(), exit_code=code, last_output=last_output)
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False):
@@ -339,18 +344,9 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False):
         context = json.loads(policy.kanban_json or 'null')
         if not context:
             return
-        from hermes_cli.kanban_db_connect import connect_closing
-        from hermes_cli import kanban_db as kb
-        run_id = int(context['run_id'])
-        with connect_closing(Path(context['db'])) as conn, kb.write_txn(conn):
-            row = conn.execute('SELECT status, current_run_id FROM tasks WHERE id=?',
-                               (context['task_id'],)).fetchone()
-            if row is None or row[0] != 'running' or row[1] != run_id:
-                return
-            kb._append_event(conn, context['task_id'], 'worker_lost',
-                             {'reason': str(reason)[:200], 'claim_lock': context['claim_lock'],
-                              'run_id': run_id, 'pid': pid, 'bound': bool(bound)},
-                             run_id=run_id)
+        from agent import kanban_run_token
+        token = kanban_run_token.recall(context['board'], context['task_id'], context['run_id'])
+        _attempt_event('record_worker_lost', context, token, reason=str(reason), pid=pid, bound=bool(bound))
     except Exception:
         import logging
         logging.getLogger(__name__).exception('kanban worker_lost record failed')
@@ -358,10 +354,8 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False):
 
 def _bound_worker_matches(conn, context):
     import os
-    row = conn.execute("SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='worker_bound' ORDER BY id DESC LIMIT 1",
-        (context['task_id'], context['run_id'])).fetchone()
-    bound = json.loads(row[0]) if row else {}
-    return (bound.get('pid'), bound.get('claim_lock')) == (os.getpid(), context['claim_lock'])
+    from hermes_cli.kanban_worker_events import bound_worker_matches
+    return bound_worker_matches(conn, context['task_id'], context['run_id'], context['claim_lock'], os.getpid())
 
 
 def _bound_claim_is_live(context):
@@ -433,13 +427,15 @@ def _run_task_turns(agent, frame, history, context):
         return result
     from hermes_cli.goals import run_kanban_goal_loop, DEFAULT_MAX_TURNS
     from hermes_cli import kanban_db as kb
-    from hermes_cli.kanban_db_connect import connect_closing
+    from hermes_cli import kanban_board_route as route
+    from agent import kanban_run_token
     def status():
-        with connect_closing() as conn:
+        with route.connect_closing() as conn:
             return kb.goal_run_status(conn, context['task_id'], context['run_id'])
     def block(reason):
-        with connect_closing() as conn:
-            kb.block_task(conn, context['task_id'], reason=reason, expected_run_id=context['run_id'])
+        with route.connect_closing() as conn:
+            route.write(conn, 'block_task', context['task_id'], reason=reason, expected_run_id=context['run_id'],
+                        run_token=kanban_run_token.for_task(context['task_id']), route_board=context['board'])
     def turn(prompt):
         nonlocal result
         result = agent.run_conversation(prompt, conversation_history=_stored_conversation(agent),

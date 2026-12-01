@@ -7,6 +7,7 @@ shlex quoting of JSON metadata, structured-JSON failures). Humans use CLI/dashbo
 """
 from __future__ import annotations
 
+import contextvars
 import functools
 import json
 import logging
@@ -328,13 +329,78 @@ def _require_orchestrator_tool(tool_name: str) -> None:
             "kanban_heartbeat, or kanban_comment for their assigned task.")
 
 
+# Boundary mode (a kanban board server is configured): the board this tool call targets, for writes.
+_ROUTE_BOARD: contextvars.ContextVar = contextvars.ContextVar("kanban_tools_route_board", default=None)
+# Kernel functions registered on the board server under another name.
+_VERB_NAMES = {"_record_task_failure": "record_task_failure"}
+
+
+def _own_run_token(spec, fn, args: tuple, kwargs: dict) -> Optional[str]:
+    """The run token for a write on this worker's OWN card (the dispatcher's grant), else None:
+    delegate children, in-process cron runs and orchestrators never send one."""
+    import inspect
+    try:
+        bound = inspect.signature(fn).bind(None, *args, **kwargs).arguments
+    except TypeError:
+        return None
+    param = spec.token_task_param or (spec.task_params[0] if spec.task_params else None)
+    tid = str(bound.get(param) or "") if param else ""
+    if not tid or owned_kanban_task() != tid:
+        return None
+    from agent import kanban_run_token
+    return kanban_run_token.for_task(tid)
+
+
+class _RoutedKanban:
+    """A kernel module whose registered writes go to the kanban board server (boundary mode); every
+    other attribute is the module's own. The run token rides only on this worker's own card."""
+
+    def __init__(self, module):
+        self._module = module
+
+    def __getattr__(self, name: str):
+        real = getattr(self._module, name)
+        from hermes_cli import kanban_board_server as bs
+        spec = bs.VERBS.get(_VERB_NAMES.get(name, name))
+        if spec is None or not callable(real) or spec.resolve() is not real:
+            return real
+
+        @functools.wraps(real)
+        def call(conn, *args, **kwargs):
+            from hermes_cli import kanban_board_route as route
+            return route.write(conn, spec.name, *args, run_token=_own_run_token(spec, real, args, kwargs),
+                               route_board=_ROUTE_BOARD.get(), **kwargs)
+        return call
+
+
+def _routed(module):
+    """``module`` itself, or its board-server-routed view when a board server is configured."""
+    from hermes_cli import kanban_board_route as route
+    return module if route.boundary() is None else _RoutedKanban(module)
+
+
 @contextmanager
 def _board(board: Optional[str], *, quiet_close: bool = False):
     """``with _board(slug) as (kb, conn)``; lazy import so the module loads in non-kanban
     contexts. ``board=None`` keeps the env/symlink resolution chain; an explicit slug
-    overrides it per call. ``quiet_close`` swallows close() errors (best-effort bridges)."""
+    overrides it per call. ``quiet_close`` swallows close() errors (best-effort bridges).
+    With a board server, ``conn`` is read-only and ``kb``'s writes go to the server."""
     from hermes_cli import kanban_db as kb
     from hermes_cli import kanban_db_connect as kbc
+    from hermes_cli import kanban_board_route as route
+    if route.boundary() is not None:
+        conn = route.connect_readonly(board)
+        token = _ROUTE_BOARD.set(kb._normalize_board_slug(board) if board else None)
+        try:
+            yield _RoutedKanban(kb), conn
+        finally:
+            _ROUTE_BOARD.reset(token)
+            try:
+                conn.close()
+            except Exception:
+                if not quiet_close:
+                    raise
+        return
     conn = kbc.connect(board=board)
     try:
         yield kb, conn
@@ -588,7 +654,7 @@ def register_current_worker_from_env() -> bool:
     try:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (_kb, conn):
-            return kbd.adopt_worker_pid(conn, tid, run_id, os.getpid())
+            return _routed(kbd).adopt_worker_pid(conn, tid, run_id, os.getpid())
     except Exception:
         logger.debug("kanban worker registration for %s failed", tid, exc_info=True)
         return True
@@ -616,7 +682,7 @@ def heartbeat_current_worker_from_env() -> bool:
         from hermes_cli import kanban_db_dispatch as kbd
         with _board(None, quiet_close=True) as (kb, conn):
             ops = ((kb.heartbeat_claim, {"claimer": os.environ.get("HERMES_KANBAN_CLAIM_LOCK")}),
-                   (kbd.heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid)}))
+                   (_routed(kbd).heartbeat_worker, {"note": None, "expected_run_id": _worker_run_id(tid)}))
             succeeded = True
             for fn, kwargs in ops:
                 op = fn.__name__
@@ -1019,7 +1085,7 @@ def _handle_heartbeat(args: dict, **kw) -> str:
         # The dispatcher pins HERMES_KANBAN_CLAIM_LOCK at spawn; the default
         # claimer covers locally-driven workers that bypassed the dispatcher.
         kb.heartbeat_claim(conn, tid, claimer=os.environ.get("HERMES_KANBAN_CLAIM_LOCK"))
-        ok = kbd.heartbeat_worker(
+        ok = _routed(kbd).heartbeat_worker(
             conn, tid, note=args.get("note"), expected_run_id=_worker_run_id(tid))
         _check(ok, f"could not heartbeat {tid} (unknown id or not running)")
         return _ok(task_id=tid)
@@ -1328,7 +1394,7 @@ def _maybe_auto_subscribe(conn: Any, task_id: str) -> bool:
                and (sub["thread_id"] or "") == (target["thread_id"] or "")
                for sub in _kbn.list_notify_subs(conn, task_id)):
             return True
-        _kbn.add_notify_sub(conn, task_id=task_id, **target)
+        _routed(_kbn).add_notify_sub(conn, task_id=task_id, **target)
         return True
     except Exception as _exc:
         logger.warning(

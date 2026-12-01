@@ -109,7 +109,9 @@ def encode_frame(frame):
 
 
 def validate_bootstrap(frame):
-    if set(frame) - {'attachments_v1'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
+    if set(frame) - {'attachments_v1', 'kanban_run_token'} != BOOTSTRAP_FIELDS or frame['version'] != 1:
+        raise ValueError('invalid_managed_worker_bootstrap')
+    if 'kanban_run_token' in frame and (not isinstance(frame['kanban_run_token'], str) or not frame['kanban_run_token']):
         raise ValueError('invalid_managed_worker_bootstrap')
     scope = frame['scope']
     fields = {'profile_id', 'session_id', 'execution_id', 'generation', 'pid', 'birth', 'secret', 'epoch'}

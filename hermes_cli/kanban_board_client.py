@@ -13,10 +13,10 @@ import socket
 from pathlib import Path
 from typing import Any, Optional
 
+from hermes_cli.gateway_runtime_discovery import socket_peer_uid as peer_uid
 from hermes_cli.kanban_board_server import (
     PROTOCOL_VERSION,
     from_wire,
-    peer_uid,
     recv_frame,
     send_frame,
     to_wire,
