@@ -1,4 +1,5 @@
 """Private exec entry. No agent/config imports before adopted process authority.
+# CI control (do not merge): a no-op change that selects the same managed-worker tests as PR 21.
 
 stdin is the owner's bounded bootstrap/control pipe; a duplicate of stdout is
 reserved for framed events before runtime imports redirect ordinary output.
