@@ -321,7 +321,7 @@ def test_reclaim_fails_safe_on_non_object_claim_provenance(conn) -> None:
             "AND run_id = (SELECT current_run_id FROM tasks WHERE id = ?)",
             (task_id, task_id),
         )
-    assert kb.reclaim_task(conn, task_id, signal_fn=lambda *_args: None)
+    assert kb.reclaim_task(conn, task_id, signal_fn=lambda *_args: None, force=True)
     task = kb.get_task(conn, task_id)
     assert task is not None
     assert task.status == "ready"
@@ -359,7 +359,7 @@ def test_interrupted_review_runs_retry_in_review_phase(
             )
         assert kb.release_stale_claims(conn) == 1
     elif reclaim_kind == "manual_reclaim":
-        assert kb.reclaim_task(conn, task_id, reason="operator retry")
+        assert kb.reclaim_task(conn, task_id, reason="operator retry", force=True)
     else:
         old = int(time.time()) - 1_000
         with kb.write_txn(conn):
@@ -769,7 +769,7 @@ def test_review_transitions_preserve_consecutive_failures(conn) -> None:
     assert _failures(conn, task_id) == 1  # full re-review cycle: still 1
 
     # reopen_review_task (manual changes-requested) also preserves it.
-    assert kb.reopen_review_task(conn, task_id)
+    assert kb.reopen_review_task(conn, task_id, force=True)
     assert _failures(conn, task_id) == 1
 
     # A crash now increments 1 -> 2 and trips a failure_limit=2 breaker —

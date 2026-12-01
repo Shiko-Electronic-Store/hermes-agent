@@ -360,3 +360,25 @@ def test_import_rejects_a_future_format_version(kanban_root, tmp_path):
     kanban_root("target")
     with pytest.raises(ValueError, match="newer than this Hermes"):
         kt.import_board(str(bumped))
+
+
+
+def test_a_review_run_arrives_in_review_not_ready(kanban_root, tmp_path):
+    """A card caught mid-review must not reach the importing board as plain ``ready`` work."""
+    kb.create_board("alpha", name="Alpha Board")
+    with kbc.connect_closing(board="alpha") as conn:
+        tid = kb.create_task(conn, title="reviewed task", assignee="coder")
+        assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+        assert kb.request_review(conn, tid, summary="ready", reviewer="coder",
+                                 expected_run_id=kb._current_run_id(conn, tid)) is True
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+        plain = kb.create_task(conn, title="plain task", assignee="coder")
+        assert kb.claim_task(conn, plain, claimer=kb._claimer_id()) is not None
+    archive = kt.export_board("alpha", str(tmp_path / "alpha"))["archive"]
+
+    kanban_root("target")
+    result = kt.import_board(archive)
+
+    tasks = _tasks_by_title(result["board"])
+    assert tasks["reviewed task"]["status"] == "review"
+    assert tasks["plain task"]["status"] == "ready"

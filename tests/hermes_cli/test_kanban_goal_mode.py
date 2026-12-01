@@ -286,3 +286,24 @@ class TestCLIJudgeGate:
         )
         assert rc != 0, "blocked verdict must reject the completion"
         assert complete_calls == [], "an unachievable goal must never reach complete_task"
+
+
+
+def test_goal_loop_resolves_its_run_from_the_claim_lock_when_the_run_id_is_missing(kanban_home, monkeypatch):
+    """A goal-loop worker whose HERMES_KANBAN_RUN_ID is missing could no longer block its own
+    live card. It proves ownership through the claim lock the dispatcher handed it."""
+    from hermes_cli.cli_single_query import goal_loop_run_id
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="goal", assignee="dev")
+        task = kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        run_id = kb._current_run_id(conn, tid)
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+
+        monkeypatch.delenv("HERMES_KANBAN_CLAIM_LOCK", raising=False)
+        assert goal_loop_run_id(conn, tid) is None
+        monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", "someone-else:1")
+        assert goal_loop_run_id(conn, tid) is None
+        monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", task.claim_lock)
+        assert goal_loop_run_id(conn, tid) == run_id
+        assert kb.block_task(conn, tid, reason="judge: unachievable", expected_run_id=run_id) is True

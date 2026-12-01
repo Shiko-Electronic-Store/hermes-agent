@@ -627,7 +627,8 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
         refusal = _review_phase_refusal(conn, "reclaim", args.task_id)
         if refusal:
             return _err(refusal)
-        ok = kb.reclaim_task(conn, args.task_id, reason=getattr(args, "reason", None))
+        # A person (the agent shell was refused above): the operator override.
+        ok = kb.reclaim_task(conn, args.task_id, reason=getattr(args, "reason", None), force=True)
     return _ok_or_err(ok, f"cannot reclaim {args.task_id} (not running or unknown id)",
                       f"Reclaimed {args.task_id}")
 
@@ -639,7 +640,8 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
         refusal = _review_phase_refusal(conn, "reassign", args.task_id)
         if refusal:
             return _err(refusal)
-        ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim, reason=getattr(args, "reason", None))
+        ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim,
+                              reason=getattr(args, "reason", None), force=True)
     return _ok_or_err(
         ok,
         f"cannot reassign {args.task_id} (unknown id, or still running — pass --reclaim to release first)",
@@ -761,7 +763,7 @@ def _cmd_unlink(args: argparse.Namespace) -> int:
         refusal = _review_phase_refusal(conn, "unlink", args.parent_id)
         if refusal:
             return _err(refusal)
-        ok = kb.unlink_tasks(conn, args.parent_id, args.child_id)
+        ok = kb.unlink_tasks(conn, args.parent_id, args.child_id, force=True)
     return _ok_or_err(ok, f"No such link: {args.parent_id} -> {args.child_id}",
                       f"Unlinked {args.parent_id} -> {args.child_id}")
 
@@ -1240,7 +1242,7 @@ def _cmd_reopen_review(args: argparse.Namespace) -> int:
     suffix = f": {reason}" if reason else ""
     with kbc.connect_closing() as conn:
         def op(tid):
-            if not kb.reopen_review_task(conn, tid):
+            if not kb.reopen_review_task(conn, tid, force=True):
                 return False
             if reason:
                 kb.add_comment(conn, tid, author or "operator", f"CHANGES REQUESTED: {reason}")
@@ -1307,7 +1309,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
             if refusal:
                 refused[tid] = refusal
                 return False
-            return kb.archive_task(conn, tid)
+            return kb.archive_task(conn, tid, force=True)
 
         return _bulk_apply(ids, op, lambda tid: f"Archived {tid}",
                            lambda tid: refused.get(tid, f"cannot archive {tid}"))

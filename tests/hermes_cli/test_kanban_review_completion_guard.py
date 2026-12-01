@@ -165,7 +165,7 @@ def test_card_sent_back_to_the_implementer_is_no_longer_pending_review(conn):
     """``reopen-review`` hands the card back as ordinary work: manual completion of a ``ready``
     card keeps working (the operator verb itself is what an agent shell is refused)."""
     tid = _parked_review_card(conn)
-    assert kb.reopen_review_task(conn, tid) is True
+    assert kb.reopen_review_task(conn, tid, force=True) is True
     assert _status(conn, tid) == "ready"
     assert kb.complete_task(conn, tid, result="closed by the operator") is True
 

@@ -178,3 +178,21 @@ class TestDispatchOnceReconciles:
         assert conn.execute(
             "SELECT status FROM tasks WHERE id=?", (tid,)
         ).fetchone()["status"] == "running"
+
+
+
+def test_an_orphaned_review_run_goes_back_to_review_not_ready(conn):
+    """A review run with broken claim bookkeeping used to be requeued to ``ready``, where an
+    unowned complete approved it with no review."""
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    assert kb.request_review(conn, tid, summary="ready", reviewer="orchestrator",
+                             expected_run_id=kb._current_run_id(conn, tid)) is True
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    _orphan_running(conn, tid, claim_lock=None, claim_expires=None)
+
+    assert kbd.reconcile_orphaned_running(conn) == [tid]
+
+    assert kb.get_task(conn, tid).status == "review"
+    with pytest.raises(kb.ReviewApprovalError):
+        kb.complete_task(conn, tid, result="the creator approves it")

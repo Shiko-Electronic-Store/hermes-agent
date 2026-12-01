@@ -64,6 +64,7 @@ def _live_pid() -> int:
 
 @pytest.fixture
 def conn(tmp_path, monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")  # the spawn window stays open
     home = tmp_path / ".hermes"
     home.mkdir()
     monkeypatch.setenv("HERMES_HOME", str(home))
@@ -478,7 +479,15 @@ def _start_breaker_tripped_review_claim(conn):
     return tid
 
 
+def _start_spawn_pending(conn):
+    """The dispatcher's review claim before the reviewer pid is published."""
+    tid = _parked_review_card(conn)
+    assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id(), spawning=True) is not None
+    return tid
+
+
 _STARTS = {
+    "spawn_pending": _start_spawn_pending,
     "breaker_tripped": _start_breaker_tripped_review_claim,
     "review": _start_review,
     "running_no_pid": _start_running_no_pid,
@@ -1146,3 +1155,69 @@ def test_the_turn_finalizer_reports_budget_exhaustion_for_its_own_run_only(conn,
 
     assert _status(conn, tid) == "running" and _run_open(conn, review_run)
     assert "timed_out" not in _kinds(conn, tid)
+
+
+
+# --- kernel force on the operator verbs ---------------------------------------------------------------
+
+_KERNEL_OPERATOR_VERBS = {
+    "reopen_review": lambda c, t, child, **kw: kb.reopen_review_task(c, t, **kw),
+    "archive": lambda c, t, child, **kw: kb.archive_task(c, t, signal_fn=lambda *a: None, **kw),
+    "unlink": lambda c, t, child, **kw: kb.unlink_tasks(c, t, child, **kw),
+    "reclaim": lambda c, t, child, **kw: kb.reclaim_task(c, t, signal_fn=lambda *a: None, **kw),
+}
+
+
+@pytest.mark.parametrize("verb", sorted(_KERNEL_OPERATOR_VERBS))
+def test_kernel_operator_verbs_need_force_while_the_review_is_pending(conn, verb):
+    """Not only the CLI's agent-shell check: a library caller that names no override is refused."""
+    tid = _parked_review_card(conn)
+    if verb == "reclaim":
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    before = (_status(conn, tid), _status(conn, child), _kinds(conn, tid))
+
+    with pytest.raises(kb.ReviewApprovalError):
+        _KERNEL_OPERATOR_VERBS[verb](conn, tid, child)
+    assert (_status(conn, tid), _status(conn, child), _kinds(conn, tid)) == before
+
+    assert _KERNEL_OPERATOR_VERBS[verb](conn, tid, child, force=True) is True
+
+
+def test_kernel_operator_verbs_stay_open_on_ordinary_cards(conn):
+    plain = kb.create_task(conn, title="plain", assignee="dev")
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[plain])
+    assert kb.unlink_tasks(conn, plain, child) is True
+    assert kb.archive_task(conn, plain) is True
+
+
+# --- crash path keeps the phase ----------------------------------------------------------------------
+
+
+def test_a_crash_trip_records_the_phase_the_sweep_read(conn):
+    """``_account_crashes`` accounts in a later transaction; the sweep's ``retry_status`` rides
+    along instead of being re-inferred from whatever the status is by then."""
+    from types import SimpleNamespace
+
+    tid, _ = _review_run(conn, live=False)
+    with kb.write_txn(conn):  # what detect_crashed_workers leaves: back in review, run closed
+        conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (tid,))
+    kb.reclaim_task(conn, tid, signal_fn=lambda *a: None, force=True)
+    assert _status(conn, tid) == "review"
+    dead = SimpleNamespace(error_text="credential revoked", protocol_violation=False, terminal_provider=True,
+                           event_payload={"retry_status": "review"})
+    with kb.write_txn(conn):  # an interleaved writer moved it on in between
+        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
+
+    assert kbd._account_crashes(conn, [(tid, 4242, "x:1", dead)]) == [tid]
+
+    assert _status(conn, tid) == "blocked"
+    assert _last_payload(conn, tid, "gave_up")["retry_status"] == "review"
+    assert not _unowned_complete(conn, tid)
+
+
+def test_a_crash_trip_on_a_card_that_left_the_lane_records_nothing(conn):
+    tid = _start_dependency_wait(conn)  # todo: not running / ready / review
+    before = _kinds(conn, tid)
+    assert kbd._record_task_failure(conn, tid, "boom", outcome="crashed", force_trip=True) is False
+    assert _kinds(conn, tid) == before and _status(conn, tid) == "todo"

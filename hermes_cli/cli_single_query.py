@@ -50,6 +50,20 @@ def _interrupt_agent_for_signal(agent, signum) -> None:
         pass  # never block signal handling
 
 
+def goal_loop_run_id(conn, task_id: str):
+    """The run a goal-loop worker owns when ``HERMES_KANBAN_RUN_ID`` is missing or malformed:
+    the current run of its card, but only while the card's claim lock is the one the
+    dispatcher handed this worker (``HERMES_KANBAN_CLAIM_LOCK``). None when that cannot be shown."""
+    lock = (os.environ.get("HERMES_KANBAN_CLAIM_LOCK") or "").strip()
+    if not lock:
+        return None
+    row = conn.execute(
+        "SELECT current_run_id FROM tasks WHERE id = ? AND status = 'running' AND claim_lock = ?",
+        (task_id, lock),
+    ).fetchone()
+    return int(row["current_run_id"]) if row and row["current_run_id"] is not None else None
+
+
 def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, log=None) -> None:
     """Drive a kanban goal_mode worker through ``goals.run_kanban_goal_loop`` after its first turn.
 
@@ -100,7 +114,14 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
 
     def _block(reason: str) -> None:
         with _kbc.connect_closing() as c:
-            _kb.block_task(c, task_id, reason=reason, expected_run_id=worker_run_id)
+            run_id = worker_run_id if worker_run_id is not None else goal_loop_run_id(c, task_id)
+            if run_id is None:
+                # Cannot prove this process owns the card's run: block_task would refuse
+                # (live claim) or, worse, close a successor's run. Say so instead of nothing.
+                logger.error("kanban goal loop: cannot block %s: no HERMES_KANBAN_RUN_ID and no "
+                             "matching HERMES_KANBAN_CLAIM_LOCK", task_id)
+                return
+            _kb.block_task(c, task_id, reason=reason, expected_run_id=run_id)
 
     _run_loop(
         task_id=task_id, goal_text=goal_text, run_turn=run_turn or _quiet_turn,

@@ -67,11 +67,29 @@ def _snapshot_db(source: Path, target: Path) -> None:
         src.backup(dst)
 
 
+def _claimed_from_review(payload) -> bool:
+    try:
+        return (json.loads(payload or "{}") or {}).get("source_status") == "review"
+    except (TypeError, ValueError, AttributeError):
+        return False
+
+
 def _scrub_local_state(conn: sqlite3.Connection) -> None:
     """Strip machine-local runtime state (claims, PIDs, and above all the
     gateway chat ids subscribed to task events). Caller owns the transaction.
     Run on export and again on import (an archive is untrusted input)."""
     conn.execute("DELETE FROM kanban_notify_subs")
+    # A task caught mid-run is not running anywhere the importer can see: send it back to
+    # the phase it was claimed from (``review`` for a review run, else ``ready``) rather than
+    # shipping a phantom claim. Read before ``current_run_id`` is cleared below.
+    review_runs = [
+        row[0] for row in conn.execute(
+            "SELECT t.id, e.payload FROM tasks t JOIN task_events e "
+            "ON e.task_id = t.id AND e.run_id = t.current_run_id AND e.kind = 'claimed' "
+            "WHERE t.status = 'running'"
+        ).fetchall()
+        if _claimed_from_review(row[1])
+    ]
     conn.execute(
         """
         UPDATE tasks
@@ -86,8 +104,8 @@ def _scrub_local_state(conn: sqlite3.Connection) -> None:
                last_failure_error   = NULL
         """
     )
-    # A task caught mid-run is not running anywhere the importer can see.
-    # Send it back to the queue rather than shipping a phantom claim.
+    for tid in review_runs:
+        conn.execute("UPDATE tasks SET status = 'review' WHERE id = ? AND status = 'running'", (tid,))
     conn.execute("UPDATE tasks SET status = 'ready' WHERE status = 'running'")
     conn.execute(
         """

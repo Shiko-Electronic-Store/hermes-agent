@@ -123,3 +123,84 @@ def test_failed_default_fill_write_still_buckets_unassigned(
     assert task is not None and not task.assignee  # the failed txn rolled the UPDATE back
     assert res.skipped_unassigned == [tid]
     assert (res.auto_assigned_default, res.spawned) == ([], [])
+
+
+# --- the review fence inside the claim-to-spawn window --------------------------------------------
+
+
+def _review_card(conn) -> str:
+    tid = kb.create_task(conn, title="implement", assignee="worker-a")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    assert kb.request_review(conn, tid, summary="ready", reviewer="worker-a",
+                             expected_run_id=kb._current_run_id(conn, tid)) is True
+    return tid
+
+
+@pytest.mark.parametrize("verb", ["block", "schedule", "complete", "request_changes"])
+def test_dispatcher_review_claim_is_owned_until_the_reviewer_pid_is_published(
+        kanban_home, all_assignees_spawnable, monkeypatch, verb):
+    """Between the dispatcher's review claim and the reviewer pid (workspace resolution, spawn)
+    no worker process exists yet, but the run is the dispatcher's: an env-less session must not
+    close it. Then the spawn fails in the same tick: the card returns to review."""
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")
+    calls = {
+        "block": lambda c, t: kb.block_task(c, t, reason="the creator blocks it"),
+        "schedule": lambda c, t: kb.schedule_task(c, t, reason="the creator parks it"),
+        "complete": lambda c, t: kb.complete_task(c, t, result="the creator approves it"),
+        "request_changes": lambda c, t: kb.request_changes(c, t, reason="the creator sends it back"),
+    }
+    seen: list[str] = []
+    with kbc.connect() as conn:
+        tid = _review_card(conn)
+
+        def spawn(task, _ws):
+            with kbc.connect() as other:  # the env-less session, inside the window
+                assert other.execute("SELECT worker_pid FROM tasks WHERE id = ?", (tid,)).fetchone()[0] is None
+                with pytest.raises(kb.LiveClaimError):
+                    calls[verb](other, tid)
+                seen.append(other.execute("SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()[0])
+            raise RuntimeError("spawn boom")
+
+        kbd.dispatch_once(conn, spawn_fn=spawn)
+        assert seen == ["running"]
+        assert kb.get_task(conn, tid).status == "review"
+        with pytest.raises(kb.ReviewApprovalError):
+            kb.complete_task(conn, tid, result="the creator approves it")
+
+
+def test_the_spawn_window_protection_ends_with_the_crash_grace(kanban_home, monkeypatch):
+    """A dispatcher that died mid-spawn does not hold the card forever."""
+    with kbc.connect() as conn:
+        tid = _review_card(conn)
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id(), spawning=True) is not None
+        monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")
+        assert kb._claim_protects_run(conn, tid) is True
+        monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+        assert kb._claim_protects_run(conn, tid) is False
+
+
+def test_a_claim_without_a_spawn_is_not_protected(kanban_home, monkeypatch):
+    """``hermes kanban claim`` / library claims never get a worker: nothing to protect."""
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "300")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="by hand", assignee="worker-a")
+        assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+        assert kb._claim_protects_run(conn, tid) is False
+        assert kb.complete_task(conn, tid, result="done by hand") is True
+
+
+def test_a_worker_on_another_host_is_protected_while_its_claim_is_unexpired(kanban_home):
+    """Its pid means nothing in this process table; the unexpired claim is the evidence."""
+    import time as _time
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="remote", assignee="worker-a")
+        assert kb.claim_task(conn, tid, claimer="other-host:4242") is not None
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET worker_pid = 999999, claim_expires = ? WHERE id = ?",
+                         (int(_time.time()) + 600, tid))
+        assert kb._claim_protects_run(conn, tid) is True
+        with pytest.raises(kb.LiveClaimError):
+            kb.block_task(conn, tid, reason="not mine")
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (int(_time.time()) - 1, tid))
+        assert kb._claim_protects_run(conn, tid) is False

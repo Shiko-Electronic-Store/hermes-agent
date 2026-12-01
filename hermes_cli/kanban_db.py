@@ -1608,7 +1608,13 @@ def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> boo
     return False
 
 
-def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
+def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str, *, force: bool = False) -> bool:
+    """Drop ``parent_id -> child_id`` and re-gate the child. While the parent's review is
+    pending the edge is what holds the child back from unreviewed work: dropping it needs
+    ``force=True`` (operator: CLI from a person's shell, dashboard), else
+    :class:`ReviewApprovalError`."""
+    if not force and in_review_phase(conn, parent_id):
+        raise ReviewApprovalError(parent_id)
     with write_txn(conn):
         cur = conn.execute(
             "DELETE FROM task_links WHERE parent_id = ? AND child_id = ?", (parent_id, child_id),
@@ -2189,9 +2195,13 @@ def _claim_and_open_run(
 
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None, spawning: bool = False,
 ) -> Optional[Task]:
     """Atomically transition ``ready -> running``.
+
+    ``spawning=True`` (the dispatcher): the claim is about to get a worker process; the
+    ``claimed`` event says so, and :func:`_claim_protects_run` treats the run as owned
+    until the pid is published (bounded by the crash grace).
 
     Returns the claimed ``Task`` on success, ``None`` if the task was
     already claimed (or is not ``ready``, or no longer ``expect_assignee``'s).
@@ -2214,7 +2224,9 @@ def claim_task(
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
         )
-        run_id = _claim_and_open_run(conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee)
+        run_id = _claim_and_open_run(
+            conn, task_id, "ready", lock, expires, now, expect_assignee=expect_assignee,
+            event_extra={"spawning": True} if spawning else None)
         if run_id is None:
             return None
         claimed = get_task(conn, task_id)
@@ -2224,7 +2236,7 @@ def claim_task(
 
 def claim_review_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
+    claimer: Optional[str] = None, expect_assignee: Optional[str] = None, spawning: bool = False,
 ) -> Optional[Task]:
     """Atomic ``review -> running`` (None when lost). Parents are re-checked
     (one may have reopened meanwhile) and a NEW run tracks the reviewer
@@ -2245,7 +2257,8 @@ def claim_review_task(
                 )
             return None
         run_id = _claim_and_open_run(
-            conn, task_id, "review", lock, expires, now, event_extra={"source_status": "review"},
+            conn, task_id, "review", lock, expires, now,
+            event_extra={"source_status": "review", **({"spawning": True} if spawning else {})},
             expect_assignee=expect_assignee)
         if run_id is None:
             return None
@@ -2493,9 +2506,14 @@ def _extend_live_stale_claim(conn: sqlite3.Connection, row: sqlite3.Row, now: in
 
 def reclaim_task(
     conn: sqlite3.Connection, task_id: str, *, reason: Optional[str] = None, signal_fn=None,
+    force: bool = False,
 ) -> bool:
     """Operator reclaim regardless of TTL: release the claim, restore the source
-    phase, reset the failure counter. False when not running."""
+    phase, reset the failure counter. False when not running. A review run (live or
+    not) is only reclaimed with ``force=True`` (operator), else
+    :class:`ReviewApprovalError`: it ends the review and kills a live reviewer."""
+    if not force and in_review_phase(conn, task_id) and _task_status(conn, task_id) == "running":
+        raise ReviewApprovalError(task_id)
     row = conn.execute(
         "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
     ).fetchone()
@@ -2529,13 +2547,14 @@ def reclaim_task(
 
 def reassign_task(
     conn: sqlite3.Connection, task_id: str, profile: Optional[str], *, reclaim_first: bool = False,
-    reason: Optional[str] = None,
+    reason: Optional[str] = None, force: bool = False,
 ) -> bool:
     """Reassign (None unassigns); a running task is refused unless
-    ``reclaim_first`` releases its claim — the "this profile's model is broken" path."""
+    ``reclaim_first`` releases its claim — the "this profile's model is broken" path.
+    ``force`` is passed to :func:`reclaim_task` (a review run needs it)."""
     if reclaim_first:
         # Safe to call even if nothing to reclaim.
-        reclaim_task(conn, task_id, reason=reason or "reassign")
+        reclaim_task(conn, task_id, reason=reason or "reassign", force=force)
     # assign_task handles its own txn + the still-running guard.
     try:
         return assign_task(conn, task_id, profile)
@@ -2706,8 +2725,8 @@ def _refuse_unowned_completion(conn: sqlite3.Connection, task_id: str):
     ).fetchone()
     if trow is None:
         return None
-    # A live worker (implementer or reviewer) owns the run; see _claim_is_live.
-    if _claim_is_live(trow):
+    # A live worker (implementer or reviewer) owns the run; see _claim_protects_run.
+    if _claim_protects_run(conn, task_id):
         raise LiveClaimError(task_id)
     # No live process protects the card, so status alone used to authorise this:
     # an env-less session (the creator woken by the handoff notification) would
@@ -2732,6 +2751,41 @@ LIVE_CLAIM_HANDOFF_REASON = (
     "(worker ownership) or force=True (explicit operator "
     "override) instead of clearing the live run's claim"
 )
+
+
+def _claim_protects_run(conn: sqlite3.Connection, task_id: str) -> bool:
+    """The run-ownership fences' liveness test (complete, block, schedule, request_review,
+    request_changes). :func:`_claim_is_live` (a host-local worker process exists), plus two
+    cases it cannot see:
+
+    * the dispatcher's claim before the worker pid is published (``claimed`` carries
+      ``spawning``; workspace resolution and the spawn run in between) -- bounded by the
+      crash grace, the same launch window ``detect_crashed_workers`` gives a fresh spawn, so a
+      dispatcher that died mid-spawn does not hold the card forever;
+    * a worker another host spawned (the lock is not this host's): its pid means nothing
+      here, so an unexpired claim is the only evidence, as ``release_stale_claims`` treats it.
+    """
+    row = conn.execute(
+        "SELECT status, claim_lock, claim_expires, worker_pid, worker_started_at, current_run_id "
+        "FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    if row is None or row["status"] != "running" or row["claim_lock"] is None:
+        return False
+    host_local = str(row["claim_lock"]).startswith(_host_prefix())
+    if row["worker_pid"]:
+        if host_local:
+            return _claim_is_live(row)
+        expires = _to_epoch(row["claim_expires"])
+        return expires is not None and expires > time.time()
+    if not host_local or row["current_run_id"] is None:
+        return False
+    claimed = _latest_event(conn, task_id, "claimed", int(row["current_run_id"]))
+    if claimed is None or not _json_dict(_row_get(claimed, "payload")).get("spawning"):
+        return False
+    started = conn.execute(
+        "SELECT started_at FROM task_runs WHERE id = ?", (int(row["current_run_id"]),)).fetchone()
+    started_at = _to_epoch(_row_get(started, "started_at"))
+    return started_at is not None and time.time() - started_at < _resolve_crash_grace_seconds()
 
 
 def _claim_is_live(trow) -> bool:
@@ -3284,7 +3338,7 @@ def block_task(
         ).fetchone()
         if cur_row is None:
             return False
-        if expected_run_id is None and not force and _claim_is_live(cur_row):
+        if expected_run_id is None and not force and _claim_protects_run(conn, task_id):
             raise LiveClaimError(task_id)
         # The breaker (``_record_task_failure``) parks cards ``blocked`` with no
         # ``block_kind`` and no ``blocked`` event -- the policy is the
@@ -3452,7 +3506,7 @@ def request_review(
             # Refuse to clear a live worker's claim without proof of ownership
             # (expected_run_id) or an explicit human override (force=True);
             # the same fence as complete_task (_claim_is_live).
-            if expected_run_id is None and not force and _claim_is_live(trow):
+            if expected_run_id is None and not force and _claim_protects_run(conn, task_id):
                 return _ret(False, LIVE_CLAIM_HANDOFF_REASON)
             if reviewer is None:
                 reviewer = _prior_reviewer(conn, task_id)
@@ -3594,7 +3648,7 @@ def request_changes(
         if expected_run_id is None and not force:
             # After the plain answers above, before the first write: the rollback
             # this raises through is empty.
-            raise (LiveClaimError if _claim_is_live(task_row) else ReviewApprovalError)(task_id)
+            raise (LiveClaimError if _claim_protects_run(conn, task_id) else ReviewApprovalError)(task_id)
 
         new_status = _landing_status_after_parents(conn, task_id)
         # consecutive_failures deliberately PRESERVED: a review transition is
@@ -3763,11 +3817,17 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         return True
 
 
-def reopen_review_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def reopen_review_task(conn: sqlite3.Connection, task_id: str, *, force: bool = False) -> bool:
     """``review`` -> ``ready``/``todo`` so the implementer re-runs on the new
     comments; restores the implementer from the ``review_requested`` event.
     Preserves ``consecutive_failures`` and the block loop counter (review is
-    not a block; only :func:`complete_task` clears them)."""
+    not a block; only :func:`complete_task` clears them).
+
+    The same contract as :func:`request_changes`: from ``ready`` the card completes
+    with no review, so this needs ``force=True`` (an operator: CLI from a person's
+    shell, dashboard), else :class:`ReviewApprovalError`."""
+    if not force and _task_status(conn, task_id) == "review":
+        raise ReviewApprovalError(task_id)
     now = int(time.time())
     with write_txn(conn):
         _reclaim_dangling_run(
@@ -3951,8 +4011,12 @@ def specify_triage_task(
     return True
 
 
-def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> bool:
+def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None, force: bool = False) -> bool:
     """Archive a task; a *running* task's host-local worker is terminated.
+
+    An archived card counts as a finished parent. While its review is pending
+    (:func:`in_review_phase`) archiving would release its children unreviewed and end
+    the review run, so it needs ``force=True`` (operator), else :class:`ReviewApprovalError`.
 
     Clearing ``worker_pid`` in the DB alone left the OS process running past its
     own archive — it kept executing (and pushing work) against a task nothing
@@ -3965,6 +4029,8 @@ def archive_task(conn: sqlite3.Connection, task_id: str, *, signal_fn=None) -> b
     termination outcome lands as its own ``archive_worker_termination`` event so
     the ``archived`` event stays atomic with the status flip.
     """
+    if not force and in_review_phase(conn, task_id):
+        raise ReviewApprovalError(task_id)
     with write_txn(conn):
         row = conn.execute(
             "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?",
@@ -4051,7 +4117,7 @@ def schedule_task(
         ).fetchone()
         if trow is None:
             return False
-        if expected_run_id is None and not force and _claim_is_live(trow):
+        if expected_run_id is None and not force and _claim_protects_run(conn, task_id):
             raise LiveClaimError(task_id)
         # Read before the UPDATE and the run end below change what these see.
         if trow["status"] == "running":

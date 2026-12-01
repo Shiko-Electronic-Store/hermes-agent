@@ -778,7 +778,7 @@ def test_reopen_review_task_returns_to_ready(kanban_home: Path) -> None:
         assert reviewing.status == "review"
         assert reviewing.assignee == "reviewer"
 
-        ok = kb.reopen_review_task(conn, tid)
+        ok = kb.reopen_review_task(conn, tid, force=True)
         assert ok is True
         row = _row(conn, tid)
         assert row["status"] == "ready"
@@ -790,7 +790,7 @@ def test_reopen_review_task_returns_to_ready(kanban_home: Path) -> None:
         assert _events(conn, tid, kind="review_reopened")
 
         # Idempotent: not in review anymore -> reopening again is a no-op.
-        assert kb.reopen_review_task(conn, tid) is False
+        assert kb.reopen_review_task(conn, tid, force=True) is False
 
 
 def test_review_cycle_end_to_end(kanban_home: Path) -> None:
@@ -809,7 +809,7 @@ def test_review_cycle_end_to_end(kanban_home: Path) -> None:
         assert kb.get_task(conn, tid).status == "review"
 
         # Human asks for changes -> reopen -> re-run.
-        assert kb.reopen_review_task(conn, tid) is True
+        assert kb.reopen_review_task(conn, tid, force=True) is True
         assert kb.get_task(conn, tid).status == "ready"
         kb.claim_task(conn, tid)
         kb.request_review(
