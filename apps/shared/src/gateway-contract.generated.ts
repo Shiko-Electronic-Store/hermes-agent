@@ -5150,6 +5150,7 @@ export interface KanbanRunParams {
   run_id: number
   claim_lock: string
   db?: string | null
+  run_token?: string | null
 }
 export interface KanbanRunResult {
   session_id: string

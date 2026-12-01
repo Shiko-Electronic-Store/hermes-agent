@@ -607,6 +607,43 @@ async def _settle_lost(authority, row, scope, recording):
         await tracked_write(authority, partial(lose_admission_worker, authority, row, scope))
 
 
+def _worker_stdin():
+    """The worker's stdin: ``(popen_stdin, parent_end, child_end)``. A pipe, except on POSIX with a
+    kanban board server, where the bootstrap frame can carry a run token: an AF_UNIX socketpair
+    there, because a same-uid process can reopen a pipe through ``/proc/<pid>/fd/N`` and read the
+    frame first, while reopening a socket that way fails (ENXIO)."""
+    if os.name == 'posix':
+        from hermes_cli import kanban_board_route
+        try:
+            boundary = kanban_board_route.boundary()
+        except kanban_board_route.BoundaryConfigError:
+            boundary = None
+        if boundary is not None:
+            import socket
+            parent_end, child_end = socket.socketpair()
+            return child_end.fileno(), parent_end, child_end
+    return subprocess.PIPE, None, None
+
+
+def _popen_worker(*args, **kwargs):
+    """subprocess.Popen with the worker's stdin from :func:`_worker_stdin`. Runs in the spawning
+    thread, so the socket ends are settled there (closed or attached as process.stdin) whether the
+    spawn succeeds, fails or its awaiter was cancelled."""
+    stdin, parent_end, child_end = _worker_stdin()
+    try:
+        process = subprocess.Popen(*args, stdin=stdin, **kwargs)
+    except BaseException:
+        if parent_end is not None:
+            parent_end.close()
+        raise
+    finally:
+        if child_end is not None:
+            child_end.close()
+    if parent_end is not None:
+        process.stdin = os.fdopen(parent_end.detach(), 'wb')  # windows-footgun: ok — binary frames, POSIX only
+    return process
+
+
 async def _spawn_registered_worker(authority, ref, row):
     """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
     interrupted result is already recorded). The generation stays marked spawning until registration."""
@@ -618,8 +655,8 @@ async def _spawn_registered_worker(authority, ref, row):
         from gateway.session_worker_spawn import acquire_process
         from gateway.session_managed_worker_log import worker_log_path
         log_path = worker_log_path(authority.profile_id)
-        process = await acquire_process(subprocess.Popen, [sys.executable, '-m', 'agent.managed_worker'],
-            cwd=cwd, stdin=subprocess.PIPE, env=env, stdout=subprocess.PIPE,
+        process = await acquire_process(_popen_worker, [sys.executable, '-m', 'agent.managed_worker'],
+            cwd=cwd, env=env, stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL if log_path is None else subprocess.PIPE, **WORKER_POPEN)
     except asyncio.CancelledError:
         # acquire_process owns late-child cleanup; no bootstrap or reservation was sent.

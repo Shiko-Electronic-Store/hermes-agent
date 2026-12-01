@@ -77,6 +77,7 @@ _TABLES_SQL = (
     "CREATE TABLE IF NOT EXISTS board_run_tokens ("
     " run_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, token_hash TEXT NOT NULL,"
     " created_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_board_run_tokens_hash ON board_run_tokens(token_hash)",
     "CREATE TABLE IF NOT EXISTS board_event_actors ("
     " event_id INTEGER PRIMARY KEY, actor TEXT NOT NULL)",
 )
@@ -145,6 +146,11 @@ class Verb:
     server_params: tuple[str, ...] = ()
     # A pid the board relies on for liveness: for an agent it must be the caller's own (kernel-reported).
     peer_pid_param: Optional[str] = None
+    # The identity half of liveness, computed here from the peer pid for an agent: ``fingerprint``
+    # (``_process_fingerprint``) or ``birth`` (``worker_birth``), keyed by the parameter it fills.
+    peer_identity: tuple[tuple[str, str], ...] = ()
+    # The token may prove a run that has since ended (events about the attempt after its verdict).
+    token_any_run: bool = False
 
 
 def _kb(name: str) -> Callable[[], Callable[..., Any]]:
@@ -191,12 +197,13 @@ _VERBS = (
          peer_pid_param="pid"),
     # A card attempt's owner (gateway) and worker events, one transaction each.
     Verb("admit_owner", _kbw("admit_owner"), TOKEN_REQUIRED, server_params=("run_id", "claim_lock"),
-         peer_pid_param="pid"),
+         peer_pid_param="pid", peer_identity=(("birth", "birth"),)),
     Verb("bind_worker", _kbw("bind_worker"), TOKEN_REQUIRED, server_params=("run_id", "claim_lock"),
-         peer_pid_param="pid"),
+         peer_pid_param="pid", peer_identity=(("started_at", "fingerprint"),)),
     Verb("record_worker_result", _kbw("record_worker_result"), TOKEN_REQUIRED,
-         server_params=("run_id", "claim_lock"), peer_pid_param="pid"),
-    Verb("record_worker_lost", _kbw("record_worker_lost"), TOKEN_REQUIRED, server_params=("run_id", "claim_lock")),
+         server_params=("run_id", "claim_lock"), peer_pid_param="pid", token_any_run=True),
+    Verb("record_worker_lost", _kbw("record_worker_lost"), TOKEN_REQUIRED, server_params=("run_id", "claim_lock"),
+         token_any_run=True),
     Verb("record_task_failure", _kbd("_record_task_failure"), TOKEN_REQUIRED, run_param="expected_run_id",
          agent_allowed_params=frozenset({"error", "outcome", "event_payload_extra"})),
     # No kernel fence ends these at a pending review; the agent is refused while it is pending.
@@ -437,6 +444,47 @@ def verify_run_token(conn, task_id: str, token: str) -> tuple[int, Optional[str]
     if row is None or row[0] != task_id or not hmac.compare_digest(row[1], _hash_token(str(token))):
         raise RunTokenError(f"run token refused: it does not belong to {task_id}'s current run")
     return run_id, claim_lock
+
+
+def verify_token_run(conn, task_id: str, token: str) -> tuple[int, Optional[str]]:
+    """The run (current or ended) ``token`` was minted for, with its claim lock, when that run is
+    ``task_id``'s. For the attempt's own after-the-fact events (its result after its verdict)."""
+    ensure_tables(conn)
+    row = conn.execute("SELECT run_id, task_id FROM board_run_tokens WHERE token_hash = ?",
+                       (_hash_token(str(token)),)).fetchone()
+    if row is None or row[1] != task_id:
+        raise RunTokenError(f"run token refused: it does not belong to a run of {task_id}")
+    run = conn.execute("SELECT claim_lock FROM task_runs WHERE id = ? AND task_id = ?", (row[0], task_id)).fetchone()
+    if run is None:
+        raise RunTokenError(f"run token refused: its run of {task_id} no longer exists")
+    return int(row[0]), run[0]
+
+
+def _claimed_ttl(conn, task_id: str, run_id: int) -> Optional[int]:
+    """The TTL the dispatcher claimed this run with (``claimed`` event: expires - created_at)."""
+    row = conn.execute("SELECT payload, created_at FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' "
+                       "ORDER BY id DESC LIMIT 1", (task_id, run_id)).fetchone()
+    try:
+        expires = json.loads(row[0]).get("expires") if row and row[0] else None
+    except ValueError:
+        return None
+    if isinstance(expires, int) and row[1]:
+        return max(1, expires - int(row[1]))
+    return None
+
+
+def _peer_identity(kind: str, pid: int) -> Any:
+    if kind == "fingerprint":
+        from hermes_cli.kanban_db_dispatch import UNVERIFIED_WORKER_FINGERPRINT, _process_fingerprint
+        return _process_fingerprint(int(pid)) or UNVERIFIED_WORKER_FINGERPRINT
+    if kind == "birth":
+        try:
+            import psutil
+            from hermes_cli.process_identity import worker_birth
+            return worker_birth(psutil.Process(int(pid)))
+        except Exception:
+            return None
+    raise ValueError(kind)
 
 
 def _bind_actor(conn, actor: str) -> None:
@@ -799,12 +847,16 @@ class BoardServer:
                         f"{verb.name}: {tid} is in its review phase; only its review run (with the run "
                         f"token) or the operator account can act on it")
             else:
-                run_id, claim_lock = verify_run_token(conn, tid, run_token)
+                verify = verify_token_run if verb.token_any_run else verify_run_token
+                run_id, claim_lock = verify(conn, tid, run_token)
                 if verb.server_params:
                     bound.arguments["run_id"], bound.arguments["claim_lock"] = run_id, claim_lock
                 elif verb.run_param == "claimer":
                     bound.arguments["claimer"] = claim_lock
                     bound.arguments["expected_run_id"] = run_id
+                    ttl = _claimed_ttl(conn, tid, run_id)  # the worker's own claim TTL, not the server's default
+                    if ttl is not None:
+                        bound.arguments["ttl_seconds"] = ttl
                 elif verb.run_param == "run_id":
                     named = bound.arguments.get("run_id")
                     if isinstance(named, bool) or not isinstance(named, int) or named != run_id:
@@ -820,6 +872,8 @@ class BoardServer:
             if named is not None and (isinstance(named, bool) or not isinstance(named, int) or named != peer_pid):
                 raise PolicyRefused(f"{verb.name}: pid must match the authenticated peer process ({peer_pid})")
             bound.arguments[verb.peer_pid_param] = peer_pid
+            for param, kind in verb.peer_identity:
+                bound.arguments[param] = _peer_identity(kind, peer_pid)
         if verb.name == "record_task_failure":
             outcome = bound.arguments.get("outcome")
             if not isinstance(outcome, str) or outcome not in {

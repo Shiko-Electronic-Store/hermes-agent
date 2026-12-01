@@ -409,3 +409,139 @@ def test_a_codex_worker_gets_no_writable_kanban_root_with_a_board_server(monkeyp
     cmd = captured["cmd"]
     assert 'sandbox_mode="workspace-write"' in cmd
     assert not any("writable_roots" in part for part in cmd)
+
+
+# --- review follow-ups ---------------------------------------------------------------------------------
+
+def test_the_worker_result_is_recorded_after_the_worker_ends_its_own_run(board_server, conn, monkeypatch):
+    from gateway.session_kanban import _attempt_event
+    from tools import kanban_tools as kt
+    tid, run_id, token = _worker(conn, monkeypatch)
+    context = _context(conn, tid, run_id)
+    assert _attempt_event("bind_worker", context, token, pid=os.getpid(), started_at=None)["status"] == "bound"
+    assert json.loads(kt._handle_complete({"summary": "built it", "result": "done"})).get("ok")
+    assert _row(conn, tid)["current_run_id"] is None
+
+    assert _attempt_event("record_worker_result", context, token, pid=os.getpid(), exit_code=0,
+                          last_output="ok") is True
+
+    payload = json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='worker_result'",
+                                      (tid,)).fetchone()[0])
+    assert payload["exit_code"] == 0 and payload["pid"] == os.getpid()
+
+
+def test_a_moved_claim_reads_as_stale_not_as_an_error(board_server, conn, monkeypatch):
+    from gateway.session_kanban import _attempt_event
+    tid, run_id, token = _worker(conn, monkeypatch)
+    context = _context(conn, tid, run_id)
+    assert kb.reclaim_task(conn, tid, force=True) is True  # the operator took the card back
+
+    assert _attempt_event("admit_owner", context, token, session_id="s", request_id="r", owner_db="/x",
+                          pid=os.getpid()) == events.STALE
+    assert _attempt_event("bind_worker", context, token, pid=os.getpid(), started_at=None)["status"] == events.STALE
+
+
+def test_liveness_identity_comes_from_the_server(board_server, conn, monkeypatch):
+    from gateway.session_kanban import _attempt_event
+    from hermes_cli.kanban_db_dispatch import _process_fingerprint
+    tid, run_id, token = _worker(conn, monkeypatch)
+    context = _context(conn, tid, run_id)
+
+    _attempt_event("admit_owner", context, token, session_id="s", request_id="r", owner_db="/x",
+                   pid=os.getpid(), birth=123.0)
+    _attempt_event("bind_worker", context, token, pid=os.getpid(), started_at="forged")
+
+    def payload(kind):
+        return json.loads(conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind=?",
+                                       (tid, kind)).fetchone()[0])
+    assert payload("worker_bound")["started_at"] == _process_fingerprint(os.getpid())
+    assert payload("owner_admitted")["birth"] != 123.0
+
+
+def test_claim_heartbeats_keep_the_ttl_the_run_was_claimed_with(board_server, conn, monkeypatch):
+    import time
+    from tools import kanban_tools as kt
+    tid = kb.create_task(conn, title="long", assignee="test-worker")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id(), ttl_seconds=5000) is not None
+    run_id = int(_row(conn, tid)["current_run_id"])
+    token = bs.issue_run_token(conn, tid, run_id)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_RUN_ID", str(run_id))
+    from agent import kanban_run_token
+    kanban_run_token.bind(tid, run_id, token)
+
+    assert json.loads(kt._handle_heartbeat({"note": "alive"})).get("ok")
+
+    assert _row(conn, tid)["claim_expires"] >= int(time.time()) + 4000
+
+
+def test_an_explicit_board_in_a_tool_stays_on_the_workers_pinned_board(board_server, conn, monkeypatch):
+    from hermes_cli import kanban_db_boards as kbb
+    from tools import kanban_tools as kt
+    kbb.create_board("other")
+    tid, _run_id, _token = _worker(conn, monkeypatch)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path(board="default")))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+
+    out = json.loads(kt._handle_comment({"task_id": tid, "body": "pinned", "board": "other"}))
+
+    assert out.get("ok"), out
+    assert [c.body for c in kb.list_comments(conn, tid)] == ["pinned"]
+
+
+def test_the_gateway_keeps_only_each_cards_latest_token():
+    from agent import kanban_run_token
+    try:
+        kanban_run_token.remember("default", "t1", 1, "a")
+        kanban_run_token.remember("default", "t1", 2, "b")
+        kanban_run_token.remember("default", "t2", 1, "c")
+        assert kanban_run_token.recall("default", "t1", 1) is None
+        assert kanban_run_token.recall("default", "t1", 2) == "b"
+        assert kanban_run_token.recall("default", "t2", 1) == "c"
+    finally:
+        kanban_run_token.clear()
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self/fd"), reason="needs /proc")
+def test_the_workers_stdin_cannot_be_reopened_through_proc(monkeypatch):
+    """A same-uid process can reopen a pipe through /proc/<pid>/fd/N and read the bootstrap frame
+    first; a socketpair cannot be reopened that way."""
+    import subprocess
+    import sys
+    from gateway import session_managed_worker as smw
+    monkeypatch.setenv("HERMES_KANBAN_SOCKET", "/run/hermes-board/board.sock")
+    monkeypatch.setenv("HERMES_KANBAN_BOARD_ACCOUNT", str(os.getuid()))
+    process = smw._popen_worker([sys.executable, "-c", "import sys; print(sys.stdin.buffer.readline().decode().strip())"],
+                                stdout=subprocess.PIPE)
+    try:
+        with pytest.raises(OSError):
+            os.open(f"/proc/{os.getpid()}/fd/{process.stdin.fileno()}", os.O_RDONLY)
+        process.stdin.write(b'{"kanban_run_token":"x"}\n')
+        process.stdin.close()
+        assert process.stdout.read().decode().strip() == '{"kanban_run_token":"x"}'
+    finally:
+        process.wait(10)
+    monkeypatch.delenv("HERMES_KANBAN_SOCKET")
+    monkeypatch.delenv("HERMES_KANBAN_BOARD_ACCOUNT")
+    assert smw._worker_stdin() == (subprocess.PIPE, None, None)
+
+
+@pytest.mark.skipif(not os.path.isdir("/proc/self"), reason="needs /proc")
+def test_a_boundary_worker_is_not_readable_by_its_own_uid(tmp_path):
+    """Once protected, a same-uid process cannot read the worker's environ (or memory); the
+    /proc/<pid>/stat fields the owner's liveness checks use stay readable."""
+    import subprocess
+    import sys
+    script = ("import time, sys; from agent.kanban_run_token import protect_process_if_boundary; "
+              "protect_process_if_boundary(); print('ready', flush=True); time.sleep(30)")
+    env = {**os.environ, "HERMES_KANBAN_SOCKET": "/run/x.sock", "HERMES_KANBAN_BOARD_ACCOUNT": str(os.getuid())}
+    child = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE, env=env,
+                             cwd=str(Path(__file__).resolve().parents[2]))
+    try:
+        assert child.stdout.readline().strip() == b"ready"
+        with pytest.raises(PermissionError):
+            Path(f"/proc/{child.pid}/environ").read_bytes()
+        assert Path(f"/proc/{child.pid}/stat").read_text()
+    finally:
+        child.kill()
+        child.wait(10)

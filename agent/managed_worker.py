@@ -544,6 +544,10 @@ def main():
     if not logger.handlers:
         logger.addHandler(logging.StreamHandler(sys.stderr))
     logger.propagate = False
+    # With a kanban board server the bootstrap may carry this attempt's run token: no same-uid
+    # process may read this one's memory from here on (before hello, so before any frame arrives).
+    from agent.kanban_run_token import protect_process_if_boundary
+    protect_process_if_boundary()
     try:
         channel.send('hello', **hello())
         frame = validate_bootstrap(read_frame(sys.stdin.buffer))

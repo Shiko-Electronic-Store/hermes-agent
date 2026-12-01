@@ -390,7 +390,7 @@ def _board(board: Optional[str], *, quiet_close: bool = False):
     from hermes_cli import kanban_board_route as route
     if route.boundary() is not None:
         conn = route.connect_readonly(board)
-        token = _ROUTE_BOARD.set(kb._normalize_board_slug(board) if board else None)
+        token = _ROUTE_BOARD.set(route.board_for(board))  # the board the read above opened
         try:
             yield _RoutedKanban(kb), conn
         finally:

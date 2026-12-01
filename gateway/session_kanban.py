@@ -17,13 +17,25 @@ def _attempt_event(verb, context, token, **fields):
     run token) proves the run and the server supplies the run id, claim lock and caller pid."""
     from hermes_cli import kanban_board_route as route
     ids = {'run_id': int(context['run_id']), 'claim_lock': context['claim_lock']}
+    from hermes_cli import kanban_worker_events as events
     if route.boundary() is None:
         from hermes_cli.kanban_db_connect import connect_closing
-        from hermes_cli import kanban_worker_events as events
         with connect_closing(Path(context['db'])) as conn:
             return getattr(events, verb)(conn, context['task_id'], **ids, **fields)
-    return route.write(None, verb, context['task_id'], run_token=token, route_board=context['board'],
-                       **ids, **fields)
+    from hermes_cli.kanban_board_client import BoardPolicyError
+    try:
+        return route.write(None, verb, context['task_id'], run_token=token, route_board=context['board'],
+                           **ids, **fields)
+    except BoardPolicyError as exc:
+        if exc.remote_type != 'RunTokenError':
+            raise
+        # The token no longer proves this attempt's run (the claim moved, or no token reached this
+        # process): the same answer the in-process check gives for a claim that is not current.
+        return _STALE_ANSWERS[verb]
+
+
+_STALE_ANSWERS = {'admit_owner': 'stale', 'bind_worker': {'status': 'stale', 'claimed': None},
+                  'record_worker_result': False, 'record_worker_lost': False}
 
 
 def build_kanban_policy(connection, params, config):
@@ -328,10 +340,19 @@ def _record_worker_result(context, code, last_output):
     _TURNS_DONE.set()
     import os
     from agent import kanban_run_token
+    from hermes_cli import kanban_board_route as route
     # Closing a run clears its claim/PID and replaces metadata; keep the result in the
     # immutable attempt event stream instead (only from the interpreter worker_bound recorded).
-    _attempt_event('record_worker_result', context, kanban_run_token.for_task(context['task_id']),
-                   pid=os.getpid(), exit_code=code, last_output=last_output)
+    try:
+        _attempt_event('record_worker_result', context, kanban_run_token.for_task(context['task_id']),
+                       pid=os.getpid(), exit_code=code, last_output=last_output)
+    except Exception:
+        if route.boundary() is None:
+            raise  # in-process, exactly as before
+        # Through the board server this runs in the turn's ``finally``: never replace the turn's
+        # own outcome with a transport error; without the event the run reads as exit 1.
+        import logging
+        logging.getLogger(__name__).exception('kanban worker_result record failed')
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False):

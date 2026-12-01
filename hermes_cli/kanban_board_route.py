@@ -165,6 +165,12 @@ class _ReadOnlyConnection(sqlite3.Connection):
     board_slug: str
 
 
+def board_for(board: Optional[str]) -> str:
+    """The board a write for ``board`` (None: the caller's current board) must target: the one whose
+    DB a read for ``board`` opens, enforcing ``HERMES_KANBAN_DB`` pin validation."""
+    return _read_target(board)[1]
+
+
 # --- reads -------------------------------------------------------------------------------------------
 
 def _connect_readonly(board: Optional[str], b: Boundary) -> sqlite3.Connection:
