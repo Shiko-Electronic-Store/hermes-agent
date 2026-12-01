@@ -1262,7 +1262,7 @@ def test_a_forced_archive_of_a_card_under_review_keeps_its_children_gated(conn, 
         kb.recompute_ready(conn)
 
     assert _status(conn, child) == "todo"
-    assert kb.unsatisfied_parents(conn, child) == [(tid, "archived")]
+    assert kb.unsatisfied_parents(conn, child) == [(tid, "archived without review (unlink needs an operator)")]
     assert tuple(conn.execute("SELECT block_kind, block_recurrences FROM tasks WHERE id = ?",
                               (child,)).fetchone()) == tuple(counters), "the block counters are untouched"
     with pytest.raises(kb.ReviewApprovalError):
@@ -1311,3 +1311,56 @@ def test_a_review_card_waiting_on_an_unreviewed_archive_keeps_its_review_phase(c
     assert _status(conn, child) == "todo" and kb.in_review_phase(conn, child)
     assert kb.unlink_tasks(conn, parent, child, force=True) is True
     assert _status(conn, child) == "review"
+
+
+
+def test_only_the_newest_archive_decides_and_gc_keeps_it(conn):
+    """Restored from the archive, reviewed and archived again: a finished parent. And the
+    event GC never drops the marker that keeps an unreviewed archive's children gated."""
+    tid = _parked_review_card(conn)
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    assert kb.archive_task(conn, tid, force=True) is True
+    conn.execute("UPDATE task_events SET created_at = 0 WHERE task_id = ?", (tid,))
+    conn.commit()
+    kb.gc_events(conn, older_than_seconds=1)
+    kb.recompute_ready(conn)
+    assert _status(conn, child) == "todo", "gc released the children of an unreviewed archive"
+
+    conn.execute("UPDATE tasks SET status = 'review' WHERE id = ?", (tid,))  # restored (dashboard)
+    conn.commit()
+    assert kb.complete_task(conn, tid, result="approved", force=True) is True
+    conn.execute("UPDATE tasks SET status = 'done' WHERE id = ?", (tid,))
+    conn.commit()
+    assert kb.archive_task(conn, tid) is True  # archived again, after its review
+    kb.recompute_ready(conn)
+    assert _status(conn, child) == "ready"
+    assert not kb.in_review_phase(conn, tid)
+
+
+def test_purging_an_unreviewed_archive_needs_an_operator(conn, capsys, monkeypatch):
+    tid = _parked_review_card(conn)
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    assert kb.archive_task(conn, tid, force=True) is True
+
+    with pytest.raises(kb.ReviewApprovalError):
+        kb.delete_archived_task(conn, tid)
+    monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+    assert kc._cmd_archive(argparse.Namespace(task_ids=[], purge_ids=[tid])) != 0
+    assert "agent session" in capsys.readouterr().err
+    assert _status(conn, tid) == "archived" and kb.unsatisfied_parents(conn, child)
+
+    monkeypatch.delenv("HERMES_SESSION_ID")
+    assert kc._cmd_archive(argparse.Namespace(task_ids=[], purge_ids=[tid])) == 0
+
+
+def test_the_open_parents_diagnostic_names_an_unreviewed_archive(conn):
+    from hermes_cli import kanban_diagnostics as kd
+    tid = _parked_review_card(conn)
+    child = kb.create_task(conn, title="downstream", assignee="dev")
+    assert kb.claim_task(conn, child, claimer=kb._claimer_id()) is not None
+    kb.link_tasks(conn, tid, child, expected_child_run_id=kb._current_run_id(conn, child))
+    assert kb.archive_task(conn, tid, force=True) is True
+    graph = kb.task_graph_context(conn, child)
+    assert graph["parents"][0].get("unreviewed_archive") is True
+    diags = kd.compute_task_diagnostics(kb.get_task(conn, child), [], [], graph=graph)
+    assert "running_with_open_parents" in [d.kind for d in diags]

@@ -1299,8 +1299,18 @@ def _cmd_archive(args: argparse.Namespace) -> int:
         return _err("at least one task_id is required")
     with kbc.connect_closing() as conn:
         if purge_ids:
-            return _bulk_apply(purge_ids, lambda tid: kb.delete_archived_task(conn, tid), lambda tid: f"Deleted {tid}",
-                               lambda tid: f"cannot delete {tid} (must already be archived)")
+            refused: dict[str, str] = {}
+
+            def purge(tid):
+                # Purging drops the card's edges: the children of an unreviewed archive go free.
+                refusal = _review_phase_refusal(conn, "archive --rm", tid)
+                if refusal:
+                    refused[tid] = refusal
+                    return False
+                return kb.delete_archived_task(conn, tid, force=True)
+
+            return _bulk_apply(purge_ids, purge, lambda tid: f"Deleted {tid}",
+                               lambda tid: refused.get(tid, f"cannot delete {tid} (must already be archived)"))
         refused: dict[str, str] = {}
 
         def op(tid):

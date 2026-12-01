@@ -570,7 +570,7 @@ def _rule_running_with_open_parents(task, events, runs, now, cfg) -> list[Diagno
     open_parents = [
         parent for parent in (graph.get("parents") or [])
         if isinstance(parent, dict) and parent.get("id")
-        and parent.get("status") not in ("done", "archived")
+        and (parent.get("status") not in ("done", "archived") or parent.get("unreviewed_archive"))
     ]
     if not open_parents:
         return []

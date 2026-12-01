@@ -1661,9 +1661,10 @@ def task_graph_contexts(conn: sqlite3.Connection, task_ids: Iterable[str]) -> di
             f"FROM task_links l JOIN tasks t ON t.id = l.{other} "
             f"WHERE l.{own} IN ({placeholders}) ORDER BY l.{own}, t.id", tuple(ordered_ids),
         ).fetchall():
-            contexts[row["owner_id"]][bucket].append(
-                {"id": row["id"], "title": row["title"], "status": row["status"]}
-            )
+            entry = {"id": row["id"], "title": row["title"], "status": row["status"]}
+            if bucket == "parents" and row["status"] == "archived" and _archived_unreviewed(conn, row["id"]):
+                entry["unreviewed_archive"] = True
+            contexts[row["owner_id"]][bucket].append(entry)
     return contexts
 
 
@@ -2125,18 +2126,21 @@ def recompute_ready(conn: sqlite3.Connection, failure_limit: int | None = None) 
 # A parent releases its children when ``done``, or ``archived`` -- unless it was archived
 # while its review was pending (``archived`` event marked ``unreviewed``): its output was never
 # approved, so the children wait until an operator drops the edge.
+# Only the NEWEST ``archived`` event counts: a card restored from the archive, reviewed and
+# archived again is finished. ``gc_events`` never prunes ``archived`` events.
 _PARENT_FINISHED_SQL = (
-    "(p.status = 'done' OR (p.status = 'archived' AND NOT EXISTS ("
-    "SELECT 1 FROM task_events ae WHERE ae.task_id = p.id AND ae.kind = 'archived' "
-    "AND json_extract(ae.payload, '$.unreviewed') = 1)))"
+    "(p.status = 'done' OR (p.status = 'archived' AND COALESCE(("
+    "SELECT json_extract(ae.payload, '$.unreviewed') FROM task_events ae "
+    "WHERE ae.task_id = p.id AND ae.kind = 'archived' ORDER BY ae.id DESC LIMIT 1), 0) != 1))"
 )
 
 
 def _archived_unreviewed(conn: sqlite3.Connection, task_id: str) -> bool:
-    return conn.execute(
-        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'archived' "
-        "AND json_extract(payload, '$.unreviewed') = 1 LIMIT 1", (task_id,),
-    ).fetchone() is not None
+    row = conn.execute(
+        "SELECT json_extract(payload, '$.unreviewed') AS unreviewed FROM task_events "
+        "WHERE task_id = ? AND kind = 'archived' ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    return bool(row is not None and row["unreviewed"] == 1)
 
 
 def _parent_finished(conn: sqlite3.Connection, parent_id: str, status: Optional[str]) -> bool:
@@ -2165,7 +2169,10 @@ def unsatisfied_parents(conn: sqlite3.Connection, task_id: str) -> list[tuple[st
         "WHERE l.child_id = ? AND NOT " + _PARENT_FINISHED_SQL + " "
         "ORDER BY p.id", (task_id,),
     ).fetchall()
-    return [(row["id"], row["status"]) for row in rows]
+    # An archived parent here was archived before its review gave a verdict: say so, the
+    # generic "complete the parents first (done or archived)" hint cannot apply to it.
+    return [(row["id"], "archived without review (unlink needs an operator)" if row["status"] == "archived"
+             else row["status"]) for row in rows]
 
 
 def _claim_and_open_run(
@@ -4118,12 +4125,17 @@ def _delete_task_relations(conn: sqlite3.Connection, task_id: str) -> None:
         conn.execute(f"DELETE FROM {table} WHERE task_id = ?", (task_id,))
 
 
-def delete_archived_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def delete_archived_task(conn: sqlite3.Connection, task_id: str, *, force: bool = False) -> bool:
     """Hard-delete an ARCHIVED task (+ related rows); anything else must be
-    archived first so data loss takes two deliberate actions."""
+    archived first so data loss takes two deliberate actions. An archive made
+    before its review that still gates children (its edges go with it) needs
+    ``force=True``, else :class:`ReviewApprovalError`, like ``unlink_tasks``."""
     with write_txn(conn):
         if _task_status(conn, task_id) != "archived":
             return False
+        if not force and _archived_unreviewed(conn, task_id) and conn.execute(
+                "SELECT 1 FROM task_links WHERE parent_id = ? LIMIT 1", (task_id,)).fetchone():
+            raise ReviewApprovalError(task_id)
         _delete_task_relations(conn, task_id)
         cur = conn.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
         return cur.rowcount == 1
@@ -4327,7 +4339,9 @@ def gc_events(conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3
     cutoff = int(time.time()) - _retention_seconds(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM task_events WHERE created_at < ? AND kind != 'decomposed' AND task_id IN "
+            # ``archived`` events stay: the newest one says whether the card was archived
+            # before its review (``unreviewed``), which still gates its children.
+            "DELETE FROM task_events WHERE created_at < ? AND kind NOT IN ('decomposed', 'archived') AND task_id IN "
             "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))", (cutoff,),
         )
     return int(cur.rowcount or 0)
