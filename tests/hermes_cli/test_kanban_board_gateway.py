@@ -8,12 +8,14 @@ from __future__ import annotations
 import asyncio
 import errno
 import json
+import multiprocessing
 import os
 import shutil
 import socket
 import sqlite3
 import tempfile
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -471,7 +473,7 @@ def test_wrapped_sqlite_permission_failure_probes_all_ledger_files(
     seen = []
 
     def probe(path, flags):
-        assert flags == os.O_RDONLY
+        assert flags == os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         seen.append(path)
         if path == Path(f"{db}{denied_suffix}"):
             raise PermissionError(denied_errno, "permission denied")
@@ -550,7 +552,7 @@ def test_non_permission_probe_failures_stay_ambiguous(monkeypatch, tmp_path, pro
     seen = []
 
     def probe(path, flags):
-        assert flags == os.O_RDONLY
+        assert flags == os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         seen.append(path)
         raise OSError(probe_errno, "probe failed")
 
@@ -560,6 +562,54 @@ def test_non_permission_probe_failures_stay_ambiguous(monkeypatch, tmp_path, pro
         patch.setattr(os, "open", probe)
         assert rec._admission_row({"db": str(db), "session_id": "s", "request_id": "r"}) is None
     assert seen == [db, Path(f"{db}-wal"), Path(f"{db}-shm")]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="named pipes require POSIX")
+@pytest.mark.parametrize("fifo_suffix", ["", "-wal", "-shm"])
+def test_fifo_ledger_paths_stay_ambiguous_without_blocking(tmp_path, monkeypatch, fifo_suffix):
+    import persistence_assembly
+    from hermes_cli import kanban_owner_recovery as rec
+    from persistence.core.errors import StoreUnavailable
+
+    db = tmp_path / "state.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE probe (id INTEGER)")
+    if not fifo_suffix:
+        db.unlink()
+    os.mkfifo(Path(f"{db}{fifo_suffix}"))  # Deliberately no writer.
+    receipt = {"db": str(db), "session_id": "s", "request_id": "r"}
+
+    def unavailable(_path):
+        try:
+            raise sqlite3.OperationalError("unable to open database file")
+        except sqlite3.OperationalError as exc:
+            raise StoreUnavailable("unable to open database file") from exc
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", unavailable)
+    context = multiprocessing.get_context("fork")
+    result_reader, result_writer = context.Pipe(duplex=False)
+
+    def probe():
+        started = time.monotonic()
+        row = rec._admission_row(receipt)
+        result_writer.send((row, time.monotonic() - started))
+
+    worker = context.Process(target=probe)
+    worker.start()
+    result_writer.close()
+    try:
+        worker.join(timeout=2)
+        assert not worker.is_alive(), "ledger probe blocked on a FIFO with no writer"
+        assert worker.exitcode == 0
+        assert result_reader.poll(), "ledger probe returned no result"
+        row, elapsed = result_reader.recv()
+        assert row is None, "special files must not be classified as LEDGER_UNREADABLE"
+        assert elapsed < 2
+    finally:
+        if worker.is_alive():
+            worker.terminate()
+        worker.join()
+        result_reader.close()
 
 
 def test_ledger_probes_close_every_successfully_opened_file(tmp_path, monkeypatch):

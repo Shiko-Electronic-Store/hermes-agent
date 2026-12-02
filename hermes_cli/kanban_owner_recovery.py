@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import time
 import psutil
 
@@ -52,14 +53,19 @@ def _is_ledger_permission_error(db_path: Path, exc: BaseException) -> bool:
     if sqlite_failure:
         # SQLite often reports only "unable to open database file", including when an
         # ancestor denies traversal. Probe without creating the DB or its sidecars.
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0)
         for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
             try:
-                fd = os.open(path, os.O_RDONLY)
+                fd = os.open(path, flags)
+                try:
+                    st = os.fstat(fd)
+                    if not stat.S_ISREG(st.st_mode):
+                        return False
+                finally:
+                    os.close(fd)
             except OSError as probe:
                 if isinstance(probe, PermissionError) or probe.errno in (errno.EACCES, errno.EPERM):
                     return True
-            else:
-                os.close(fd)
     return False
 
 
