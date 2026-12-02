@@ -85,7 +85,7 @@ def board_server(conn, monkeypatch):
                                           agent_uids=frozenset({AGENT_UID}))
             monkeypatch.setattr(bs, "peer_uid", lambda sock: AGENT_UID)
         else:
-            config = bs.BoardServerConfig(operator_uids=frozenset({me}), agent_uids=frozenset({AGENT_UID}))
+            config = bs.BoardServerConfig(operator_uids=frozenset({me}), agent_uids=frozenset({AGENT_UID}), allow_root=(me == 0))
         ready, box = threading.Event(), []
         thread = threading.Thread(target=bs.serve, args=(config, path),
                                   kwargs={"ready": ready, "server_box": box}, daemon=True)
