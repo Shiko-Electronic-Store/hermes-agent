@@ -57,6 +57,8 @@ def conn(tmp_path, monkeypatch):
     (home / "config.yaml").write_text("{}\n", encoding="utf-8")
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    from hermes_cli.plugins import get_plugin_manager
+    get_plugin_manager()._discovered = True  # no on-disk plugins in the test home; skip discovery
     for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_SESSION_ID", "HERMES_KANBAN_SOCKET",
                 "HERMES_KANBAN_BOARD_ACCOUNT", "HERMES_DELEGATED_CHILD_CONTEXT", *bs.REFUSED_ENV_PINS):
         monkeypatch.delenv(var, raising=False)
