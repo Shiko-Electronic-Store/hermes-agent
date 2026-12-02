@@ -1205,7 +1205,8 @@ def _posix_acl_agent_writable(path_or_fd: str | Path | int, st: os.stat_result,
     return False
 
 
-def check_not_agent_writable(path: Path | str, config: BoardServerConfig) -> None:
+def check_not_agent_writable(path: Path | str, config: BoardServerConfig, *,
+                             _gids: Optional[set[int]] = None) -> None:
     """Refuse a board location an agent account could replace or redirect.
 
     The path is walked as given (the server keeps using it unresolved), component by component with
@@ -1213,7 +1214,7 @@ def check_not_agent_writable(path: Path | str, config: BoardServerConfig) -> Non
     agent can write. Every directory above the location may be agent- or world-writable only with the
     sticky bit, and only when the next component exists and is not the agent's; the location itself (or,
     when it does not exist yet, the directory that will hold it) must not be writable by an agent at all."""
-    agent_gids = _agent_gids(config.agent_uids)
+    agent_gids = _agent_gids(config.agent_uids) if _gids is None else _gids
 
     def agent_writable(node: Path, st: os.stat_result) -> bool:
         acl = _posix_acl_access(node)
@@ -1282,8 +1283,9 @@ def check_board_locations(config: BoardServerConfig) -> None:
     """The kanban root and this server's own home (its config and hooks) must be beyond any agent."""
     from hermes_cli import kanban_db as kb
     from hermes_constants import get_hermes_home
-    check_not_agent_writable(kb.kanban_home(), config)
-    check_not_agent_writable(Path(get_hermes_home()), config)
+    gids = _agent_gids(config.agent_uids)
+    check_not_agent_writable(kb.kanban_home(), config, _gids=gids)
+    check_not_agent_writable(Path(get_hermes_home()), config, _gids=gids)
     kanban_dir = kb.kanban_home() / "kanban"
     home = kanban_dir / ".worker-client-home"
     lock = kanban_dir / ".dispatcher.lock"
@@ -1301,7 +1303,7 @@ def check_board_locations(config: BoardServerConfig) -> None:
                 raise ConfigError(f"{node}: dispatcher lock must be a single-link regular file")
         elif not stat.S_ISDIR(st.st_mode):
             raise ConfigError(f"{node}: dispatcher control path must be a directory")
-        check_not_agent_writable(node, config)
+        check_not_agent_writable(node, config, _gids=gids)
 
 
 def _check_environment() -> None:
@@ -1448,7 +1450,7 @@ def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threa
         if ready is not None:
             ready.set()
         try:
-            srv.serve_forever()
+            srv.serve_forever(poll_interval=0.05)
         finally:
             if dispatcher is not None:
                 dispatcher.shutdown()
