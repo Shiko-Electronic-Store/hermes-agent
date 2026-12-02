@@ -3,10 +3,12 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
 import pytest
+from ruamel.yaml import YAML
 
 ROOT = Path(__file__).resolve().parents[2]
 _spec = importlib.util.spec_from_file_location("forgejo_changed_tests", ROOT / ".forgejo/scripts/changed_tests.py")
@@ -38,6 +40,70 @@ def test_changed_test_file_runs_itself_and_a_helper_runs_its_directory(tmp_path)
     root = _tree(tmp_path, "tests/a/test_x.py", "tests/a/_helper.py", "tests/a/test_y.py")
     assert _pick(root, "tests/a/test_x.py") == sorted([*CORE, "tests/a/test_x.py"])
     assert _pick(root, "tests/a/_helper.py") == sorted([*CORE, "tests/a"])
+
+
+@pytest.mark.parametrize("helper", ["_helper.py", "conftest.py", "fixtures/helper.py", "fixtures/case.json"])
+def test_gateway_helpers_select_the_directory_and_deduplicate_test_files(tmp_path, helper):
+    helper = f"tests/gateway/{helper}"
+    root = _tree(tmp_path, helper, "tests/gateway/test_foo.py", "tests/gateway/sub/test_bar.py")
+    assert _pick(root, helper, "tests/gateway/test_foo.py", "tests/gateway/sub/test_bar.py") == sorted(
+        [*CORE, "tests/gateway"])
+
+
+@pytest.fixture
+def run_selected_tests(tmp_path):
+    bash = shutil.which("bash")
+    if bash is None:
+        pytest.skip("bash is unavailable")
+    probe = subprocess.run([bash, "-c", "type mapfile >/dev/null 2>&1 || exit 77"],
+                           capture_output=True, text=True, timeout=10)
+    if probe.returncode == 77:
+        pytest.skip("bash lacks mapfile (requires Bash 4+)")
+    probe.check_returncode()
+    workflow = YAML(typ="safe").load((ROOT / ".forgejo/workflows/python-tests.yml").read_text(encoding="utf-8"))
+    step = next(step for step in workflow["jobs"]["python-tests"]["steps"]
+                if step.get("name") == "Run the selected tests")
+    stub = tmp_path / "scripts/run_tests.sh"
+    stub.parent.mkdir()
+    stub.write_text('#!/usr/bin/env bash\nprintf "%s\\n" "$*" >> invocations.txt\n'
+                    'case "$1" in -j) exit "$GATEWAY_RC" ;; *) exit "$OTHER_RC" ;; esac\n',
+                    encoding="utf-8", newline="\n")
+    stub.chmod(0o755)
+
+    def run(targets, other_rc=0, gateway_rc=0):
+        (tmp_path / "targets.txt").write_text("".join(f"{target}\n" for target in targets),
+                                             encoding="utf-8", newline="\n")
+        result = subprocess.run([bash, "-c", step["run"]], cwd=tmp_path, capture_output=True, text=True,
+                                timeout=10, env={**os.environ, **step["env"], "RUNNER_TEMP": ".",
+                                                 "OTHER_RC": str(other_rc), "GATEWAY_RC": str(gateway_rc)})
+        calls = tmp_path / "invocations.txt"
+        return result, [line.split() for line in calls.read_text().splitlines()] if calls.exists() else []
+
+    return run
+
+
+@pytest.mark.parametrize("other,gateway", [
+    ([], []),
+    ([], ["tests/gateway"]),
+    ([], ["tests/gateway/test_foo.py"]),
+    ([], ["tests/gateway/sub/test_bar.py"]),
+    (["tests/unit/test_a.py"], []),
+    (["tests/gateway_extra/test_b.py"], []),
+    (["tests/gateway_extra"], []),
+    (["tests/unit/test_a.py", "tests/gateway_extra/test_b.py", "tests/gateway_extra"],
+     ["tests/gateway", "tests/gateway/test_foo.py", "tests/gateway/sub/test_bar.py"]),
+])
+def test_workflow_routes_only_gateway_targets_to_the_limited_pass(run_selected_tests, other, gateway):
+    result, calls = run_selected_tests([*gateway, *other])
+    assert result.returncode == 0, result.stderr
+    assert calls == ([other] if other else []) + ([["-j", "8", *gateway]] if gateway else [])
+
+
+@pytest.mark.parametrize("other_rc,gateway_rc", [(0, 0), (7, 0), (0, 9), (7, 9)])
+def test_workflow_runs_both_passes_and_preserves_failures(run_selected_tests, other_rc, gateway_rc):
+    result, calls = run_selected_tests(["tests/gateway", "tests/unit/test_a.py"], other_rc, gateway_rc)
+    assert calls == [["tests/unit/test_a.py"], ["-j", "8", "tests/gateway"]]
+    assert result.returncode == (gateway_rc or other_rc), result.stderr
 
 
 def test_acceptance_suite_follows_the_modules_it_exercises(tmp_path):
