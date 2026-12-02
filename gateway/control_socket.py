@@ -225,6 +225,8 @@ class GatewayControlServer:
         self._pointer_file: Optional[Path] = None
         self._fallback_root: Optional[Path] = None  # mkdtemp root created for a squatted fallback
         self._file_identities = {}
+        self._board_server: Any = None  # the kanban board account's listener (boundary mode)
+        self._board_path: Optional[Path] = None
         self._handlers: dict[str, Callable[..., dict[str, Any]]] = {
             "identify": build_identify_payload, "status": build_status_payload, **(verb_handlers or {})}
 
@@ -268,7 +270,73 @@ class GatewayControlServer:
             info = path.lstat()
             self._file_identities[path] = (info.st_dev, info.st_ino)
         logger.info("Gateway control socket listening at %s", bind_path)
+        await self._start_board_listener()
         return True
+
+    async def _start_board_listener(self) -> None:
+        """Boundary mode: a second socket, ``<home>/gateway.board.sock`` (group read/write for the configured
+        ``gateway_socket_group``), on which only the configured kanban board account is answered, and only
+        ``identify`` and a ``kanban-dispatch`` ticket. The main socket stays private to this account."""
+        if not _board_peer_uids():
+            return
+        from hermes_cli.kanban_board_gateway import BOARD_SOCKET_NAME, board_socket_group
+        group = board_socket_group()
+        if not group:
+            logger.warning("kanban board server configured but no gateway_socket_group: the board account "
+                           "cannot reach this gateway")
+            return
+        import grp
+        try:
+            gid = grp.getgrnam(group).gr_gid
+        except KeyError:
+            logger.warning("kanban board socket group %s does not exist; no board listener", group)
+            return
+        path = self._home / BOARD_SOCKET_NAME
+        if len(str(path)) > _MAX_UNIX_PATH:
+            logger.warning("kanban board socket path %s is too long; no board listener", path)
+            return
+        if path.is_symlink():
+            raise PermissionError("board socket cannot be a symlink")
+        if path.exists():
+            if path.lstat().st_uid != os.getuid():  # windows-footgun: ok — POSIX listener
+                raise PermissionError("board socket belongs to another user")
+            path.unlink()
+        old_umask = os.umask(0o177)
+        try:
+            self._board_server = await asyncio.start_unix_server(self._handle_board_connection, path=str(path))
+        finally:
+            os.umask(old_umask)
+        os.chown(path, -1, gid)
+        os.chmod(path, 0o660)
+        self._board_path = path
+        info = path.lstat()
+        self._file_identities[path] = (info.st_dev, info.st_ino)
+        logger.info("Kanban board socket listening at %s (group %s)", path, group)
+
+    async def _handle_board_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        """The board listener answers only the configured board account; any other peer gets nothing."""
+        try:
+            from hermes_cli.gateway_runtime_discovery import socket_peer_uid
+            uid = socket_peer_uid(writer.get_extra_info("socket"))
+            if uid is None or uid not in _board_peer_uids():
+                return
+            raw = await asyncio.wait_for(reader.readline(), timeout=_DEFAULT_CLIENT_TIMEOUT)
+            if not raw or len(raw) > _MAX_REQUEST_BYTES:
+                return
+            dispatcher = self._request_dispatch
+            if dispatcher is None:
+                return
+            response = await dispatcher.dispatch(self.handle_request_line, raw.rstrip(b"\n"),
+                                                 f"{_BOARD_SUBJECT_PREFIX}{uid}")
+            writer.write(response)
+            await asyncio.wait_for(writer.drain(), timeout=_DEFAULT_CLIENT_TIMEOUT)
+        except (TimeoutError, ConnectionError, OSError):
+            pass
+        except Exception:
+            logger.debug("Kanban board socket connection handler error", exc_info=True)
+        finally:
+            with contextlib.suppress(Exception):
+                writer.close()
 
     async def _bind_posix(self, bind_path: Path, pointer_file: Optional[Path]) -> Path:
         """Bind the listener at ``bind_path`` (moved to a squat-proof root when its shared-temp
@@ -298,8 +366,6 @@ class GatewayControlServer:
             os.umask(old_umask)
         with contextlib.suppress(OSError):
             os.chmod(bind_path, 0o600)
-        if pointer_file is None:
-            _open_to_board_group(bind_path)
         return bind_path
 
     async def _start_windows(self) -> bool:
@@ -315,6 +381,11 @@ class GatewayControlServer:
             self._server.close()
             with contextlib.suppress(Exception):
                 await self._server.wait_closed()
+        if self._board_server is not None:
+            self._board_server.close()
+            with contextlib.suppress(Exception):
+                await self._board_server.wait_closed()
+            self._board_server = None
         if self._pipe_server is not None:
             with contextlib.suppress(Exception):
                 await asyncio.to_thread(self._pipe_server.close)
@@ -326,7 +397,7 @@ class GatewayControlServer:
 
     def cleanup_files(self) -> None:
         """Best-effort removal of socket + pointer files (atexit-safe)."""
-        for path in filter(None, (self._bind_path, self._pointer_file)):
+        for path in filter(None, (self._bind_path, self._pointer_file, self._board_path)):
             with contextlib.suppress(OSError):
                 info = path.lstat()
                 if self._file_identities.get(path) == (info.st_dev, info.st_ino):
@@ -346,6 +417,8 @@ class GatewayControlServer:
             if not isinstance(request, dict):
                 raise ValueError("request must be a JSON object")
             request_id, verb = request.get("id"), request.get("verb")
+            if _board_subject(peer_subject) and verb not in _BOARD_VERBS:
+                raise PermissionError("the kanban board account may only identify and request a dispatch ticket")
             handler = self._handlers.get(verb) if isinstance(verb, str) else None
             if isinstance(verb, str) and verb in self.private_handlers:
                 # Private verbs are the gateway account's own; a kanban board peer never reaches them.
@@ -397,7 +470,8 @@ class GatewayControlServer:
         if _board_subject(peer_subject):
             # The kanban board account (boundary mode) may only mint the dispatch grant, for itself.
             if (not isinstance(params, dict) or params.get("purpose") != KANBAN_DISPATCH_PURPOSE
-                    or "subject" in params or params.get("scope", "profile") != "profile"):
+                    or "subject" in params or params.get("scope", "profile") != "profile"
+                    or params.get("restart_wait") != "refuse"):
                 raise PermissionError("the kanban board account may only request a kanban-dispatch ticket")
         if (not isinstance(params, dict) or not {"profile_id", "instance_id", "purpose"} <= set(params)
                 or set(params) - {"profile_id", "instance_id", "purpose", "scope", "subject", "restart_wait"}
@@ -435,11 +509,7 @@ class GatewayControlServer:
                     or info.st_uid != os.getuid() or home_mode_unsafe(info, home)):  # windows-footgun: ok — POSIX-only helper
                 return None
             uid = socket_peer_uid(writer.get_extra_info("socket"))
-            if uid == os.getuid():  # windows-footgun: ok — POSIX-only helper
-                return f"uid:{uid}"
-            if uid is not None and uid in _board_peer_uids():
-                return f"{_BOARD_SUBJECT_PREFIX}{uid}"
-            return None
+            return f"uid:{uid}" if uid == os.getuid() else None  # windows-footgun: ok — POSIX-only helper
         except OSError:
             return None
 
@@ -619,6 +689,8 @@ def reload_gateway_plugins(home: Path, *, profile_home: Optional[Path] = None,
 
 KANBAN_DISPATCH_PURPOSE = "kanban-dispatch"
 _BOARD_SUBJECT_PREFIX = "kanban-board:"
+# All a board subject may ask of the control socket.
+_BOARD_VERBS = frozenset({"identify", "session-ticket"})
 
 
 def _board_subject(peer_subject: Optional[str]) -> bool:
@@ -634,22 +706,3 @@ def _board_peer_uids() -> frozenset[int]:
     except Exception:
         return frozenset()
     return frozenset() if boundary is None else frozenset({boundary.server_uid})
-
-
-def _open_to_board_group(bind_path: Path) -> None:
-    """With a board server and a configured socket group, the board account (a member) can connect:
-    group read/write on the socket. Peers are still authenticated by uid on every request."""
-    if not _board_peer_uids():
-        return
-    from hermes_cli.kanban_board_gateway import board_socket_group
-    group = board_socket_group()
-    if not group:
-        logger.warning("kanban board server configured but no gateway_socket_group: the board account "
-                       "cannot reach this gateway's control socket")
-        return
-    try:
-        import grp
-        os.chown(bind_path, -1, grp.getgrnam(group).gr_gid)
-        os.chmod(bind_path, 0o660)
-    except (KeyError, OSError) as exc:
-        logger.warning("could not open the control socket to group %s: %s", group, exc)

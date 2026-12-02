@@ -563,7 +563,8 @@ class GatewayRuntimeAPI:
         # Decided here, at admission, not at the mint: a restart wait that opened after the client's
         # discovery still refuses the machine poller that asked to stay out of it (a Kanban worker),
         # which would otherwise hold the turn the wait is waiting on.
-        admitted_in_wait = restart_wait_open(self.runner) and not grant.get('refuse_restart_wait')
+        admitted_in_wait = (restart_wait_open(self.runner) and not grant.get('refuse_restart_wait')
+                            and purpose != 'kanban-dispatch')
         # A restart's after-turn wait still owns its turns: an interactive client attaches to answer
         # a parked approval/clarify (#139041); stop() closes this window.
         def refused() -> bool:

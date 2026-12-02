@@ -93,10 +93,7 @@ def _private_node(path: Path, *, kind: str, home: bool = False) -> os.stat_resul
     if home and home_mode_unsafe(node, path):
         raise DiscoveryError("unsafe_control_permissions", f"{path} has mode {mode:04o}, writable by another user",
                              f"chmod go-w {shlex.quote(str(path))}")
-    # A socket opened to the configured kanban board socket group (boundary mode) keeps its group bits:
-    # the gateway authenticates every peer by uid, and others still get nothing.
-    allowed = 0o060 if kind == "socket" and node.st_gid == _board_socket_gid() else 0
-    if not home and mode & 0o077 & ~allowed:
+    if not home and mode & 0o077:
         raise _open_mode(path, mode, 0o700 if kind == "directory" else 0o600)
     return node
 
@@ -245,16 +242,3 @@ def missing_owner_state(home: Path) -> Literal["starting", "absent", "inaccessib
         return "absent"
     except (OSError, RuntimeError, DiscoveryError):
         return "inaccessible"
-
-
-def _board_socket_gid() -> int | None:
-    """The gid of the configured kanban board socket group (boundary mode), else None."""
-    try:
-        from hermes_cli.kanban_board_gateway import board_socket_group
-        group = board_socket_group()
-        if not group:
-            return None
-        import grp
-        return grp.getgrnam(group).gr_gid
-    except Exception:
-        return None

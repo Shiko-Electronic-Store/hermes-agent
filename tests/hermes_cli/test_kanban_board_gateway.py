@@ -53,6 +53,7 @@ def test_a_board_peer_never_reaches_the_gateways_private_verbs(tmp_path):
 
 
 @pytest.mark.parametrize("params, needle", [
+    ({"purpose": "kanban-dispatch"}, "kanban-dispatch"),  # without refusing the restart wait
     ({"purpose": "interactive"}, "kanban-dispatch"),
     ({"purpose": "worker-adoption"}, "kanban-dispatch"),
     ({"purpose": "kanban-dispatch", "subject": "auth:v1:[\"local\",\"x\",\"owner\"]"}, "kanban-dispatch"),
@@ -76,18 +77,6 @@ def test_the_dispatch_ticket_carries_the_board_peer_as_its_subject(tmp_path):
     grant = server.ticket_store.redeem(answer["result"]["ticket"], profile_id=None, purpose="kanban-dispatch")
     assert grant["subject"] == board and grant["refuse_restart_wait"] is True
     assert grant["capabilities"] == frozenset({"session:create", "session:read", "session:submit"})
-
-
-def test_the_board_uid_is_a_distinct_peer_only_when_configured(tmp_path, monkeypatch):
-    from gateway import control_socket as cs
-    server, _home = _control_server(tmp_path)
-    writer = SimpleNamespace(get_extra_info=lambda name: object())
-    monkeypatch.setattr("hermes_cli.gateway_runtime_discovery.socket_peer_uid", lambda sock: BOARD_UID)
-
-    monkeypatch.setattr(cs, "_board_peer_uids", lambda: frozenset())
-    assert server._posix_peer_subject(writer) is None
-    monkeypatch.setattr(cs, "_board_peer_uids", lambda: frozenset({BOARD_UID}))
-    assert server._posix_peer_subject(writer) == f"kanban-board:{BOARD_UID}"
 
 
 def test_the_board_peer_list_fails_closed_on_a_half_config(monkeypatch):
@@ -180,7 +169,7 @@ def test_the_client_finds_only_the_owners_private_socket(owner_home):
     me = os.getuid()
     with pytest.raises(FileNotFoundError):
         door.owner_socket(owner_home, frozenset({me}))
-    sock_path = owner_home / "gateway.sock"
+    sock_path = owner_home / door.BOARD_SOCKET_NAME
     listener = _listen(sock_path, [], [])
     try:
         sock_path.chmod(0o660)
@@ -196,7 +185,7 @@ def test_the_client_finds_only_the_owners_private_socket(owner_home):
 
 
 def test_the_client_uses_the_multiplexer_roots_socket_for_a_served_profile(owner_home):
-    root_sock = owner_home.parent.parent / "gateway.sock"
+    root_sock = owner_home.parent.parent / door.BOARD_SOCKET_NAME
     listener = _listen(root_sock, [], [])
     try:
         root_sock.chmod(0o600)
@@ -206,7 +195,7 @@ def test_the_client_uses_the_multiplexer_roots_socket_for_a_served_profile(owner
 
 
 def test_the_client_sends_nothing_to_a_listener_of_another_account(owner_home):
-    sock_path = owner_home / "gateway.sock"
+    sock_path = owner_home / door.BOARD_SOCKET_NAME
     seen: list = []
     listener = _listen(sock_path, [{"ok": True}], seen)
     try:
@@ -220,7 +209,7 @@ def test_the_client_sends_nothing_to_a_listener_of_another_account(owner_home):
 
 
 def test_the_client_asks_for_a_dispatch_ticket_with_the_restart_wait_refused(owner_home):
-    sock_path = owner_home / "gateway.sock"
+    sock_path = owner_home / door.BOARD_SOCKET_NAME
     seen: list = []
     endpoint = SimpleNamespace(profile_id=str(owner_home), instance_id="instance-1")
     answer = {"ok": True, "protocol": 1, "id": 1,
@@ -259,3 +248,106 @@ def test_the_board_server_hands_the_owner_uids_down(monkeypatch, tmp_path):
     task = SimpleNamespace(id="t1", assignee="default", current_run_id=1, claim_lock="L")
     env = kbdisp.worker_client_env(task, "default", tmp_path / "k.db", 9)
     assert env["HERMES_KANBAN_OWNER_UIDS"] == "42001,42002"
+
+
+
+@pytest.mark.parametrize("verb", ["status", "pause-for-update", "relay-link", "serve-profile",
+                                  "purge-profile-identity", "reload-plugins", "resolve-profile",
+                                  "webapp-status"])
+def test_a_board_peer_gets_nothing_but_identify_and_its_ticket(tmp_path, verb):
+    server, _home = _control_server(tmp_path)
+    for name in ("pause-for-update", "relay-link", "serve-profile", "purge-profile-identity", "reload-plugins"):
+        server._handlers[name] = lambda params=None, name=name: {"ran": name}
+    answer = _request(server, verb, f"kanban-board:{BOARD_UID}")
+    assert answer["ok"] is False and "ran" not in json.dumps(answer)
+    assert _request(server, "identify", f"kanban-board:{BOARD_UID}")["ok"] is True
+
+
+def test_the_board_listener_is_separate_and_the_main_socket_stays_private(monkeypatch):
+    """Boundary mode: the gateway keeps gateway.sock at 0600 and opens gateway.board.sock (0660, the
+    configured group) on which only the board account is answered."""
+    import grp
+    from gateway import control_socket as cs
+    folder = Path(tempfile.mkdtemp(prefix="kbl-", dir="/var/tmp"))
+    home = folder / "home"
+    home.mkdir(mode=0o700)
+    me, group = os.getuid(), grp.getgrgid(os.getgid()).gr_name
+    monkeypatch.setattr(cs, "_board_peer_uids", lambda: frozenset({me}))
+    monkeypatch.setenv("HERMES_KANBAN_GATEWAY_SOCKET_GROUP", group)
+    server = cs.GatewayControlServer(home)
+    server._handlers["pause-for-update"] = lambda params=None: {"ran": True}
+
+    async def scenario():
+        assert await server.start()
+        try:
+            main, board = home / "gateway.sock", home / door.BOARD_SOCKET_NAME
+            assert oct(main.stat().st_mode & 0o777) == "0o600"
+            assert oct(board.stat().st_mode & 0o777) == "0o660" and board.stat().st_gid == os.getgid()
+
+            def ask(path, verb):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as peer:
+                    peer.settimeout(10)
+                    peer.connect(str(path))
+                    peer.sendall(json.dumps({"protocol": 1, "id": 1, "verb": verb, "params": {}}).encode() + b"\n")
+                    return json.loads(peer.makefile("rb").readline())
+            assert (await asyncio.to_thread(ask, board, "identify"))["ok"] is True
+            assert (await asyncio.to_thread(ask, board, "pause-for-update"))["ok"] is False
+            assert (await asyncio.to_thread(ask, main, "pause-for-update"))["ok"] is True  # the owner's own socket
+        finally:
+            await server.stop()
+        assert not (home / door.BOARD_SOCKET_NAME).exists()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_without_a_board_server_there_is_no_board_listener(monkeypatch):
+    from gateway import control_socket as cs
+    folder = Path(tempfile.mkdtemp(prefix="kbl-", dir="/var/tmp"))
+    home = folder / "home"
+    home.mkdir(mode=0o700)
+    monkeypatch.setattr(cs, "_board_peer_uids", lambda: frozenset())
+    server = cs.GatewayControlServer(home)
+
+    async def scenario():
+        assert await server.start()
+        try:
+            assert not (home / door.BOARD_SOCKET_NAME).exists()
+        finally:
+            await server.stop()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        shutil.rmtree(folder, ignore_errors=True)
+
+
+def test_a_dispatch_socket_is_never_admitted_into_a_restart_wait():
+    source = (Path(__file__).resolve().parents[2] / "gateway" / "run_api.py").read_text(encoding="utf-8")
+    assert "and purpose != 'kanban-dispatch')" in source
+
+
+def test_an_unsearchable_owner_home_is_a_final_inaccessible_verdict(owner_home):
+    owner_home.chmod(0o000)
+    try:
+        if os.access(owner_home, os.X_OK):
+            pytest.skip("running as root: permissions do not bind")
+        result, path = door.discover_owner(owner_home / "nested", frozenset({os.getuid()}))
+        assert path is None and result.state in {"inaccessible", "absent"}
+    finally:
+        owner_home.chmod(0o710)
+
+
+def test_a_root_multiplexer_that_does_not_serve_the_profile_reads_as_absent(owner_home, monkeypatch):
+    root_sock = owner_home.parent.parent / door.BOARD_SOCKET_NAME
+    identify = {"ok": True, "protocol": 1, "id": 1,
+                "result": {"runtime_protocol": 1, "state": "ready", "served_profiles": []}}
+    listener = _listen(root_sock, [identify], [])
+    try:
+        root_sock.chmod(0o600)
+        result, path = door.discover_owner(owner_home, frozenset({os.getuid()}))
+        assert result.state == "absent" and path is None
+    finally:
+        listener.close()

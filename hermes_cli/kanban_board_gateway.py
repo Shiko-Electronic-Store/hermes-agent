@@ -6,8 +6,9 @@ pointer files and state from the caller's home. This path is narrower and trusts
 contents nor its own environment beyond what the board server handed it:
 
 * the owner's uids come from the board server's root-owned config (``HERMES_KANBAN_OWNER_UIDS``);
-* only ``<owner home>/gateway.sock`` (or the multiplexer root's, for a served profile) is used, checked by
-  ``lstat`` (a socket, owned by an owner uid, no access for others), never a pointer file;
+* only the gateway's board listener, ``<owner home>/gateway.board.sock`` (or the multiplexer root's, for a
+  served profile), is used, checked by ``lstat`` (a socket, owned by an owner uid, no access for others),
+  never a pointer file; the gateway's own private socket stays out of reach;
 * the listener is authenticated by ``SO_PEERCRED`` before a byte is sent;
 * the ticket asked for is ``kanban-dispatch``: the gateway grants it to the configured board account only,
   and a connection redeemed with it may call ``kanban.run`` and ``prompt.receipt`` and nothing else.
@@ -24,6 +25,8 @@ from pathlib import Path
 from typing import Iterable, Optional
 
 PURPOSE = "kanban-dispatch"
+# The gateway's board listener (boundary mode), beside its private gateway.sock.
+BOARD_SOCKET_NAME = "gateway.board.sock"
 _MAX_ANSWER = 524288
 
 
@@ -39,9 +42,9 @@ def owner_uids_from_env(raw: Optional[str]) -> frozenset[int]:
 def _candidate_sockets(owner_home: Path) -> list[Path]:
     """The owner's own socket, then (a profile served by the default multiplexer) the root's."""
     home = Path(owner_home)
-    candidates = [home / "gateway.sock"]
+    candidates = [home / BOARD_SOCKET_NAME]
     if home.parent.name == "profiles":
-        candidates.append(home.parent.parent / "gateway.sock")
+        candidates.append(home.parent.parent / BOARD_SOCKET_NAME)
     return candidates
 
 
@@ -62,6 +65,10 @@ def owner_socket(owner_home: Path, owner_uids: frozenset[int]) -> Path:
             node = path.lstat()
         except FileNotFoundError:
             continue
+        except OSError as exc:  # an owner home this account cannot search: a setup problem, not a restart
+            raise DiscoveryError("unsafe_control_path",
+                                 f"cannot reach {path} ({exc.strerror}): give the board account search access "
+                                 f"to the owner's home (HERMES_HOME_MODE=0710 with the board group)") from None
         _check_dir(path.parent, owner_uids)
         if (not stat.S_ISSOCK(node.st_mode) or node.st_uid not in owner_uids
                 or stat.S_IMODE(node.st_mode) & 0o007):
@@ -116,7 +123,12 @@ def discover_owner(owner_home: Path, owner_uids: frozenset[int], *, timeout: flo
         return GatewayDiscovery("inaccessible", reason_code=exc.reason, detail=exc.bounded_detail(500)), None
     except (OSError, ValueError, TypeError):
         return GatewayDiscovery("inaccessible", reason_code="invalid_control_peer"), None
-    return _endpoint(payload, Path(owner_home), path.parent), path
+    result = _endpoint(payload, Path(owner_home), path.parent)
+    if (result.state == "inaccessible" and result.reason_code == "profile_mismatch"
+            and path.parent != Path(owner_home)):
+        # The multiplexer root does not serve this profile: its own gateway is not up (yet).
+        return GatewayDiscovery("absent", reason_code="no_owner"), None
+    return result, path
 
 
 def mint_ticket(path: Path, owner_uids: frozenset[int], endpoint, *, timeout: float = 5.0) -> str:
@@ -152,6 +164,8 @@ async def connect_owner(owner_home: Path, owner_uids: Iterable[int], *, max_size
         ticket = await asyncio.to_thread(mint_ticket, path, uids, result.endpoint)
     except DiscoveryError as exc:
         raise GatewayUnavailableError(f"Gateway inaccessible: {exc.reason}", "inaccessible", exc.reason) from exc
+    except (FileNotFoundError, ConnectionRefusedError) as exc:
+        raise GatewayUnavailableError("Gateway absent: no_owner", "absent", "no_owner") from exc
     url, protocols = gateway_ws_target(result.endpoint, ticket)
     try:
         async with connect(url, subprotocols=protocols, open_timeout=10, max_size=max_size, proxy=None) as ws:
