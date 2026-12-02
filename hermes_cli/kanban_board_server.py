@@ -37,12 +37,14 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import contextlib
 import dataclasses
 import hashlib
 import hmac
 import inspect
 import json
 import logging
+import math
 import os
 import secrets
 import socket
@@ -133,6 +135,7 @@ class Verb:
     task_params: tuple[str, ...] = ("task_id",)
     # Where the derived run id goes (RUN_BOUND / TOKEN_REQUIRED).
     run_param: Optional[str] = None
+    peer_pid_param: Optional[str] = None
     # Param that names the card whose run the token must match (defaults to the first task param).
     token_task_param: Optional[str] = None
     # Agent may pass only these (on top of the task params), when set.
@@ -172,10 +175,10 @@ _VERBS = (
          run_param="expected_child_run_id", token_task_param="child_id"),
     # Claim-holder bookkeeping: only the run's own worker (its token) may do these.
     Verb("heartbeat_claim", _kb("heartbeat_claim"), TOKEN_REQUIRED, run_param="claimer"),
-    Verb("adopt_worker_pid", _kbd("adopt_worker_pid"), TOKEN_REQUIRED, run_param="run_id"),
+    Verb("adopt_worker_pid", _kbd("adopt_worker_pid"), TOKEN_REQUIRED, run_param="run_id",
+         peer_pid_param="pid"),
     Verb("record_task_failure", _kbd("_record_task_failure"), TOKEN_REQUIRED, run_param="expected_run_id",
-         agent_allowed_params=frozenset({"error", "outcome", "release_claim", "end_run",
-                                         "event_payload_extra"})),
+         agent_allowed_params=frozenset({"error", "outcome", "event_payload_extra"})),
     # No kernel fence ends these at a pending review; the agent is refused while it is pending.
     Verb("unlink_tasks", _kb("unlink_tasks"), NOT_IN_REVIEW, task_params=("parent_id", "child_id")),
     Verb("reclaim_task", _kb("reclaim_task"), NOT_IN_REVIEW),
@@ -226,6 +229,8 @@ class BoardServerConfig:
         overlap = self.operator_uids & self.agent_uids
         if overlap:
             raise ConfigError(f"uids {sorted(overlap)} are listed as both operator and agent")
+        if 0 in self.operator_uids and not self.allow_root:
+            raise ConfigError("uid 0 requires allow_root=true")
         if 0 in self.agent_uids:
             raise ConfigError("uid 0 cannot be an agent uid")
         if not self.operator_uids and not self.allow_root:
@@ -235,15 +240,17 @@ class BoardServerConfig:
             if isinstance(value, bool) or not isinstance(value, int) or value < 1:
                 raise ConfigError(f"{name} must be a positive integer, not {value!r}")
         if isinstance(self.io_timeout_s, bool) or not isinstance(self.io_timeout_s, (int, float)) \
-                or self.io_timeout_s <= 0:
-            raise ConfigError(f"io_timeout_s must be a positive number, not {self.io_timeout_s!r}")
+                or not 0 < self.io_timeout_s <= 86400 * 365 or not math.isfinite(self.io_timeout_s):
+            raise ConfigError(f"io_timeout_s must be finite, positive and at most one year, not {self.io_timeout_s!r}")
         if self.socket_group is not None and not isinstance(self.socket_group, str):
             raise ConfigError("socket_group must be a group name")
 
     def principal_for(self, uid: Optional[int]) -> Optional[str]:
         if uid is None:
             return None
-        if uid in self.operator_uids or (uid == 0 and self.allow_root):
+        if uid == 0:
+            return OPERATOR if self.allow_root else None
+        if uid in self.operator_uids:
             return OPERATOR
         if uid in self.agent_uids:
             return AGENT
@@ -275,22 +282,62 @@ def _uid_list(raw: Any, key: str) -> frozenset[int]:
     return frozenset(out)
 
 
-def _check_config_file_is_trusted(path: Path) -> None:
-    """The config names who may use force: it must be writable only by root or this server's account."""
-    st = path.stat()
-    if os.name != "posix":
-        return
-    if st.st_uid not in (0, _own_uid()):
-        raise ConfigError(f"{path} is owned by uid {st.st_uid}; it must be owned by root or this account")
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise ConfigError(f"{path} is group- or world-writable")
+def _trusted_directory(path: Path, *, strict_leaf: bool = False) -> int:
+    """Walk from / using no-follow directory descriptors, pinning every ancestor.
+
+    Only root-owned sticky ancestors (e.g. /tmp) may be writable by others;
+    the socket's immediate parent must always be private to trusted accounts.
+    """
+    path = Path(os.path.abspath(path))
+    fd = os.open(path.anchor, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        for index, part in enumerate(path.parts[1:]):
+            leaf = index == len(path.parts) - 2
+            link_st = os.stat(part, dir_fd=fd, follow_symlinks=False)
+            if stat.S_ISLNK(link_st.st_mode) and not leaf and link_st.st_uid == 0:
+                # /var and /tmp are system symlinks on macOS. Validate the
+                # resolved target's entire chain as well as the link's owner.
+                target = Path(path.anchor).joinpath(*path.parts[1:index + 2]).resolve()
+                next_fd = _trusted_directory(target)
+            else:
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0),
+                                  dir_fd=fd)
+            os.close(fd)
+            fd = next_fd
+            st = os.fstat(fd)
+            if st.st_uid not in (0, _own_uid()):
+                raise ConfigError(f"{path}: untrusted directory ownership")
+            sticky_root = st.st_uid == 0 and bool(st.st_mode & stat.S_ISVTX)
+            if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) and (
+                    not sticky_root or (strict_leaf and leaf)):
+                raise ConfigError(f"{path}: directory is group- or world-writable")
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
 
 
 def load_config(path: Path) -> BoardServerConfig:
     path = Path(path)
     try:
-        _check_config_file_is_trusted(path)
-        text = path.read_text(encoding="utf-8-sig")
+        if os.name == "posix":
+            parent_fd = _trusted_directory(path.parent)
+            try:
+                fd = os.open(path.name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
+            finally:
+                os.close(parent_fd)
+            with os.fdopen(fd, "r", encoding="utf-8-sig") as config_file:
+                st = os.fstat(config_file.fileno())
+                if not stat.S_ISREG(st.st_mode):
+                    raise ConfigError(f"{path}: config must be a regular file")
+                if st.st_uid not in (0, _own_uid()):
+                    raise ConfigError(f"{path}: untrusted config ownership")
+                if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
+                    raise ConfigError(f"{path}: config is group- or world-writable")
+                text = config_file.read()
+        else:
+            text = path.read_text(encoding="utf-8-sig")
     except OSError as exc:
         raise ConfigError(f"cannot read {path}: {exc}") from None
     try:
@@ -321,6 +368,15 @@ def load_config(path: Path) -> BoardServerConfig:
 
 def ensure_tables(conn) -> None:
     for sql in _TABLES_SQL:
+        conn.execute(sql)
+    for sql in (
+        "CREATE TRIGGER IF NOT EXISTS board_tokens_run_deleted AFTER DELETE ON task_runs BEGIN "
+        "DELETE FROM board_run_tokens WHERE run_id = OLD.id; END",
+        "CREATE TRIGGER IF NOT EXISTS board_tokens_run_ended AFTER UPDATE OF ended_at ON task_runs "
+        "WHEN NEW.ended_at IS NOT NULL BEGIN DELETE FROM board_run_tokens WHERE run_id = NEW.id; END",
+        "CREATE TRIGGER IF NOT EXISTS board_actors_event_deleted AFTER DELETE ON task_events BEGIN "
+        "DELETE FROM board_event_actors WHERE event_id = OLD.id; END",
+    ):
         conn.execute(sql)
 
 
@@ -411,9 +467,14 @@ def send_frame(sock: socket.socket, obj: Any) -> None:
     sock.sendall(struct.pack(">I", len(data)) + data)
 
 
-def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
+def _recv_exact(sock: socket.socket, n: int, *, deadline: Optional[float] = None) -> Optional[bytes]:
     buf = bytearray()
     while len(buf) < n:
+        if deadline is not None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise socket.timeout("frame deadline exceeded")
+            sock.settimeout(remaining)
         chunk = sock.recv(min(n - len(buf), 1 << 20))
         if not chunk:
             return None
@@ -421,14 +482,16 @@ def _recv_exact(sock: socket.socket, n: int) -> Optional[bytes]:
     return bytes(buf)
 
 
-def recv_frame(sock: socket.socket, limit: int = MAX_FRAME_BYTES) -> Optional[Any]:
-    head = _recv_exact(sock, 4)
+def recv_frame(sock: socket.socket, limit: int = MAX_FRAME_BYTES, *,
+               timeout_s: Optional[float] = None) -> Optional[Any]:
+    deadline = None if timeout_s is None else time.monotonic() + timeout_s
+    head = _recv_exact(sock, 4, deadline=deadline)
     if head is None:
         return None
     (size,) = struct.unpack(">I", head)
     if size > limit:
         raise BadRequest(f"frame of {size} bytes exceeds this caller's limit of {limit}")
-    body = _recv_exact(sock, size)
+    body = _recv_exact(sock, size, deadline=deadline)
     if body is None:
         raise BadRequest("connection closed mid-frame")
     try:
@@ -442,6 +505,21 @@ def peer_uid(sock: socket.socket) -> Optional[int]:
     return socket_peer_uid(sock)
 
 
+def peer_pid(sock: socket.socket) -> Optional[int]:
+    """Process identity comes only from OS credentials, never request data."""
+    try:
+        if sys.platform.startswith("linux") and hasattr(socket, "SO_PEERCRED"):
+            return struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                       struct.calcsize("3i")))[0]
+        if sys.platform == "darwin":
+            # Darwin's sys/un.h: SOL_LOCAL=0, LOCAL_PEERPID=2.
+            return struct.unpack("i", sock.getsockopt(getattr(socket, "SOL_LOCAL", 0),
+                                                       getattr(socket, "LOCAL_PEERPID", 2), 4))[0]
+    except (OSError, struct.error):
+        pass
+    return None
+
+
 # --- request handling --------------------------------------------------------------------------------
 
 class BoardServer:
@@ -450,6 +528,8 @@ class BoardServer:
     def __init__(self, config: BoardServerConfig):
         self.config = config
         self._lock = threading.Lock()
+        self._closed = False
+        self._shutdown_requested = threading.Event()
         self._keepers: dict[str, sqlite3.Connection] = {}
 
     def _keep_open(self, db_path: Path) -> None:
@@ -462,8 +542,15 @@ class BoardServer:
         keeper.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         self._keepers[key] = keeper
 
-    def close(self) -> None:
+    def begin_shutdown(self) -> None:
+        self._shutdown_requested.set()
         with self._lock:
+            self._closed = True
+
+    def close(self) -> None:
+        self._shutdown_requested.set()
+        with self._lock:
+            self._closed = True
             for key, keeper in list(self._keepers.items()):
                 try:
                     keeper.close()
@@ -471,9 +558,9 @@ class BoardServer:
                     logger.exception("board server: closing the keeper for %s failed", key)
             self._keepers.clear()
 
-    def handle(self, uid: Optional[int], request: Any) -> dict:
+    def handle(self, uid: Optional[int], request: Any, *, peer_pid: Optional[int] = None) -> dict:
         try:
-            return {"ok": True, "result": to_wire(self._handle(uid, request))}
+            return {"ok": True, "result": to_wire(self._handle(uid, request, peer_pid=peer_pid))}
         except Exception as exc:  # relayed to the caller; the server keeps serving
             if not isinstance(exc, (BoardServerError, ValueError, LookupError, TypeError, PermissionError)):
                 verb = request.get("verb") if isinstance(request, dict) else "?"
@@ -489,7 +576,7 @@ class BoardServer:
             raise BadRequest(f"no such board: {slug}")
         return slug
 
-    def _handle(self, uid: Optional[int], request: Any) -> Any:
+    def _handle(self, uid: Optional[int], request: Any, *, peer_pid: Optional[int] = None) -> Any:
         from hermes_cli import kanban_db as kb
         from hermes_cli import kanban_db_connect as kbc
         principal = self.config.principal_for(uid)
@@ -518,7 +605,21 @@ class BoardServer:
 
         fn = verb.resolve()
         with self._lock:
+            if self._closed or self._shutdown_requested.is_set():
+                raise BoardServerError("board server is shutting down")
+            # Validate path segments and JSON before even resolving board
+            # paths or opening the database. The connection is bound below.
+            bound = self._bind(fn, None, args, kwargs, "")
+            for param in verb.task_params:
+                if param in bound.arguments:
+                    try:
+                        kb._validate_task_id(bound.arguments[param])
+                    except ValueError as exc:
+                        raise BadRequest(str(exc)) from None
+            self._validate_metadata(bound.arguments.get("metadata"))
             slug = self._resolve_board(request.get("board"))
+            if "board" in bound.arguments:
+                bound.arguments["board"] = slug
             with kb.scoped_current_board(slug):
                 conn = kbc.connect(board=slug)
                 try:
@@ -526,10 +627,14 @@ class BoardServer:
                     ensure_tables(conn)
                     bound = self._bind(fn, conn, args, kwargs, slug)
                     if principal == AGENT:
-                        self._apply_agent_policy(verb, conn, bound, run_token, uid)
+                        self._apply_agent_policy(verb, conn, bound, run_token, uid, peer_pid=peer_pid)
                     elif verb.name == "store_attachment_bytes":
                         self._cap_attachment(bound)
                     _bind_actor(conn, f"{principal}:{uid}")
+                    if principal == AGENT:
+                        before, after = self._authorization_guard(verb, conn, bound, run_token)
+                        with kbc.write_txn_guard(conn, before, after):
+                            return fn(*bound.args, **bound.kwargs)
                     return fn(*bound.args, **bound.kwargs)
                 finally:
                     conn.close()
@@ -554,6 +659,75 @@ class BoardServer:
                 bound.arguments[name] = tuple(bound.arguments[name])
         return bound
 
+    @staticmethod
+    def _validate_metadata(metadata) -> None:
+        if metadata is None:
+            return
+        if not isinstance(metadata, dict):
+            raise BadRequest("metadata must be a JSON object")
+
+        def check_keys(value):
+            if isinstance(value, dict):
+                for key, item in value.items():
+                    if not isinstance(key, str) or key.startswith("_"):
+                        raise BadRequest("metadata cannot contain internal keys")
+                    check_keys(item)
+            elif isinstance(value, (list, tuple)):
+                for item in value:
+                    check_keys(item)
+        try:
+            check_keys(metadata)
+            json.dumps(metadata, allow_nan=False)
+        except (TypeError, ValueError, RecursionError) as exc:
+            raise BadRequest(f"metadata must be JSON-safe: {exc}") from None
+
+    @staticmethod
+    def _authorization_guard(verb, conn, bound, run_token):
+        """Repeat authorization after each BEGIN IMMEDIATE, before any mutation.
+
+        A successful lifecycle mutation can consume its own token. Subsequent
+        housekeeping transactions may proceed only while the exact task rows
+        still match the state left by this request's previous transaction.
+        A successor claim or review transition invalidates that continuation.
+        """
+        from hermes_cli import kanban_db as kb
+        tids = [bound.arguments[p] for p in verb.task_params if p in bound.arguments]
+        tid = bound.arguments.get(verb.token_task_param or (verb.task_params[0] if tids else ""))
+        original_run = (bound.arguments.get("expected_run_id") if verb.run_param == "claimer"
+                        else bound.arguments.get(verb.run_param)) if run_token is not None else None
+        consumed_state = None
+
+        def snapshot():
+            state = []
+            for task_id in tids:
+                row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+                event_id = conn.execute("SELECT MAX(id) FROM task_events WHERE task_id = ?",
+                                        (task_id,)).fetchone()[0]
+                state.append((tuple(row) if row is not None else None, event_id))
+            return state
+
+        def before():
+            if consumed_state is not None:
+                if snapshot() != consumed_state:
+                    raise RunTokenError(f"{verb.name}: task changed after this request ended its run")
+                return
+            if verb.agent == NOT_IN_REVIEW:
+                if any(kb.in_review_phase(conn, t) for t in tids):
+                    raise PolicyRefused(f"{verb.name}: task is in its review phase")
+            if verb.agent in (RUN_BOUND, TOKEN_REQUIRED):
+                if run_token is None:
+                    if kb.in_review_phase(conn, tid):
+                        raise RunTokenError(f"{verb.name}: task is in its review phase")
+                elif verify_run_token(conn, tid, run_token)[0] != original_run:
+                    raise RunTokenError(f"{verb.name}: token run changed")
+
+        def after():
+            nonlocal consumed_state
+            if consumed_state is not None or (original_run is not None and
+                                              _current_run(conn, tid)[0] != original_run):
+                consumed_state = snapshot()
+        return before, after
+
     def _cap_attachment(self, bound: inspect.BoundArguments) -> None:
         cap = self.config.max_attachment_bytes
         requested = bound.arguments.get("max_bytes")
@@ -564,7 +738,7 @@ class BoardServer:
             raise BadRequest("store_attachment_bytes: data must be bytes")
 
     def _apply_agent_policy(self, verb: Verb, conn, bound: inspect.BoundArguments,
-                            run_token: Optional[str], uid: int) -> None:
+                            run_token: Optional[str], uid: int, *, peer_pid: Optional[int] = None) -> None:
         from hermes_cli import kanban_db as kb
         sent = set(bound.arguments) - {"conn", "board"}
         denied = sent & AGENT_DENIED_PARAMS
@@ -598,12 +772,41 @@ class BoardServer:
                 run_id, claim_lock = verify_run_token(conn, tid, run_token)
                 if verb.run_param == "claimer":
                     bound.arguments["claimer"] = claim_lock
+                    bound.arguments["expected_run_id"] = run_id
                 elif verb.run_param == "run_id":
                     named = bound.arguments.get("run_id")
                     if isinstance(named, bool) or not isinstance(named, int) or named != run_id:
                         raise RunTokenError(f"{verb.name}: run {named!r} is not the token's run")
                 else:
                     bound.arguments[verb.run_param] = run_id
+
+        if verb.peer_pid_param is not None:
+            named = bound.arguments.get(verb.peer_pid_param)
+            if (isinstance(peer_pid, bool) or not isinstance(peer_pid, int) or peer_pid <= 0
+                    or isinstance(named, bool) or not isinstance(named, int) or named != peer_pid):
+                raise PolicyRefused(f"{verb.name}: pid must match the authenticated peer process")
+            bound.arguments[verb.peer_pid_param] = peer_pid
+        if verb.name == "record_task_failure":
+            outcome = bound.arguments.get("outcome")
+            if not isinstance(outcome, str) or outcome not in {
+                    "iteration_limit", "crashed", "failed", "timed_out", "error"}:
+                raise PolicyRefused("record_task_failure: unsupported worker failure outcome")
+            extra = bound.arguments.get("event_payload_extra")
+            if extra is not None:
+                reserved = {"retry_status", "sticky", "infrastructure", "protocol_violations",
+                            "protocol_violation_limit", "terminal_provider", "effective_limit",
+                            "limit_source", "failures", "trigger_outcome"}
+                if not isinstance(extra, dict) or any(
+                        not isinstance(k, str) or k.startswith("_") or k in reserved
+                        or not isinstance(v, (str, int, float, bool, type(None)))
+                        for k, v in extra.items()):
+                    raise PolicyRefused("record_task_failure: invalid or reserved event_payload_extra")
+                try:
+                    json.dumps(extra, allow_nan=False)
+                except (TypeError, ValueError):
+                    raise BadRequest("event_payload_extra must be JSON-safe") from None
+            bound.arguments["release_claim"] = True
+            bound.arguments["end_run"] = True
 
         if verb.name == "store_attachment_bytes":
             self._cap_attachment(bound)
@@ -621,23 +824,32 @@ class _Handler(socketserver.BaseRequestHandler):
         server = self.server
         board_server: BoardServer = server.board_server  # type: ignore[attr-defined]
         config = board_server.config
-        if not server.slots.acquire(blocking=False):  # type: ignore[attr-defined]
+        # Credentials require no peer input, so untrusted/agent connections
+        # never take the capacity reserved for the operator.
+        sock.settimeout(config.io_timeout_s)
+        try:
+            uid = peer_uid(sock)
+        except OSError:
+            return
+        principal = config.principal_for(uid)
+        if principal is None:
+            self._reply(sock, _error("PolicyRefused", f"peer uid {uid} is not an operator or agent of this board"))
+            return
+        agent_slot = principal == AGENT
+        if agent_slot and not server.agent_slots.acquire(blocking=False):
+            self._reply(sock, _error("BadRequest", "board server busy: too many connections"))
+            return
+        if not server.slots.acquire(blocking=False):
+            if agent_slot:
+                server.agent_slots.release()
             self._reply(sock, _error("BadRequest", "board server busy: too many connections"))
             return
         try:
-            sock.settimeout(config.io_timeout_s)
-            try:
-                uid = peer_uid(sock)
-            except OSError:
-                return
-            principal = config.principal_for(uid)
-            if principal is None:  # refused before anything it sends is read
-                self._reply(sock, _error("PolicyRefused", f"peer uid {uid} is not an operator or agent of this board"))
-                return
+            pid = peer_pid(sock)
             limit = config.frame_limit(principal)
-            while True:
+            while not server.shutting_down:
                 try:
-                    request = recv_frame(sock, limit)
+                    request = recv_frame(sock, limit, timeout_s=config.io_timeout_s)
                 except BadRequest as exc:
                     self._reply(sock, _error("BadRequest", str(exc)))
                     return
@@ -645,10 +857,13 @@ class _Handler(socketserver.BaseRequestHandler):
                     return
                 if request is None:
                     return
-                if not self._reply(sock, board_server.handle(uid, request)):
+                sock.settimeout(config.io_timeout_s)
+                if not self._reply(sock, board_server.handle(uid, request, peer_pid=pid)):
                     return
         finally:
-            server.slots.release()  # type: ignore[attr-defined]
+            server.slots.release()
+            if agent_slot:
+                server.agent_slots.release()
 
     @staticmethod
     def _reply(sock: socket.socket, reply: dict) -> bool:
@@ -666,6 +881,61 @@ class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
     daemon_threads = True
     allow_reuse_address = False
 
+    def __init__(self, *args, **kwargs):
+        self.lifecycle_lock = threading.Lock()
+        self.active_sockets = set()
+        self.active_threads = set()
+        self.shutting_down = False
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        with self.lifecycle_lock:
+            if self.shutting_down:
+                self.shutdown_request(request)
+                return
+            thread = threading.Thread(target=self.process_request_thread,
+                                      args=(request, client_address), daemon=True)
+            self.active_sockets.add(request)
+            self.active_threads.add(thread)
+            try:
+                thread.start()
+            except BaseException:
+                self.active_sockets.discard(request)
+                self.active_threads.discard(thread)
+                self.shutdown_request(request)
+                raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            with self.lifecycle_lock:
+                self.active_sockets.discard(request)
+                self.active_threads.discard(threading.current_thread())
+
+    def shutdown(self):
+        with self.lifecycle_lock:
+            self.shutting_down = True
+        self.board_server.begin_shutdown()
+        super().shutdown()
+
+    def drain(self, timeout_s):
+        with self.lifecycle_lock:
+            self.shutting_down = True
+            sockets = list(self.active_sockets)
+            threads = list(self.active_threads)
+        self.board_server.begin_shutdown()
+        for sock in sockets:
+            with contextlib.suppress(OSError):
+                sock.shutdown(socket.SHUT_RDWR)
+            sock.close()
+        deadline = time.monotonic() + timeout_s
+        for thread in threads:
+            thread.join(max(0, deadline - time.monotonic()))
+        # close() also takes the execution lock: even a long kernel operation
+        # that outlives the bounded join must finish before its keeper closes.
+        self.board_server.close()
+
 
 def _check_environment() -> None:
     if os.name != "posix":
@@ -675,28 +945,84 @@ def _check_environment() -> None:
         raise ConfigError(f"unset {', '.join(pinned)}: the board server resolves boards itself")
 
 
-def _prepare_socket_path(path: Path) -> None:
-    parent = path.parent
-    st = parent.stat()
-    if st.st_uid not in (0, _own_uid()):
-        raise ConfigError(f"{parent} is owned by uid {st.st_uid}, not this account or root")
-    if st.st_mode & (stat.S_IWGRP | stat.S_IWOTH):
-        raise ConfigError(f"{parent} is group- or world-writable; another account could replace the socket")
+def _prepare_socket_path(path: Path, *, dir_fd: Optional[int] = None) -> None:
+    """Validate the parent; remove a stale socket only under serve's lifetime lock."""
+    if dir_fd is None:
+        try:
+            fd = _trusted_directory(path.parent, strict_leaf=True)
+        except OSError as exc:
+            raise ConfigError(f"unsafe socket directory: {exc}") from None
+        try:
+            try:
+                existing = os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != _own_uid():
+                raise ConfigError(f"{path} exists and is not this account's socket")
+        finally:
+            os.close(fd)
+        return  # Validation alone never unlinks without serve's singleton lock.
     try:
-        existing = path.lstat()
+        existing = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
     except FileNotFoundError:
         return
     if not stat.S_ISSOCK(existing.st_mode) or existing.st_uid != _own_uid():
         raise ConfigError(f"{path} exists and is not this account's socket")
-    path.unlink()
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+        probe.settimeout(0.2)
+        try:
+            probe.connect(str(path))
+        except (ConnectionRefusedError, FileNotFoundError):
+            pass
+        except OSError as exc:
+            raise ConfigError(f"cannot establish that {path} is a stale socket: {exc}") from None
+        else:
+            raise ConfigError(f"another board server instance is already running for {path}")
+    current = os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+    if (current.st_dev, current.st_ino) != (existing.st_dev, existing.st_ino):
+        raise ConfigError("socket changed during startup")
+    os.unlink(path.name, dir_fd=dir_fd)
+
+
+def _unlink_socket_if_same(dir_fd: int, name: str, identity: tuple[int, int]) -> None:
+    try:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if stat.S_ISSOCK(st.st_mode) and (st.st_dev, st.st_ino) == identity:
+            os.unlink(name, dir_fd=dir_fd)
+    except FileNotFoundError:
+        pass
+
+
+def _set_socket_permissions(dir_fd: int, name: str, identity: tuple[int, int], gid: int) -> None:
+    """Change permissions on the bound inode without following a replacement link."""
+    if sys.platform.startswith("linux"):
+        fd = os.open(name, os.O_PATH | os.O_NOFOLLOW, dir_fd=dir_fd)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISSOCK(st.st_mode) or (st.st_dev, st.st_ino) != identity:
+                raise ConfigError("bound socket was replaced")
+            pinned = f"/proc/self/fd/{fd}"
+            if gid != -1:
+                os.chown(pinned, -1, gid)
+            os.chmod(pinned, 0o660)
+        finally:
+            os.close(fd)
+    else:
+        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISSOCK(st.st_mode) or (st.st_dev, st.st_ino) != identity:
+            raise ConfigError("bound socket was replaced")
+        if gid != -1:
+            os.chown(name, -1, gid, dir_fd=dir_fd, follow_symlinks=False)
+        os.chmod(name, 0o660, dir_fd=dir_fd, follow_symlinks=False)
 
 
 def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threading.Event] = None,
           server_box: Optional[list] = None) -> None:
-    """Bind ``socket_path`` (mode 0660, group ``socket_group`` when set) and serve until shut down."""
+    """Bind a singleton socket and drain requests before closing DB keepers."""
     _check_environment()
     if config.principal_for(_own_uid()) == AGENT:
         raise ConfigError("the board server must not run as an agent uid")
+    import fcntl
     gid = -1
     if config.socket_group:
         import grp
@@ -704,33 +1030,69 @@ def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threa
             gid = grp.getgrnam(config.socket_group).gr_gid
         except KeyError:
             raise ConfigError(f"unknown socket_group {config.socket_group!r}") from None
-    socket_path = Path(socket_path)
-    _prepare_socket_path(socket_path)
-    old_umask = os.umask(0o177)  # owner-only until the group and mode are set below
+    socket_path = Path(os.path.abspath(socket_path))
+    dir_fd = lock_fd = None
+    srv = None
+    identity = None
     try:
-        srv = _UnixServer(str(socket_path), _Handler)
-    finally:
-        os.umask(old_umask)
-    try:
-        if gid != -1:
-            os.chown(socket_path, -1, gid)
-        os.chmod(socket_path, 0o660)
-        srv.board_server = BoardServer(config)  # type: ignore[attr-defined]
-        srv.slots = threading.BoundedSemaphore(config.max_connections)  # type: ignore[attr-defined]
+        try:
+            dir_fd = _trusted_directory(socket_path.parent, strict_leaf=True)
+            lock_fd = os.open(socket_path.name + ".lock",
+                              os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0),
+                              0o600, dir_fd=dir_fd)
+            lock_st = os.fstat(lock_fd)
+            if (not stat.S_ISREG(lock_st.st_mode) or lock_st.st_uid != _own_uid()
+                    or lock_st.st_mode & (stat.S_IWGRP | stat.S_IWOTH) or lock_st.st_nlink != 1):
+                raise ConfigError("unsafe board server lock file")
+            try:
+                fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise ConfigError("another board server instance is already running for this socket") from None
+            _prepare_socket_path(socket_path, dir_fd=dir_fd)
+        except OSError as exc:
+            raise ConfigError(f"unsafe socket path: {exc}") from None
+        # Linux can bind through the pinned descriptor. On other POSIX hosts
+        # all ancestors are trusted and no-follow validated above.
+        bind_path = (f"/proc/self/fd/{dir_fd}/{socket_path.name}"
+                     if sys.platform.startswith("linux") else str(socket_path))
+        old_umask = os.umask(0o177)
+        try:
+            srv = _UnixServer(bind_path, _Handler)
+        finally:
+            os.umask(old_umask)
+        st = os.stat(socket_path.name, dir_fd=dir_fd, follow_symlinks=False)
+        if not stat.S_ISSOCK(st.st_mode) or st.st_uid != _own_uid():
+            raise ConfigError("bound socket was replaced")
+        identity = (st.st_dev, st.st_ino)
+        _set_socket_permissions(dir_fd, socket_path.name, identity, gid)
+        srv.board_server = BoardServer(config)
+        srv.slots = threading.BoundedSemaphore(config.max_connections)
+        reserved = max(1, min(4, config.max_connections // 4)) if config.max_connections >= 2 else 0
+        srv.agent_slots = threading.BoundedSemaphore(config.max_connections - reserved)
         if server_box is not None:
             server_box.append(srv)
         if ready is not None:
             ready.set()
-        try:
-            srv.serve_forever()
-        finally:
-            srv.board_server.close()  # type: ignore[attr-defined]
+        srv.serve_forever()
     finally:
-        srv.server_close()
         try:
-            socket_path.unlink()
-        except FileNotFoundError:
-            pass
+            if srv is not None:
+                try:
+                    if hasattr(srv, "board_server"):
+                        srv.drain(min(5.0, config.io_timeout_s))
+                finally:
+                    srv.server_close()
+        finally:
+            try:
+                if identity is not None:
+                    _unlink_socket_if_same(dir_fd, socket_path.name, identity)
+            finally:
+                # Keep the lock pathname: removing it would let two processes
+                # flock different inodes for the same socket.
+                if lock_fd is not None:
+                    os.close(lock_fd)
+                if dir_fd is not None:
+                    os.close(dir_fd)
 
 
 def main(argv: Optional[list[str]] = None) -> int:

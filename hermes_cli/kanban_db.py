@@ -20,6 +20,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import logging
@@ -578,8 +579,15 @@ def attachments_root(board: Optional[str] = None) -> Path:
     return _board_path("HERMES_KANBAN_ATTACHMENTS_ROOT", board, ("kanban", "attachments"), "attachments")
 
 
+def _validate_task_id(task_id: str) -> None:
+    """IDs used as directory names are single ASCII alphanumeric/-/_ segments."""
+    if not isinstance(task_id, str) or re.fullmatch(r"[A-Za-z0-9_-]+", task_id) is None:
+        raise ValueError("invalid task_id: expected a non-empty safe path segment")
+
+
 def task_attachments_dir(task_id: str, board: Optional[str] = None) -> Path:
     """Return the per-task attachment directory ``<root>/<task_id>/``."""
+    _validate_task_id(task_id)
     return attachments_root(board=board) / task_id
 
 
@@ -1745,7 +1753,9 @@ def _collision_free_path(dest_dir: Path, safe_name: str) -> Path:
     stem, dot, ext = safe_name.partition(".")
     candidate = safe_name
     n = 1
-    while (dest_dir / candidate).exists():
+    while os.path.lexists(dest_dir / candidate):
+        if (dest_dir / candidate).is_symlink():
+            raise ValueError("attachment target must not be a symlink")
         candidate = f"{stem} ({n}){dot}{ext}"
         n += 1
     return dest_dir / candidate
@@ -1760,26 +1770,154 @@ def store_attachment_bytes(
     basename, collision-free blob under :func:`task_attachments_dir`, then the
     metadata row. Raises :class:`AttachmentTooLarge` / ``ValueError``; a blob
     whose row insert fails is removed before re-raising. Returns the new id."""
+    _validate_task_id(task_id)
+    _require_task(conn, task_id)  # No paths are touched for unknown tasks.
     if max_bytes is None:
         max_bytes = KANBAN_ATTACHMENT_MAX_BYTES
     if len(data) > max_bytes:
         raise AttachmentTooLarge(f"attachment exceeds {max_bytes // (1024 * 1024)} MB limit")
     safe_name = _safe_attachment_name(filename)
-    dest_dir = task_attachments_dir(task_id, board=board)
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest_path = _collision_free_path(dest_dir, safe_name)
-    dest_path.write_bytes(data)
+    dest_dir = _prepare_attachment_dir(task_id, board=board)
+    # Anchor the create to the validated directory on POSIX, so replacing its
+    # pathname cannot redirect an already-open directory descriptor.
+    dir_fd = (os.open(dest_dir, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+              if os.name == "posix" else None)
+    dest_path = None
+    created = None
     try:
+        while True:
+            candidate = _collision_free_path(dest_dir, safe_name)
+            if candidate.is_symlink():
+                raise ValueError("attachment target must not be a symlink")
+            if candidate.resolve().parent != dest_dir.resolve():
+                raise ValueError("attachment target escapes attachment directory")
+            try:
+                fd = os.open(candidate.name if dir_fd is not None else candidate,
+                             os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                             0o640, **({"dir_fd": dir_fd} if dir_fd is not None else {}))
+            except FileExistsError:
+                continue
+            dest_path = candidate
+            st = os.fstat(fd)
+            created = (st.st_dev, st.st_ino)
+            with os.fdopen(fd, "wb") as blob:
+                if os.name == "posix":
+                    os.fchmod(blob.fileno(), 0o640)
+                blob.write(data)
+            break
+        current_dir = dest_dir.lstat()
+        if (stat.S_ISLNK(current_dir.st_mode) or
+                (dir_fd is not None and (current_dir.st_dev, current_dir.st_ino) !=
+                 (os.fstat(dir_fd).st_dev, os.fstat(dir_fd).st_ino))):
+            raise ValueError("attachment directory changed during storage")
         return add_attachment(
-            conn, task_id, filename=dest_path.name, stored_path=str(dest_path.resolve()),
+            conn, task_id, filename=dest_path.name, stored_path=str(dest_path),
             content_type=content_type, size=len(data), uploaded_by=uploaded_by,
         )
-    except Exception:
-        # Don't leave an orphan blob if the metadata insert fails (most
-        # commonly: the task id doesn't exist).
-        with contextlib.suppress(OSError):
-            dest_path.unlink(missing_ok=True)
+    except BaseException:
+        if dest_path is not None:
+            with contextlib.suppress(OSError):
+                st = (os.stat(dest_path.name, dir_fd=dir_fd, follow_symlinks=False)
+                      if dir_fd is not None else dest_path.lstat())
+                if (st.st_dev, st.st_ino) == created:
+                    os.unlink(dest_path.name if dir_fd is not None else dest_path,
+                              **({"dir_fd": dir_fd} if dir_fd is not None else {}))
         raise
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+
+
+def _open_dir_nofollow(path: Path) -> int:
+    """Open an absolute, resolved POSIX directory without following any symlink."""
+    traverse_flags = (getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY)) |
+                     os.O_DIRECTORY | os.O_NOFOLLOW)
+    fd = os.open("/", traverse_flags)
+    try:
+        for part in path.parts[1:]:
+            child_fd = os.open(part, traverse_flags, dir_fd=fd)
+            os.close(fd)
+            fd = child_fd
+        return fd
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _prepare_attachment_dir(task_id: str, *, board: Optional[str] = None) -> Path:
+    _validate_task_id(task_id)
+    root = attachments_root(board=board)
+    dest = root / task_id
+    if root.is_symlink() or dest.is_symlink():
+        raise ValueError("attachment directory must be inside the attachment root and not a symlink")
+    resolved_root = root.resolve()
+    if dest.resolve().parent != resolved_root:
+        raise ValueError("attachment directory must be inside the attachment root")
+
+    # Create from the first missing parent down, without chmod-ing existing
+    # ancestors. Pin each POSIX step so a symlink swap cannot redirect mkdir
+    # or fchmod, and override even a restrictive umask on every new directory.
+    missing = []
+    ancestor = root
+    while not ancestor.exists():
+        if ancestor.is_symlink():
+            raise ValueError("attachment directory ancestor must not be a symlink")
+        missing.append(ancestor)
+        ancestor = ancestor.parent
+    if ancestor.is_symlink():
+        raise ValueError("attachment directory ancestor must not be a symlink")
+    # Reject symlinks within the managed hierarchy, while allowing system
+    # aliases above it (e.g. /var -> /private/var on macOS) to resolve once.
+    home = kanban_home().absolute()
+    for directory in [root, *root.parents]:
+        if directory.absolute().is_relative_to(home) and directory.is_symlink():
+            raise ValueError("attachment directory ancestor must not be a symlink")
+    resolved_ancestor = ancestor.resolve()
+    if resolved_ancestor != ancestor.resolve() or root.resolve() != resolved_root:
+        raise ValueError("attachment directory ancestor changed during preparation")
+    if os.name == "posix":
+        traverse_flags = (getattr(os, "O_PATH", getattr(os, "O_SEARCH", os.O_RDONLY)) |
+                         os.O_DIRECTORY | os.O_NOFOLLOW)
+        chmod_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    dir_fd = _open_dir_nofollow(resolved_ancestor) if os.name == "posix" else None
+    try:
+        if dir_fd is not None:
+            opened = os.fstat(dir_fd)
+            current = ancestor.lstat()
+            if (not stat.S_ISDIR(current.st_mode) or
+                    (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino) or
+                    ancestor.resolve() != resolved_ancestor or root.resolve() != resolved_root):
+                raise ValueError("attachment directory ancestor changed during preparation")
+        for directory in [*reversed(missing), dest]:
+            if directory.is_symlink():
+                raise ValueError("attachment directory must not be a symlink")
+            created = False
+            try:
+                os.mkdir(directory.name if dir_fd is not None else directory, 0o750,
+                         **({"dir_fd": dir_fd} if dir_fd is not None else {}))
+                created = True
+            except FileExistsError:
+                pass
+            if dir_fd is not None:
+                child_fd = os.open(directory.name, chmod_flags if created else traverse_flags,
+                                   dir_fd=dir_fd)
+                os.close(dir_fd)
+                dir_fd = child_fd
+                opened = os.fstat(dir_fd)
+                current = directory.lstat()
+                if (not stat.S_ISDIR(current.st_mode) or
+                        (opened.st_dev, opened.st_ino) != (current.st_dev, current.st_ino)):
+                    raise ValueError("attachment directory changed during preparation")
+                if created:
+                    os.fchmod(dir_fd, 0o750)
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    if (root.is_symlink() or dest.is_symlink() or root.resolve() != resolved_root or
+            dest.resolve().parent != resolved_root):
+        raise ValueError("unsafe attachment directory")
+    return resolved_root / task_id
+
 
 
 def add_attachment(
@@ -2354,7 +2492,7 @@ def goal_run_status(
 
 def heartbeat_claim(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
-    claimer: Optional[str] = None,
+    claimer: Optional[str] = None, expected_run_id: Optional[int] = None,
 ) -> bool:
     """Extend a running claim; True if we still own it."""
     expires = int(time.time()) + _resolve_claim_ttl_seconds(ttl_seconds)
@@ -2362,7 +2500,9 @@ def heartbeat_claim(
     with write_txn(conn):
         cur = conn.execute(
             "UPDATE tasks SET claim_expires = ? "
-            "WHERE id = ? AND status = 'running' AND claim_lock = ?", (expires, task_id, lock),
+            "WHERE id = ? AND status = 'running' AND claim_lock = ?"
+            + (" AND current_run_id = ?" if expected_run_id is not None else ""),
+            (expires, task_id, lock, *((expected_run_id,) if expected_run_id is not None else ())),
         )
         if cur.rowcount != 1:
             return False
@@ -2913,65 +3053,71 @@ def complete_task(
     acceptance = prepare_acceptance(conn, task_id, expected_run_id, metadata)
     if acceptance is False:
         return False
-    with write_txn(conn):
-        # Hard invariant even for human review approval: a parent may have
-        # reopened while this task waited.
-        if not _parents_satisfied(conn, task_id):
-            return False
-        # Authoritative re-check under the write lock (a reviewer may have
-        # claimed, or the card been handed off, since the pre-check): refuse to
-        # close a LIVE worker's run, or to approve a pending review, without
-        # proof of ownership (expected_run_id) or an explicit human override
-        # (force=True). A caller naming a run goes on to the run-id CAS below.
-        if unowned:
-            trow = _refuse_unowned_completion(conn, task_id)
-        else:
-            trow = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
-        prior_status = trow["status"] if trow else None
-        if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
-            return False
-        sql = """
-                UPDATE tasks
-                   SET status       = 'done',
-                       result       = ?,
-                       completed_at = ?,
-                       claim_lock   = NULL,
-                       claim_expires= NULL,
-                       worker_pid   = NULL,
-                       block_kind   = NULL,
-                       block_recurrences = 0
-                 WHERE id = ?
-                   AND status IN ('running', 'ready', 'blocked', 'review')
-                """
-        params: tuple = (result, now, task_id)
-        if expected_run_id is not None:
-            sql += " AND current_run_id = ?"
-            params = (*params, int(expected_run_id))
-        if conn.execute(sql, params).rowcount != 1:
-            return False
-        if isinstance(metadata, dict):
-            _stage_completion_artifacts(conn, task_id, metadata, now)
-        run_id = _end_run(
-            conn, task_id, outcome="completed", status="done", summary=handoff_summary,
-            metadata=metadata,
-        )
-        # Never-claimed task: synthesize a run so the handoff fields survive.
-        if run_id is None and (summary or metadata or result or prior_status == "review"):
-            synth_summary, synth_metadata = handoff_summary, metadata
-            if prior_status == "review" and not synth_summary and not synth_metadata:
-                synth_summary = _REVIEW_APPROVED_NOTE
-                synth_metadata = {"source_status": "review", "approval": "manual"}
-            run_id = _synthesize_ended_run(
-                conn, task_id, outcome="completed", summary=synth_summary, metadata=synth_metadata,
+    staged_copies: list[_StagedCopy] = []
+    try:
+        with write_txn(conn):
+            # Hard invariant even for human review approval: a parent may have
+            # reopened while this task waited.
+            if not _parents_satisfied(conn, task_id):
+                return False
+            # Authoritative re-check under the write lock (a reviewer may have
+            # claimed, or the card been handed off, since the pre-check): refuse to
+            # close a LIVE worker's run, or to approve a pending review, without
+            # proof of ownership (expected_run_id) or an explicit human override
+            # (force=True). A caller naming a run goes on to the run-id CAS below.
+            if unowned:
+                trow = _refuse_unowned_completion(conn, task_id)
+            else:
+                trow = conn.execute("SELECT status FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            prior_status = trow["status"] if trow else None
+            if acceptance is not None and not record_acceptance(conn, task_id, acceptance):
+                return False
+            sql = """
+                    UPDATE tasks
+                       SET status       = 'done',
+                           result       = ?,
+                           completed_at = ?,
+                           claim_lock   = NULL,
+                           claim_expires= NULL,
+                           worker_pid   = NULL,
+                           block_kind   = NULL,
+                           block_recurrences = 0
+                     WHERE id = ?
+                       AND status IN ('running', 'ready', 'blocked', 'review')
+                    """
+            params: tuple = (result, now, task_id)
+            if expected_run_id is not None:
+                sql += " AND current_run_id = ?"
+                params = (*params, int(expected_run_id))
+            if conn.execute(sql, params).rowcount != 1:
+                return False
+            if isinstance(metadata, dict):
+                staged_copies = _stage_completion_artifacts(conn, task_id, metadata, now)
+            run_id = _end_run(
+                conn, task_id, outcome="completed", status="done", summary=handoff_summary,
+                metadata=metadata,
             )
-        event_summary = handoff_summary
-        if prior_status == "review" and not event_summary:
-            event_summary = _REVIEW_APPROVED_NOTE
-        _append_event(
-            conn, task_id, "completed",
-            _completed_event_payload(result, event_summary, verified_cards, metadata),
-            run_id=run_id,
-        )
+            # Never-claimed task: synthesize a run so the handoff fields survive.
+            if run_id is None and (summary or metadata or result or prior_status == "review"):
+                synth_summary, synth_metadata = handoff_summary, metadata
+                if prior_status == "review" and not synth_summary and not synth_metadata:
+                    synth_summary = _REVIEW_APPROVED_NOTE
+                    synth_metadata = {"source_status": "review", "approval": "manual"}
+                run_id = _synthesize_ended_run(
+                    conn, task_id, outcome="completed", summary=synth_summary, metadata=synth_metadata,
+                )
+            event_summary = handoff_summary
+            if prior_status == "review" and not event_summary:
+                event_summary = _REVIEW_APPROVED_NOTE
+            _append_event(
+                conn, task_id, "completed",
+                _completed_event_payload(result, event_summary, verified_cards, metadata),
+                run_id=run_id,
+            )
+    except BaseException:
+        if staged_copies:
+            _discard_staged_copies(staged_copies, staged_copies[0].parent)
+        raise
     _flag_phantom_prose_refs(conn, task_id, run_id, summary, result, verified_cards)
     # Success wipes the breaker counter (history stays on the event log).
     _clear_failure_counter(conn, task_id)
@@ -3047,20 +3193,36 @@ def _gate_empty_completion(
     raise EmptyCompletionError(task_id)
 
 
+@dataclass(frozen=True)
+class _StagedCopy:
+    path: Path
+    device: int
+    inode: int
+
+    @property
+    def parent(self) -> Path:
+        return self.path.parent
+
+
 def _stage_completion_artifacts(
     conn: sqlite3.Connection, task_id: str, metadata: dict, now: int, *,
     uploaded_by: str = "kanban_complete",
-) -> list[Path]:
+) -> list[_StagedCopy]:
     """Copy scratch artifacts to the attachments dir and record each as an
     attachment row; returns the copies so the caller can discard them if its
     transaction rolls back."""
-    _persist_scratch_completion_artifacts(conn, task_id, metadata)
-    staged = [Path(stored_path) for stored_path in metadata.pop("_staged_artifacts", [])]
-    for path in staged:
-        _insert_completion_attachment(
-            conn, task_id, filename=path.name, stored_path=str(path),
-            size=path.stat().st_size, created_at=now, uploaded_by=uploaded_by,
-        )
+    staged = _persist_scratch_completion_artifacts(conn, task_id, metadata)
+    try:
+        for copied in staged:
+            path = copied.path
+            _insert_completion_attachment(
+                conn, task_id, filename=path.name, stored_path=str(path),
+                size=path.stat().st_size, created_at=now, uploaded_by=uploaded_by,
+            )
+    except BaseException:
+        if staged:
+            _discard_staged_copies(staged, staged[0].parent)
+        raise
     return staged
 
 
@@ -3156,106 +3318,211 @@ def _merge_completion_prose_artifacts(
 
 def _persist_scratch_completion_artifacts(
     conn: sqlite3.Connection, task_id: str, metadata: dict,
-) -> None:
+) -> list[_StagedCopy]:
     """Copy scratch-workspace completion artifacts before cleanup removes them."""
     raw_artifacts = metadata.get("artifacts")
     if not isinstance(raw_artifacts, (list, tuple)):
-        return
+        return []
 
     workspace = _scratch_workspace(conn, task_id)
     if workspace is None:
-        return
+        return []
     is_managed, board = _managed_scratch_path_info(workspace)
     if not is_managed:
-        return
+        return []
 
     try:
         workspace_root = workspace.resolve()
     except OSError:
-        return
+        return []
 
     attachment_dir = task_attachments_dir(task_id, board=board)
     persisted: list[str] = []
     used_destinations: set[Path] = set()
+    copies: list[_StagedCopy] = []
     changed = False
 
     def _discard_copies() -> None:
-        _discard_staged_copies(used_destinations, attachment_dir)
+        _discard_staged_copies(copies, attachment_dir)
 
-    for item in raw_artifacts:
-        artifact = str(item).strip() if isinstance(item, str) else ""
-        if not artifact:
-            continue
-        src = Path(artifact).expanduser()
-        try:
-            resolved_src = src.resolve()
-        except OSError:
-            persisted.append(artifact)
-            continue
+    try:
+        for item in raw_artifacts:
+            artifact = str(item).strip() if isinstance(item, str) else ""
+            if not artifact:
+                continue
+            src = Path(artifact).expanduser()
+            try:
+                resolved_src = src.resolve()
+            except OSError:
+                persisted.append(artifact)
+                continue
 
-        if not resolved_src.is_relative_to(workspace_root):
-            persisted.append(artifact)
-            continue
+            # Classify by the declared path too: a scratch symlink pointing
+            # outside must be rejected, not treated as an external artifact.
+            try:
+                rel_path = src.absolute().relative_to(workspace.absolute())
+            except ValueError:
+                rel_path = None
+            if rel_path is None and not resolved_src.is_relative_to(workspace_root):
+                persisted.append(artifact)
+                continue
+            if rel_path is None:
+                rel_path = src.absolute().relative_to(workspace_root)
 
-        problem = None
-        if not src.is_file():
-            problem = f"declared scratch artifact is unavailable or not a regular file: {artifact}"
-        elif resolved_src.stat().st_size > KANBAN_ATTACHMENT_MAX_BYTES:
-            problem = (
-                f"declared scratch artifact exceeds the "
-                f"{KANBAN_ATTACHMENT_MAX_BYTES}-byte limit: {artifact}"
-            )
-        if problem:
-            _discard_copies()
-            raise ArtifactPreservationError(problem)
-
-        dest: Optional[Path] = None
-        try:
-            attachment_dir.mkdir(parents=True, exist_ok=True)
-            dest = _unique_attachment_path(attachment_dir, resolved_src.name, used_destinations)
-            _copy_capped(resolved_src, dest, artifact)
-        except Exception as exc:
-            if dest is not None:
-                with contextlib.suppress(OSError):
-                    dest.unlink(missing_ok=True)
-            _discard_copies()
-            if isinstance(exc, ArtifactPreservationError):
-                raise
-            raise ArtifactPreservationError(
-                f"could not preserve declared scratch artifact {artifact}: {exc}"
-            ) from exc
-        used_destinations.add(dest)
-        persisted.append(str(dest.resolve()))
-        changed = True
+            dest: Optional[Path] = None
+            try:
+                attachment_dir = _prepare_attachment_dir(task_id, board=board)
+                dest = _unique_attachment_path(attachment_dir, src.name, used_destinations)
+                copies.append(_copy_capped(workspace_root / rel_path, dest, artifact,
+                                           workspace_root=workspace_root))
+            except Exception as exc:
+                if isinstance(exc, ArtifactPreservationError):
+                    raise
+                raise ArtifactPreservationError(
+                    f"could not preserve declared scratch artifact {artifact}: {exc}"
+                ) from exc
+            used_destinations.add(dest)
+            persisted.append(str(dest.resolve()))
+            changed = True
+    except BaseException:
+        _discard_copies()
+        raise
 
     if changed:
         metadata["artifacts"] = persisted
-        metadata["_staged_artifacts"] = [
-            path for path in persisted if path.startswith(str(attachment_dir.resolve()))
-        ]
+    return copies
 
 
-def _discard_staged_copies(copies: Iterable[Path], attachment_dir: Path) -> None:
-    """Remove staged attachment copies whose DB rows never committed; a leaked
-    copy would make the retry stage ``name_1.ext`` next to an orphan."""
-    for copied in copies:
+def _discard_staged_copies(copies: Iterable[_StagedCopy], attachment_dir: Path) -> None:
+    """Remove only exclusive creates with matching identities inside this dir."""
+    if attachment_dir.is_symlink():
+        return
+    try:
+        root = attachment_dir.resolve()
+    except (OSError, RuntimeError):
+        return
+    dir_fd = None
+    removed = False
+    try:
+        if os.name == "posix":
+            dir_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+        for copied in copies:
+            if not isinstance(copied, _StagedCopy):
+                continue  # Plain caller-supplied paths carry no deletion authority.
+            with contextlib.suppress(OSError, ValueError, RuntimeError):
+                path = copied.path
+                resolved = path.resolve()
+                if path.is_symlink() or resolved.parent != root:
+                    continue
+                st = (os.stat(path.name, dir_fd=dir_fd, follow_symlinks=False)
+                      if dir_fd is not None else path.lstat())
+                if stat.S_ISREG(st.st_mode) and (st.st_dev, st.st_ino) == (copied.device, copied.inode):
+                    os.unlink(path.name if dir_fd is not None else path,
+                              **({"dir_fd": dir_fd} if dir_fd is not None else {}))
+                    removed = True
+    except OSError:
+        return
+    finally:
+        if dir_fd is not None:
+            os.close(dir_fd)
+    if removed:
         with contextlib.suppress(OSError):
-            Path(copied).unlink(missing_ok=True)
-    with contextlib.suppress(OSError):
-        attachment_dir.rmdir()
+            attachment_dir.rmdir()
 
 
-def _copy_capped(src: Path, dest: Path, artifact: str) -> None:
-    """Chunked copy that aborts if the file grows past the attachment cap mid-copy."""
-    with src.open("rb") as source_file, dest.open("xb") as destination_file:
-        copied = 0
-        while chunk := source_file.read(1024 * 1024):
-            copied += len(chunk)
-            if copied > KANBAN_ATTACHMENT_MAX_BYTES:
-                raise ArtifactPreservationError(
-                    f"declared scratch artifact grew beyond the size limit: {artifact}"
-                )
-            destination_file.write(chunk)
+def _open_artifact_source(src: Path, workspace_root: Optional[Path] = None) -> int:
+    """Pin each source directory on POSIX; return an owned, regular-file fd."""
+    root = workspace_root if workspace_root is not None else src.absolute().parent
+    rel_path = src.absolute().relative_to(root)
+    if not rel_path.parts or any(part in ("", ".", "..") for part in rel_path.parts):
+        raise ArtifactPreservationError("invalid scratch artifact path")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    pinned = (hasattr(os, "O_NOFOLLOW") and hasattr(os, "O_DIRECTORY")
+              and os.open in os.supports_dir_fd)
+    with contextlib.ExitStack() as directories:
+        if pinned:
+            root_stat = root.lstat()
+            parent_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            directories.callback(os.close, parent_fd)
+            opened_root = os.fstat(parent_fd)
+            if (not stat.S_ISDIR(root_stat.st_mode)
+                    or (root_stat.st_dev, root_stat.st_ino) !=
+                    (opened_root.st_dev, opened_root.st_ino)):
+                raise ArtifactPreservationError("scratch workspace changed during staging")
+            for part in rel_path.parts[:-1]:
+                parent_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
+                                    dir_fd=parent_fd)
+                directories.callback(os.close, parent_fd)
+            src_fd = os.open(rel_path.name, flags, dir_fd=parent_fd)
+        else:
+            # Platforms without openat/no-follow retain pathname validation,
+            # with nonblocking open and descriptor identity checks where available.
+            current = root
+            for part in rel_path.parts:
+                current = current / part
+                if current.is_symlink():
+                    raise ArtifactPreservationError("scratch artifact must not be a symlink")
+            before = src.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                raise ArtifactPreservationError("scratch artifact is not a regular file")
+            src_fd = os.open(src, flags)
+        try:
+            source_stat = os.fstat(src_fd)
+            if (not pinned and (before.st_dev, before.st_ino) !=
+                    (source_stat.st_dev, source_stat.st_ino)):
+                raise ArtifactPreservationError("scratch artifact changed during staging")
+            if not stat.S_ISREG(source_stat.st_mode):
+                raise ArtifactPreservationError("scratch artifact is not a regular file")
+            if source_stat.st_size > KANBAN_ATTACHMENT_MAX_BYTES:
+                raise ArtifactPreservationError("scratch artifact exceeds the size limit")
+        except BaseException:
+            os.close(src_fd)
+            raise
+    return src_fd
+
+
+def _copy_capped(
+    src: Path, dest: Path, artifact: str, *, workspace_root: Optional[Path] = None,
+) -> _StagedCopy:
+    """Exclusive, no-follow create; only this create's inode can be rolled back."""
+    dir_fd = None
+    src_fd = _open_artifact_source(src, workspace_root)
+    try:
+        if os.name == "posix":
+            dir_fd = os.open(dest.parent, os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_NOFOLLOW", 0))
+        with os.fdopen(src_fd, "rb", closefd=False) as source_file:
+            fd = os.open(dest.name if dir_fd is not None else dest,
+                         os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
+                         0o640, **({"dir_fd": dir_fd} if dir_fd is not None else {}))
+            st = os.fstat(fd)
+            created = _StagedCopy(dest, st.st_dev, st.st_ino)
+            try:
+                with os.fdopen(fd, "wb") as destination_file:
+                    if os.name == "posix":
+                        os.fchmod(destination_file.fileno(), 0o640)
+                    copied = 0
+                    while chunk := source_file.read(1024 * 1024):
+                        copied += len(chunk)
+                        if copied > KANBAN_ATTACHMENT_MAX_BYTES:
+                            raise ArtifactPreservationError(
+                                f"declared scratch artifact grew beyond the size limit: {artifact}"
+                            )
+                        destination_file.write(chunk)
+                current_dir = dest.parent.lstat()
+                current_file = dest.lstat()
+                if (stat.S_ISLNK(current_dir.st_mode) or stat.S_ISLNK(current_file.st_mode)
+                        or (current_file.st_dev, current_file.st_ino) != (created.device, created.inode)
+                        or (dir_fd is not None and (current_dir.st_dev, current_dir.st_ino) !=
+                            (os.fstat(dir_fd).st_dev, os.fstat(dir_fd).st_ino))):
+                    raise ArtifactPreservationError("attachment directory or file changed during staging")
+            except BaseException:
+                _discard_staged_copies([created], dest.parent)
+                raise
+            return created
+    finally:
+        os.close(src_fd)
+        if dir_fd is not None:
+            os.close(dir_fd)
 
 
 def _insert_completion_attachment(
@@ -3278,7 +3545,7 @@ def _unique_attachment_path(directory: Path, filename: str, used: set[Path]) -> 
     stem, suffix = Path(safe_name).stem or "artifact", Path(safe_name).suffix
     candidate = directory / safe_name
     idx = 1
-    while candidate in used or candidate.exists():
+    while candidate in used or os.path.lexists(candidate):
         candidate = directory / f"{stem}_{idx}{suffix}"
         idx += 1
     return candidate
@@ -3555,7 +3822,7 @@ def request_review(
     now = int(time.time())
     # Staged copies live outside the txn: a rollback after staging must not
     # leave orphans that make the retry stage ``name_1.ext`` beside them.
-    staged_copies: list[Path] = []
+    staged_copies: list[_StagedCopy] = []
     try:
         with write_txn(conn):
             if not _parents_satisfied(conn, task_id):
@@ -3638,7 +3905,7 @@ def request_review(
             if staged:
                 payload["artifacts"] = staged
             _append_event(conn, task_id, "review_requested", payload, run_id=run_id)
-    except Exception:
+    except BaseException:
         if staged_copies:
             _discard_staged_copies(staged_copies, staged_copies[0].parent)
         raise

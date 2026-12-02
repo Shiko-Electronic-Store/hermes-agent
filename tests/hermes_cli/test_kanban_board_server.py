@@ -8,12 +8,15 @@ the host by the acceptance script, not here.
 """
 from __future__ import annotations
 
+import functools
 import json
 import os
 import shutil
 import socket
 import struct
 import tempfile
+import time
+import contextlib
 import threading
 from pathlib import Path
 
@@ -61,9 +64,10 @@ def server(conn):
     srv.close()
 
 
-def _call(srv, uid, verb, *args, run_token=None, board=None, **kwargs):
+def _call(srv, uid, verb, *args, run_token=None, board=None, peer_pid=None, **kwargs):
     return srv.handle(uid, {"v": 1, "verb": verb, "args": bs.to_wire(list(args)),
-                            "kwargs": bs.to_wire(kwargs), "run_token": run_token, "board": board})
+                            "kwargs": bs.to_wire(kwargs), "run_token": run_token, "board": board},
+                      peer_pid=peer_pid)
 
 
 def _ok(reply):
@@ -452,9 +456,11 @@ def test_record_task_failure_with_the_token_records_its_own_run(server, conn):
     tid, run_id, token = _implementer_run(conn)
 
     _ok(_call(server, AGENT_UID, "record_task_failure", tid, "worker died", outcome="crashed",
-              release_claim=True, end_run=True, run_token=token))
+              run_token=token))
 
     assert not _run_open(conn, run_id)
+    assert _row(conn, tid)["claim_lock"] is None
+    assert _row(conn, tid)["consecutive_failures"] == 1
 
 
 def test_link_tasks_checks_the_childs_token(server, conn):
@@ -589,6 +595,7 @@ def live_server(conn, socket_dir):
         started.append((box[0], thread, errors))
         return socket_dir / "board.sock"
 
+    start.instances = started
     yield start
     for srv, thread, errors in started:
         srv.shutdown()
@@ -599,7 +606,7 @@ def live_server(conn, socket_dir):
 
 def test_the_kernel_reported_uid_decides_the_principal(live_server, conn):
     me = os.getuid()
-    path = live_server(_config(operator_uids=frozenset({me})))
+    path = live_server(_config(operator_uids=frozenset({me}), allow_root=me == 0))
     assert oct(path.stat().st_mode & 0o777) == "0o660"
     client = BoardClient(path, expected_server_uid=me)
 
@@ -647,7 +654,7 @@ def test_an_agent_frame_larger_than_one_attachment_is_refused_unread(live_server
 
 
 def test_a_stalled_connection_is_dropped_after_the_io_timeout(live_server, conn):
-    path = live_server(_config(operator_uids=frozenset({os.getuid()}), io_timeout_s=0.5))
+    path = live_server(_config(operator_uids=frozenset({os.getuid()}), allow_root=os.getuid() == 0, io_timeout_s=0.5))
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
         sock.settimeout(10)
         sock.connect(str(path))
@@ -656,10 +663,11 @@ def test_a_stalled_connection_is_dropped_after_the_io_timeout(live_server, conn)
 
 
 def test_connections_beyond_the_cap_are_turned_away(live_server, conn):
-    path = live_server(_config(operator_uids=frozenset({os.getuid()}), max_connections=1, io_timeout_s=5))
+    path = live_server(_config(operator_uids=frozenset({os.getuid()}), allow_root=os.getuid() == 0, max_connections=1, io_timeout_s=5))
     holder = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     holder.connect(str(path))
     holder.sendall(struct.pack(">I", 100))  # holds the only slot mid-frame
+    _wait_until(lambda: live_server.instances[-1][0].slots._value == 0)
     try:
         reply = _raw(path, b"")
         assert "too many connections" in reply["error"]["message"]
@@ -697,3 +705,517 @@ def test_an_unknown_socket_group_fails_before_binding(socket_dir, conn):
     with pytest.raises(bs.ConfigError, match="socket_group"):
         bs.serve(_config(socket_group="no-such-group-kbs"), socket_dir / "board.sock")
     assert not (socket_dir / "board.sock").exists()
+
+
+# Regression coverage for the board boundary review (PR #19).
+
+@pytest.mark.parametrize("verb", ["complete_task", "request_review"])
+@pytest.mark.parametrize("metadata", [
+    {"_staged_artifacts": ["victim"]}, {"_private": "value"},
+    {"nested": {"_staged_artifacts": []}}, {"nested": [b"wire bytes"]},
+])
+def test_metadata_is_rejected_before_kernel_side_effects(server, conn, tmp_path, monkeypatch, verb, metadata):
+    tid, run_id, token = _implementer_run(conn)
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"keep me")
+    if "_staged_artifacts" in metadata:
+        metadata = {"_staged_artifacts": [str(victim)], "artifacts": [str(victim)]}
+    before = _event_ids(conn, tid)
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("invalid metadata must never reach artifact staging")
+
+    monkeypatch.setattr(kb, "_stage_completion_artifacts", unexpected)
+    monkeypatch.setattr(kbc, "connect", unexpected)
+    _refused(_call(server, AGENT_UID, verb, tid, summary="ready", metadata=metadata,
+                   run_token=token), "BadRequest")
+    assert victim.read_bytes() == b"keep me"
+    assert kb.list_attachments(conn, tid) == []
+    assert _run_open(conn, run_id) and _event_ids(conn, tid) == before
+    assert not kb.task_attachments_dir(tid).exists()
+
+
+@pytest.mark.parametrize("tid", [None, 1, "", ".", "..", "../escape", "a/b", "a\\b", "/tmp/escape",
+                                  "C:\\escape", "has space", "a\t", "a\n", "nul\x00id", "x..y"])
+def test_invalid_attachment_task_ids_are_bad_requests(server, tid):
+    _refused(_call(server, AGENT_UID, "store_attachment_bytes", tid, "file", b"x"), "BadRequest")
+
+
+@pytest.mark.parametrize("peer,named", [(None, 123), (False, 123), (0, 123), (-1, 123),
+                                        (123, 124), (123, True), (123, "123")])
+def test_agent_cannot_register_another_process(server, conn, peer, named):
+    tid, run_id, token = _implementer_run(conn)
+    before = _event_ids(conn, tid)
+    _refused(_call(server, AGENT_UID, "adopt_worker_pid", tid, run_id, named,
+                   peer_pid=peer, run_token=token), "PolicyRefused")
+    assert _row(conn, tid)["worker_pid"] is None and _event_ids(conn, tid) == before
+
+
+def test_agent_registers_only_its_peer_pid(server, conn):
+    tid, run_id, token = _implementer_run(conn)
+    pid = os.getpid()
+    assert _ok(_call(server, AGENT_UID, "adopt_worker_pid", tid, run_id, pid,
+                     peer_pid=pid, run_token=token)) is True
+    assert _row(conn, tid)["worker_pid"] == pid
+
+
+def test_peer_pid_matches_the_os_process():
+    with contextlib.ExitStack() as stack:
+        left, right = socket.socketpair()
+        stack.enter_context(left)
+        stack.enter_context(right)
+        assert bs.peer_pid(left) == os.getpid()
+
+
+@pytest.mark.parametrize("kwargs", [{"release_claim": False}, {"release_claim": True},
+                                    {"end_run": False}, {"end_run": True},
+                                    {"outcome": "completed"}, {"outcome": "review_requested"}])
+def test_failure_report_refuses_agent_lifecycle_overrides(server, conn, kwargs):
+    tid, run_id, token = _implementer_run(conn)
+    before = _event_ids(conn, tid)
+    _refused(_call(server, AGENT_UID, "record_task_failure", tid, "boom", run_token=token,
+                   **({"outcome": "crashed"} | kwargs)), "PolicyRefused")
+    assert _run_open(conn, run_id) and _event_ids(conn, tid) == before
+
+
+@pytest.mark.parametrize("key", ["retry_status", "sticky", "infrastructure", "protocol_violations",
+                                 "protocol_violation_limit", "terminal_provider", "effective_limit",
+                                 "limit_source", "failures", "trigger_outcome", "_private"])
+def test_failure_report_refuses_reserved_event_keys(server, conn, key):
+    tid, run_id, token = _implementer_run(conn)
+    _refused(_call(server, AGENT_UID, "record_task_failure", tid, "boom", outcome="crashed",
+                   event_payload_extra={key: "forged"}, run_token=token), "PolicyRefused")
+    assert _run_open(conn, run_id)
+
+
+@pytest.mark.parametrize("extra", [["x"], {"nested": {}}, {"nested": []}, {"blob": b"bytes"}])
+def test_failure_report_extras_must_be_flat(server, conn, extra):
+    tid, run_id, token = _implementer_run(conn)
+    _refused(_call(server, AGENT_UID, "record_task_failure", tid, "boom", outcome="crashed",
+                   event_payload_extra=extra, run_token=token), "PolicyRefused")
+    assert _run_open(conn, run_id)
+
+
+def _interleave_before_begin(monkeypatch, action):
+    original = kbc._execute_boundary_with_retry
+    done = False
+
+    def boundary(conn, sql):
+        nonlocal done
+        if sql == "BEGIN IMMEDIATE" and not done:
+            done = True
+            action()
+        return original(conn, sql)
+
+    monkeypatch.setattr(kbc, "_execute_boundary_with_retry", boundary)
+
+
+@pytest.mark.parametrize("verb,kwargs,error", [
+    ("edit_task", {"title": "forged"}, "PolicyRefused"),
+    ("heartbeat_worker", {"note": "stale implementer"}, "RunTokenError"),
+])
+@pytest.mark.parametrize("claim_review", [False, True])
+def test_review_transition_before_write_lock_is_refused_atomically(
+        server, conn, monkeypatch, verb, kwargs, error, claim_review):
+    tid, run_id, token = _implementer_run(conn)
+    transitioned = []
+
+    def review():
+        assert kb.request_review(conn, tid, summary="ready", reviewer="reviewer", expected_run_id=run_id)
+        if claim_review:
+            assert kb.claim_review_task(conn, tid) is not None
+        transitioned.extend(_event_ids(conn, tid))
+
+    _interleave_before_begin(monkeypatch, review)
+    _refused(_call(server, AGENT_UID, verb, tid, **kwargs), error)
+    assert _event_ids(conn, tid) == transitioned
+    assert _row(conn, tid)["title"] == "build it"
+    assert kb.in_review_phase(conn, tid)
+
+
+def test_stale_heartbeat_token_cannot_extend_successor_with_same_lock(server, conn, monkeypatch):
+    tid, run_id, token = _implementer_run(conn)
+    lock = _row(conn, tid)["claim_lock"]
+    successor = []
+
+    def replace_run():
+        assert kb.request_review(conn, tid, summary="ready", reviewer="reviewer", expected_run_id=run_id)
+        assert kb.claim_review_task(conn, tid, claimer=lock) is not None
+        conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+        successor.append(_row(conn, tid)["current_run_id"])
+
+    _interleave_before_begin(monkeypatch, replace_run)
+    _refused(_call(server, AGENT_UID, "heartbeat_claim", tid, run_token=token), "RunTokenError")
+    assert successor[0] != run_id
+    assert _row(conn, tid)["claim_expires"] == 1
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), -float("inf"), 1e300,
+                                     10**1000, True, False, "30", None, 0, -1])
+def test_config_rejects_invalid_timeouts(timeout):
+    with pytest.raises(bs.ConfigError, match="io_timeout_s"):
+        _config(io_timeout_s=timeout)
+
+
+def test_root_operator_list_requires_explicit_allow_root():
+    with pytest.raises(bs.ConfigError, match="allow_root"):
+        _config(operator_uids=frozenset({0}), allow_root=False)
+    # Runtime lookup also fails closed if an old/unvalidated config contains 0.
+    cfg = _config()
+    object.__setattr__(cfg, "operator_uids", frozenset({0}))
+    assert cfg.principal_for(0) is None
+
+
+def test_config_symlink_is_refused(tmp_path):
+    real = tmp_path / "real.yaml"
+    real.write_text(f"operator_uids: [{OPERATOR_UID}]\n")
+    real.chmod(0o600)
+    link = tmp_path / "link.yaml"
+    link.symlink_to(real)
+    with pytest.raises(bs.ConfigError):
+        bs.load_config(link)
+
+
+@pytest.mark.parametrize("kind", ["symlink", "writable_ancestor"])
+def test_socket_parent_chain_must_be_trusted(socket_dir, conn, kind):
+    parent = socket_dir / "parent"
+    parent.mkdir()
+    leaf = parent / "leaf"
+    leaf.mkdir()
+    if kind == "symlink":
+        alias = socket_dir / "alias"
+        alias.symlink_to(parent, target_is_directory=True)
+        path = alias / "board.sock"
+    else:
+        parent.chmod(0o777)
+        path = leaf / "board.sock"
+    with pytest.raises(bs.ConfigError):
+        bs.serve(_config(), path)
+    assert not (leaf / "board.sock").exists()
+
+
+def test_second_server_cannot_unlink_the_live_socket(live_server):
+    cfg = _config(operator_uids=frozenset({os.getuid()}), allow_root=os.getuid() == 0)
+    path = live_server(cfg)
+    before = path.stat()
+    with pytest.raises(bs.ConfigError, match="already running"):
+        bs.serve(cfg, path)
+    assert (path.stat().st_dev, path.stat().st_ino) == (before.st_dev, before.st_ino)
+    assert BoardClient(path, expected_server_uid=os.getuid()).call("create_task", title="still serving")
+
+
+def test_shutdown_never_unlinks_a_replacement_socket(live_server, socket_dir):
+    path = live_server(_config())
+    replacement = socket_dir / "replacement.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as other:
+        other.bind(str(replacement))
+        os.replace(replacement, path)
+        srv, thread, errors = live_server.instances[-1]
+        srv.shutdown()
+        thread.join(10)
+        assert not errors and not thread.is_alive()
+        assert path.exists(), "shutdown must preserve another socket's inode"
+        path.unlink()  # fixture owns and removes this test's replacement
+
+
+def test_frame_timeout_is_a_single_deadline_for_header_and_body(monkeypatch):
+    now = [0.0]
+    monkeypatch.setattr(bs.time, "monotonic", lambda: now[0])
+
+    class Trickle:
+        data = bytearray(struct.pack(">I", 10) + b" " * 10)
+        timeouts = []
+
+        def settimeout(self, value):
+            self.timeouts.append(value)
+
+        def recv(self, n):
+            now[0] += 0.2
+            return bytes([self.data.pop(0)])
+
+    sock = Trickle()
+    with pytest.raises(socket.timeout):
+        bs.recv_frame(sock, timeout_s=1.0)
+    assert sock.timeouts[0] == 1.0 and sock.timeouts[-1] < 0.3
+    assert len(sock.data) >= 9, "trickle must expire before the whole body is read"
+
+
+def _wait_until(predicate):
+    deadline = time.monotonic() + 3
+    while not predicate():
+        assert time.monotonic() < deadline, "condition did not become true"
+        time.sleep(0.01)
+
+
+def test_agents_cannot_consume_the_reserved_operator_slot(live_server, monkeypatch):
+    path = live_server(_config(max_connections=2, io_timeout_s=5))
+    identities = iter([AGENT_UID, AGENT_UID, OPERATOR_UID])
+    monkeypatch.setattr(bs, "peer_uid", lambda sock: next(identities))
+    srv, _, _ = live_server.instances[-1]
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as holder:
+        holder.connect(str(path))
+        holder.sendall(struct.pack(">I", 100))
+        _wait_until(lambda: srv.agent_slots._value == 0)
+        assert "too many connections" in _raw(path, b"")["error"]["message"]
+        request = {"v": 1, "verb": "create_task", "kwargs": {"title": "operator still admitted"}}
+        body = json.dumps(request).encode()
+        assert _raw(path, struct.pack(">I", len(body)) + body)["ok"]
+
+
+def test_closed_server_rejects_requests_without_reopening_keepers(server, conn, monkeypatch):
+    _ok(_call(server, AGENT_UID, "create_task", title="before shutdown"))
+    assert server._keepers
+    server.begin_shutdown()
+    server.close()
+
+    def unexpected(*args, **kwargs):
+        pytest.fail("closed server cannot open a database")
+
+    monkeypatch.setattr(kbc, "connect", unexpected)
+    _refused(_call(server, AGENT_UID, "create_task", title="late"), "BoardServerError")
+    assert server._keepers == {}
+
+
+def test_shutdown_unblocks_idle_handlers_before_closing_keepers(live_server, monkeypatch):
+    path = live_server(_config(operator_uids=frozenset({os.getuid()}), allow_root=os.getuid() == 0,
+                               io_timeout_s=10))
+    srv, thread, errors = live_server.instances[-1]
+    BoardClient(path, expected_server_uid=os.getuid()).call("create_task", title="keep DB open")
+    observed = []
+    original_close = srv.board_server.close
+
+    def close_after_drain():
+        observed.append(len(srv.active_threads))
+        original_close()
+
+    monkeypatch.setattr(srv.board_server, "close", close_after_drain)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as idle:
+        idle.settimeout(3)
+        idle.connect(str(path))
+        idle.sendall(struct.pack(">I", 100))
+        _wait_until(lambda: bool(srv.active_threads))
+        srv.shutdown()
+        thread.join(3)
+        try:
+            assert idle.recv(1) == b""
+        except ConnectionResetError:
+            pass
+    assert not thread.is_alive() and not errors
+    assert observed == [0] and srv.board_server._keepers == {}
+
+
+def test_run_token_is_deleted_on_end_and_run_delete(conn):
+    tid, run_id, token = _implementer_run(conn)
+    assert bs.verify_run_token(conn, tid, token)[0] == run_id
+    assert kb.request_review(conn, tid, summary="ready", expected_run_id=run_id)
+    assert conn.execute("SELECT 1 FROM board_run_tokens WHERE run_id = ?", (run_id,)).fetchone() is None
+    assert kb.claim_review_task(conn, tid) is not None
+    new_run = _row(conn, tid)["current_run_id"]
+    bs.issue_run_token(conn, tid, new_run)
+    conn.execute("DELETE FROM task_runs WHERE id = ?", (new_run,))
+    assert conn.execute("SELECT COUNT(*) FROM board_run_tokens").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("operation", ["delete_archived_task", "gc_events"])
+def test_event_actor_cleanup_tracks_deleted_events(server, conn, operation):
+    tid = _ok(_call(server, AGENT_UID, "create_task", title="old task"))
+    _ok(_call(server, AGENT_UID, "add_comment", tid, "worker", "old comment"))
+    _ok(_call(server, OPERATOR_UID, "archive_task", tid, force=True))
+    conn.execute("UPDATE task_events SET created_at = 1 WHERE task_id = ?", (tid,))
+    before = conn.execute("SELECT COUNT(*) FROM board_event_actors").fetchone()[0]
+    assert before > 0
+    if operation == "delete_archived_task":
+        assert kb.delete_archived_task(conn, tid)
+        assert conn.execute("SELECT COUNT(*) FROM board_event_actors").fetchone()[0] == 0
+    else:
+        assert kb.gc_events(conn, older_than_seconds=0) > 0
+        assert conn.execute("SELECT COUNT(*) FROM board_event_actors").fetchone()[0] < before
+    assert conn.execute("SELECT COUNT(*) FROM board_event_actors a LEFT JOIN task_events e "
+                        "ON a.event_id = e.id WHERE e.id IS NULL").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("kind", ["symlink_parent", "writable_ancestor", "nonregular"])
+def test_config_parent_chain_and_file_type_are_trusted(tmp_path, kind):
+    parent = tmp_path / "parent"
+    parent.mkdir()
+    real = parent / "config.yaml"
+    real.write_text(f"operator_uids: [{OPERATOR_UID}]\n")
+    real.chmod(0o600)
+    if kind == "symlink_parent":
+        alias = tmp_path / "alias"
+        alias.symlink_to(parent, target_is_directory=True)
+        path = alias / "config.yaml"
+    elif kind == "writable_ancestor":
+        parent.chmod(0o777)
+        leaf = parent / "leaf"
+        leaf.mkdir()
+        path = leaf / "config.yaml"
+        path.write_text(real.read_text())
+    else:
+        path = parent / "fifo"
+        os.mkfifo(path)
+    with pytest.raises(bs.ConfigError):
+        bs.load_config(path)
+
+
+def test_config_is_read_from_the_validated_descriptor(tmp_path, monkeypatch):
+    path = tmp_path / "config.yaml"
+    path.write_text(f"operator_uids: [{OPERATOR_UID}]\n")
+    path.chmod(0o600)
+    replacement = tmp_path / "replacement.yaml"
+    replacement.write_text(f"operator_uids: [{STRANGER_UID}]\n")
+    replacement.chmod(0o600)
+    original = os.open
+
+    def swap_after_open(name, flags, *args, **kwargs):
+        fd = original(name, flags, *args, **kwargs)
+        if name == path.name:
+            os.replace(replacement, path)
+        return fd
+
+    monkeypatch.setattr(bs.os, "open", swap_after_open)
+    assert bs.load_config(path).operator_uids == frozenset({OPERATOR_UID})
+
+
+def test_active_unlocked_socket_is_not_removed(socket_dir, conn):
+    path = socket_dir / "board.sock"
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        listener.listen(1)
+        identity = path.stat().st_ino
+        with pytest.raises(bs.ConfigError, match="already running"):
+            bs.serve(_config(), path)
+        assert path.stat().st_ino == identity
+
+
+def test_live_trickling_connection_expires_at_total_deadline(live_server):
+    path = live_server(_config(operator_uids=frozenset({os.getuid()}), allow_root=os.getuid() == 0,
+                               io_timeout_s=0.2))
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+        sock.settimeout(2)
+        sock.connect(str(path))
+        start = time.monotonic()
+        # Every individual byte arrives well inside a per-recv timeout.
+        for byte in struct.pack(">I", 100) + b" " * 10:
+            try:
+                sock.sendall(bytes([byte]))
+            except OSError:
+                break
+            time.sleep(0.06)
+        assert sock.recv(1) == b""
+        assert time.monotonic() - start < 1.0
+
+
+def test_shutdown_waits_for_inflight_mutation_and_rejects_new_work(live_server, monkeypatch):
+    path = live_server(_config(operator_uids=frozenset({os.getuid()}), allow_root=os.getuid() == 0))
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = kb.create_task
+
+    @functools.wraps(original)
+    def slow_create(*args, **kwargs):
+        entered.set()
+        assert release.wait(5)
+        result = original(*args, **kwargs)
+        finished.set()
+        return result
+
+    monkeypatch.setattr(kb, "create_task", slow_create)
+    outcomes = []
+
+    def call():
+        try:
+            outcomes.append(BoardClient(path, expected_server_uid=os.getuid()).call("create_task", title="in flight"))
+        except (OSError, RuntimeError) as exc:
+            outcomes.append(exc)
+
+    caller = threading.Thread(target=call)
+    caller.start()
+    assert entered.wait(3)
+    srv, thread, errors = live_server.instances[-1]
+    closed = []
+    original_close = srv.board_server.close
+
+    def close():
+        closed.append(finished.is_set())
+        original_close()
+
+    monkeypatch.setattr(srv.board_server, "close", close)
+    stopper = threading.Thread(target=srv.shutdown)
+    stopper.start()
+    try:
+        assert srv.board_server._shutdown_requested.wait(3)
+        assert not closed
+        release.set()
+        stopper.join(5)
+        caller.join(5)
+        thread.join(5)
+        assert not stopper.is_alive() and not caller.is_alive() and not thread.is_alive()
+        assert finished.is_set() and closed == [True] and not errors
+        assert outcomes and isinstance(outcomes[0], str)
+        _refused(_call(srv.board_server, os.getuid(), "create_task", title="late"), "BoardServerError")
+        assert srv.board_server._keepers == {}
+    finally:
+        release.set()
+        caller.join(5)
+        stopper.join(5)
+
+
+def test_task_deletion_removes_token_rows(conn):
+    tid, run_id, token = _implementer_run(conn)
+    # Delete an archived task carrying an orphaned open historical run (legacy
+    # state); deletion must clean tokens even when no end-run update occurs.
+    conn.execute("UPDATE tasks SET status = 'archived', current_run_id = NULL WHERE id = ?", (tid,))
+    assert conn.execute("SELECT 1 FROM board_run_tokens WHERE run_id = ?", (run_id,)).fetchone()
+    assert kb.delete_archived_task(conn, tid)
+    assert conn.execute("SELECT COUNT(*) FROM board_run_tokens").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("outcome", ["iteration_limit", "crashed", "failed", "timed_out", "error"])
+def test_safe_failure_outcomes_release_and_end_the_run(server, conn, outcome):
+    tid, run_id, token = _implementer_run(conn)
+    _ok(_call(server, AGENT_UID, "record_task_failure", tid, "worker failure", outcome=outcome,
+              event_payload_extra={"diagnostic": "safe", "attempt": 1}, run_token=token))
+    assert not _run_open(conn, run_id)
+    assert _row(conn, tid)["claim_lock"] is None
+    assert _row(conn, tid)["consecutive_failures"] == 1
+
+
+
+def test_worker_pid_binding_uses_real_socket_peer_credentials(live_server, conn, monkeypatch):
+    path = live_server(_config())
+    monkeypatch.setattr(bs, "peer_uid", lambda sock: AGENT_UID)
+    tid, run_id, token = _implementer_run(conn)
+    client = BoardClient(path, expected_server_uid=os.getuid())
+    with pytest.raises(BoardPolicyError, match="peer process"):
+        client.call("adopt_worker_pid", tid, run_id, os.getpid() + 1, run_token=token)
+    assert _row(conn, tid)["worker_pid"] is None
+    assert client.call("adopt_worker_pid", tid, run_id, os.getpid(), run_token=token)
+    assert _row(conn, tid)["worker_pid"] == os.getpid()
+
+
+def test_root_username_in_config_also_requires_allow_root(tmp_path):
+    path = tmp_path / "root.yaml"
+    path.write_text("operator_uids: [root]\nallow_root: false\n")
+    path.chmod(0o600)
+    with pytest.raises(bs.ConfigError, match="allow_root"):
+        bs.load_config(path)
+
+
+def test_socket_permissions_never_follow_a_replacement_symlink(socket_dir):
+    path = socket_dir / "board.sock"
+    victim = socket_dir / "victim"
+    victim.write_bytes(b"keep")
+    victim.chmod(0o600)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as listener:
+        listener.bind(str(path))
+        st = path.stat()
+        path.unlink()
+        path.symlink_to(victim)
+        fd = bs._trusted_directory(socket_dir, strict_leaf=True)
+        try:
+            with pytest.raises(bs.ConfigError, match="replaced"):
+                bs._set_socket_permissions(fd, path.name, (st.st_dev, st.st_ino), -1)
+        finally:
+            os.close(fd)
+        assert victim.stat().st_mode & 0o777 == 0o600
+        path.unlink()

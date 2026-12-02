@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import sqlite3
+import stat
 import subprocess
 import sys
 import time
@@ -2081,3 +2083,518 @@ def test_archive_non_running_task_does_not_attempt_termination(kanban_home):
             (t,),
         ).fetchone()
         assert row is None
+
+
+# Board-server security regressions also enforced at the kernel boundary.
+
+@pytest.mark.parametrize("tid", [None, 1, "", ".", "..", "../escape", "a/b", "a\\b", "/tmp/escape",
+                                  "C:\\escape", "has space", "a\t", "a\n", "nul\x00id", "x..y"])
+def test_attachment_rejects_invalid_task_id_before_path_access(kanban_home, monkeypatch, tid):
+    with kbc.connect() as conn:
+        def unexpected(*args, **kwargs):
+            pytest.fail("invalid task ID reached the filesystem")
+        monkeypatch.setattr(kb, "attachments_root", unexpected)
+        with pytest.raises(ValueError, match="task_id"):
+            kb.store_attachment_bytes(conn, tid, "blob", b"data")
+
+
+def test_attachment_rejects_unknown_task_before_path_access(kanban_home, monkeypatch):
+    with kbc.connect() as conn:
+        def unexpected(*args, **kwargs):
+            pytest.fail("unknown task reached the filesystem")
+        monkeypatch.setattr(kb, "attachments_root", unexpected)
+        with pytest.raises(ValueError, match="unknown task"):
+            kb.store_attachment_bytes(conn, "unknown-task", "blob", b"data")
+
+
+@pytest.mark.parametrize("tid", ["abc123", "t_abc-123", "A_B-C"])
+def test_safe_task_id_segments_are_accepted(tid):
+    kb._validate_task_id(tid)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink and no-follow regression")
+@pytest.mark.parametrize("target", ["task_dir", "dangling_task_dir", "file", "dangling_file"])
+def test_attachment_storage_refuses_symlinks(kanban_home, tmp_path, target):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="attachment target")
+        root = kb.attachments_root()
+        root.mkdir(parents=True, exist_ok=True)
+        external = tmp_path / "external"
+        external.mkdir()
+        victim = external / "blob"
+        victim.write_bytes(b"original")
+        dest = kb.task_attachments_dir(tid)
+        if "task_dir" in target:
+            dest.symlink_to(external if target == "task_dir" else external / "missing",
+                            target_is_directory=True)
+        else:
+            dest.mkdir()
+            (dest / "blob").symlink_to(victim if target == "file" else external / "missing")
+        with pytest.raises(ValueError, match="symlink"):
+            kb.store_attachment_bytes(conn, tid, "blob", b"overwrite")
+        assert victim.read_bytes() == b"original"
+        assert not (external / "missing").exists()
+        assert kb.list_attachments(conn, tid) == []
+
+
+def test_unknown_attachment_task_does_not_follow_dangling_directory(kanban_home, tmp_path):
+    if os.name != "posix":
+        pytest.skip("POSIX symlink regression")
+    with kbc.connect() as conn:
+        root = kb.attachments_root()
+        root.mkdir(parents=True, exist_ok=True)
+        missing = tmp_path / "must-not-create"
+        (root / "unknown").symlink_to(missing, target_is_directory=True)
+        with pytest.raises(ValueError, match="unknown task"):
+            kb.store_attachment_bytes(conn, "unknown", "blob", b"data")
+        assert not missing.exists()
+
+
+def test_staged_cleanup_requires_creation_identity_and_containment(tmp_path):
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    outside = tmp_path / "outside"
+    outside.write_bytes(b"keep")
+    inside = staging / "preexisting"
+    inside.write_bytes(b"keep too")
+    source = tmp_path / "source"
+    source.write_bytes(b"staged bytes")
+    created = kb._copy_capped(source, staging / "created", str(source))
+    st = outside.stat()
+    forged = kb._StagedCopy(outside, st.st_dev, st.st_ino)
+    kb._discard_staged_copies([forged, outside, inside, created], staging)
+    assert outside.read_bytes() == b"keep" and inside.read_bytes() == b"keep too"
+    assert not created.path.exists()
+
+
+def test_staging_never_reads_caller_staged_artifacts(kanban_home, tmp_path):
+    victim = tmp_path / "victim"
+    victim.write_bytes(b"preexisting")
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="ignore caller cleanup paths")
+        metadata = {"_staged_artifacts": [str(victim)], "artifacts": [str(victim)]}
+        with kb.write_txn(conn):
+            assert kb._stage_completion_artifacts(conn, tid, metadata, int(time.time())) == []
+        assert kb.list_attachments(conn, tid) == []
+        assert victim.read_bytes() == b"preexisting"
+
+
+@pytest.mark.parametrize("operation", ["complete_task", "request_review"])
+@pytest.mark.parametrize("failure", ["insert", "after_staging"])
+def test_artifact_rollback_never_deletes_preexisting_files(kanban_home, monkeypatch, operation, failure):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="atomic artifacts")
+        ws = kbw.resolve_workspace(kb.get_task(conn, tid))
+        kbw.set_workspace_path(conn, tid, ws)
+        artifact = ws / "deliverable.txt"
+        artifact.write_bytes(b"deliverable")
+        dest = kb.task_attachments_dir(tid)
+        dest.mkdir(parents=True, exist_ok=True)
+        preexisting = dest / "preexisting.txt"
+        preexisting.write_bytes(b"must survive")
+        original_events = [e.id for e in kb.list_events(conn, tid)]
+
+        def fail(*args, **kwargs):
+            raise RuntimeError("injected failure")
+
+        target = ("_insert_completion_attachment" if failure == "insert" else
+                  "_end_run" if operation == "complete_task" else "_end_or_synthesize_run")
+        monkeypatch.setattr(kb, target, fail)
+        with pytest.raises(RuntimeError, match="injected failure"):
+            getattr(kb, operation)(conn, tid, summary="ready", metadata={"artifacts": [
+                str(artifact), str(preexisting)]})
+        assert sorted(p.name for p in dest.iterdir()) == ["preexisting.txt"]
+        assert preexisting.read_bytes() == b"must survive"
+        assert kb.list_attachments(conn, tid) == []
+        assert [e.id for e in kb.list_events(conn, tid)] == original_events
+        assert artifact.exists()
+
+
+def test_heartbeat_claim_cas_does_not_extend_reused_claim_lock(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="heartbeat CAS", assignee="dev")
+        assert kb.claim_task(conn, tid, claimer="same-lock") is not None
+        old_run = kb.get_task(conn, tid).current_run_id
+        assert kb.request_review(conn, tid, summary="ready", expected_run_id=old_run)
+        assert kb.claim_review_task(conn, tid, claimer="same-lock") is not None
+        new_run = kb.get_task(conn, tid).current_run_id
+        conn.execute("UPDATE tasks SET claim_expires = 1 WHERE id = ?", (tid,))
+        assert not kb.heartbeat_claim(conn, tid, claimer="same-lock", expected_run_id=old_run)
+        assert kb.get_task(conn, tid).claim_expires == 1
+        assert kb.heartbeat_claim(conn, tid, claimer="same-lock", expected_run_id=new_run)
+
+
+@pytest.mark.parametrize("pid", [True, False, 0, -1, "123", 1.5, None])
+def test_adopt_worker_pid_rejects_nonpositive_or_noninteger_pid(kanban_home, pid):
+    with kbc.connect() as conn:
+        with pytest.raises(ValueError, match="positive integer"):
+            kbd.adopt_worker_pid(conn, "missing", 1, pid)
+
+
+def test_write_guard_rolls_back_and_is_scoped_to_connection(kanban_home):
+    with kbc.connect() as conn, kbc.connect() as other:
+        calls = []
+
+        def refuse():
+            assert conn.in_transaction
+            calls.append(True)
+            raise PermissionError("guard refused")
+
+        with kbc.write_txn_guard(conn, refuse):
+            with kbc.write_txn(other):
+                pass
+            with pytest.raises(PermissionError, match="guard refused"):
+                with kbc.write_txn(conn):
+                    pytest.fail("guard must precede the mutation body")
+            assert not conn.in_transaction
+        with kbc.write_txn(conn):
+            with pytest.raises(RuntimeError, match="already inside"):
+                with kbc.write_txn(conn):
+                    pass
+        assert calls == [True]
+
+
+
+def test_staged_cleanup_preserves_a_replacement_inode(tmp_path):
+    staging = tmp_path / "staging"
+    staging.mkdir()
+    source = tmp_path / "source"
+    source.write_bytes(b"created")
+    copied = kb._copy_capped(source, staging / "blob", str(source))
+    copied.path.rename(tmp_path / "original-inode")
+    copied.path.write_bytes(b"replacement")
+    kb._discard_staged_copies([copied], staging)
+    assert copied.path.read_bytes() == b"replacement"
+
+
+def test_failed_exclusive_artifact_copy_never_deletes_existing_file(tmp_path):
+    source = tmp_path / "source"
+    source.write_bytes(b"new")
+    dest = tmp_path / "existing"
+    dest.write_bytes(b"keep")
+    with pytest.raises(FileExistsError):
+        kb._copy_capped(source, dest, str(source))
+    assert dest.read_bytes() == b"keep"
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX no-follow source traversal")
+@pytest.mark.parametrize("component", ["leaf", "parent"])
+@pytest.mark.parametrize("outside", [False, True])
+def test_scratch_artifact_rejects_symlink_components(
+    kanban_home, tmp_path, component, outside,
+):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="unsafe artifact source")
+        ws = kbw.resolve_workspace(kb.get_task(conn, tid))
+        kbw.set_workspace_path(conn, tid, ws)
+        target_dir = tmp_path / "external" if outside else ws / "real"
+        target_dir.mkdir()
+        target = target_dir / "blob"
+        target.write_bytes(b"must not copy")
+        if component == "leaf":
+            artifact = ws / "blob"
+            artifact.symlink_to(target)
+        else:
+            (ws / "linked").symlink_to(target_dir, target_is_directory=True)
+            artifact = ws / "linked" / "blob"
+        metadata = {"artifacts": [str(artifact)]}
+        with pytest.raises(kb.ArtifactPreservationError):
+            kb._persist_scratch_completion_artifacts(conn, tid, metadata)
+        assert metadata["artifacts"] == [str(artifact)]
+        assert not list(kb.task_attachments_dir(tid).glob("*"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX source replacement races")
+@pytest.mark.parametrize("replacement", ["leaf_symlink", "parent_symlink", "fifo"])
+def test_scratch_artifact_rejects_replacement_before_open(
+    kanban_home, tmp_path, monkeypatch, replacement,
+):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="source replacement")
+        ws = kbw.resolve_workspace(kb.get_task(conn, tid))
+        kbw.set_workspace_path(conn, tid, ws)
+        parent = ws / "output"
+        parent.mkdir()
+        artifact = parent / "blob"
+        artifact.write_bytes(b"validated source")
+        external = tmp_path / "external"
+        external.mkdir()
+        (external / "blob").write_bytes(b"outside secret")
+        original_copy = kb._copy_capped
+
+        def replace_then_copy(*args, **kwargs):
+            if replacement == "parent_symlink":
+                parent.rename(ws / "original")
+                parent.symlink_to(external, target_is_directory=True)
+            else:
+                artifact.unlink()
+                if replacement == "fifo":
+                    os.mkfifo(artifact)
+                else:
+                    artifact.symlink_to(external / "blob")
+            return original_copy(*args, **kwargs)
+
+        monkeypatch.setattr(kb, "_copy_capped", replace_then_copy)
+        # A bounded child prevents a regression to blocking open from hanging pytest.
+        import multiprocessing
+        ctx = multiprocessing.get_context("fork")
+
+        def preserve():
+            try:
+                kb._persist_scratch_completion_artifacts(
+                    conn, tid, {"artifacts": [str(artifact)]},
+                )
+            except kb.ArtifactPreservationError:
+                return
+            raise AssertionError("unsafe replacement was copied")
+
+        child = ctx.Process(target=preserve)
+        child.start()
+        try:
+            child.join(timeout=3)
+            assert not child.is_alive(), "artifact open blocked on a FIFO"
+            assert child.exitcode == 0
+        finally:
+            if child.is_alive():
+                child.terminate()
+                child.join(timeout=3)
+            child.close()
+        assert not list(kb.task_attachments_dir(tid).glob("*"))
+
+
+@pytest.mark.skipif(os.name != "posix" or not hasattr(os, "mkfifo"), reason="POSIX FIFO")
+def test_scratch_artifact_rejects_fifo_without_blocking(kanban_home):
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="FIFO source")
+        ws = kbw.resolve_workspace(kb.get_task(conn, tid))
+        kbw.set_workspace_path(conn, tid, ws)
+        artifact = ws / "pipe"
+        os.mkfifo(artifact)
+        # Exercise the public staging path in a bounded process with no FIFO writer.
+        code = """
+import sys
+from pathlib import Path
+from hermes_cli import kanban_db as kb
+from hermes_cli import kanban_db_connect as kbc
+with kbc.connect() as conn:
+    try:
+        kb._persist_scratch_completion_artifacts(
+            conn, sys.argv[1], {"artifacts": [sys.argv[2]]})
+    except kb.ArtifactPreservationError:
+        pass
+    else:
+        raise AssertionError("FIFO source was accepted")
+"""
+        subprocess.run([sys.executable, "-c", code, tid, str(artifact)],
+                       check=True, capture_output=True, timeout=5)
+        assert not list(kb.task_attachments_dir(tid).glob("*"))
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX shared-group permissions")
+@pytest.mark.parametrize("source", ["upload", "scratch"])
+@pytest.mark.parametrize("umask", [0o077, 0o022])
+@pytest.mark.parametrize("nested_root", [False, True])
+def test_attachment_permissions_allow_shared_group_read(
+    kanban_home, tmp_path, monkeypatch, source, umask, nested_root,
+):
+    managed_parents = []
+    if nested_root:
+        parent = kanban_home / "managed"
+        managed_parents = [parent, parent / "nested"]
+        monkeypatch.setenv("HERMES_KANBAN_ATTACHMENTS_ROOT",
+                           str(managed_parents[-1] / "attachments"))
+    ancestor_modes = {path: stat.S_IMODE(path.stat().st_mode)
+                      for path in (tmp_path, kanban_home)}
+    board_resolution = (
+        kb.pin_first_board_resolution() if nested_root else contextlib.nullcontext()
+    )
+    with board_resolution, kbc.connect() as conn:
+        tid = kb.create_task(conn, title="shared group attachment")
+        ws = kbw.resolve_workspace(kb.get_task(conn, tid))
+        kbw.set_workspace_path(conn, tid, ws)
+        artifact = ws / "blob"
+        artifact.write_bytes(b"worker readable")
+        previous_umask = os.umask(umask)
+        try:
+            if source == "upload":
+                kb.store_attachment_bytes(conn, tid, "blob", artifact.read_bytes())
+                stored = Path(kb.list_attachments(conn, tid)[0].stored_path)
+            else:
+                metadata = {"artifacts": [str(artifact)]}
+                kb._persist_scratch_completion_artifacts(conn, tid, metadata)
+                stored = Path(metadata["artifacts"][0])
+        finally:
+            os.umask(previous_umask)
+        assert stored.read_bytes() == b"worker readable"
+        assert stored.parent.parent == kb.attachments_root()
+        for directory in [*managed_parents, kb.attachments_root(), stored.parent]:
+            mode = stat.S_IMODE(directory.stat().st_mode)
+            assert mode == 0o750
+            assert mode & 0o007 == 0
+        mode = stat.S_IMODE(stored.stat().st_mode)
+        assert mode == 0o640
+        assert mode & 0o007 == 0
+        for path, mode in ancestor_modes.items():
+            assert stat.S_IMODE(path.stat().st_mode) == mode
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX shared-group permissions")
+@pytest.mark.parametrize("umask", [0o077, 0o022])
+def test_attachment_permissions_cover_fresh_board_parents(kanban_home, umask):
+    root = kb.attachments_root(board="fresh")
+    missing = []
+    ancestor = root
+    while not ancestor.exists():
+        missing.append(ancestor)
+        ancestor = ancestor.parent
+    ancestor_mode = stat.S_IMODE(ancestor.stat().st_mode)
+    previous_umask = os.umask(umask)
+    try:
+        dest = kb._prepare_attachment_dir("task", board="fresh")
+    finally:
+        os.umask(previous_umask)
+    for directory in [*missing, dest]:
+        assert stat.S_IMODE(directory.stat().st_mode) == 0o750
+    assert stat.S_IMODE(ancestor.stat().st_mode) == ancestor_mode
+
+
+@pytest.mark.skipif(
+    os.name != "posix" or getattr(os, "O_PATH", getattr(os, "O_SEARCH", None)) is None,
+    reason="POSIX search-only directory descriptors",
+)
+@pytest.mark.parametrize("parent_mode", [0o111, 0o711])
+def test_prepare_attachment_dir_traverses_search_only_ancestor(tmp_path, monkeypatch, parent_mode):
+    parent = tmp_path / "search_only"
+    writable = parent / "board"
+    writable.mkdir(parents=True, mode=0o750)
+    root = writable / "attachments"
+    monkeypatch.setattr(kb, "attachments_root", lambda board=None: root)
+    search_flag = getattr(os, "O_PATH", getattr(os, "O_SEARCH", None))
+    traverse_flags = search_flag | os.O_DIRECTORY | os.O_NOFOLLOW
+    chmod_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    original_open, original_fchmod = os.open, os.fchmod
+    opens, chmods, fd_flags = [], [], {}
+
+    def tracked_open(path, flags, mode=0o777, *, dir_fd=None):
+        fd = original_open(path, flags, mode, dir_fd=dir_fd)
+        opens.append((path, flags, dir_fd))
+        fd_flags[fd] = flags
+        return fd
+
+    def tracked_fchmod(fd, mode):
+        chmods.append((fd_flags[fd], mode))
+        return original_fchmod(fd, mode)
+
+    monkeypatch.setattr(os, "open", tracked_open)
+    monkeypatch.setattr(os, "fchmod", tracked_fchmod)
+    try:
+        if os.geteuid() != 0:
+            os.chmod(parent, parent_mode)
+        dest = kb._prepare_attachment_dir("task")
+        assert (parent.name, traverse_flags) in [(path, flags) for path, flags, _ in opens]
+        assert all(dir_fd is not None for path, _, dir_fd in opens if path != "/")
+        assert chmods == [(chmod_flags, 0o750), (chmod_flags, 0o750)]
+        assert dest == root.resolve() / "task"
+        assert stat.S_IMODE(root.stat().st_mode) == 0o750
+        assert stat.S_IMODE(dest.stat().st_mode) == 0o750
+
+        opens.clear()
+        assert kb._prepare_attachment_dir("task") == dest
+        assert opens[-1][:2] == (dest.name, traverse_flags)
+        assert all(flags == traverse_flags for _, flags, _ in opens)
+        assert all(dir_fd is not None for path, _, dir_fd in opens if path != "/")
+        assert len(chmods) == 2  # Existing directories must not be chmod-ed.
+    finally:
+        os.chmod(parent, 0o700)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink and no-follow regression")
+@pytest.mark.parametrize("dangling", [False, True])
+def test_attachment_root_symlink_is_rejected(kanban_home, tmp_path, monkeypatch, dangling):
+    root = kb.attachments_root()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    external = tmp_path / "external"
+    if not dangling:
+        external.mkdir(mode=0o700)
+    root.symlink_to(external, target_is_directory=True)
+
+    def unexpected_fchmod(*args, **kwargs):
+        pytest.fail("symlinked attachment root reached fchmod")
+
+    monkeypatch.setattr(os, "fchmod", unexpected_fchmod)
+    with pytest.raises(ValueError, match="symlink"):
+        kb._prepare_attachment_dir("task")
+    assert root.is_symlink()
+    if dangling:
+        assert not external.exists()
+    else:
+        assert stat.S_IMODE(external.stat().st_mode) == 0o700
+        assert not list(external.iterdir())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink and no-follow regression")
+def test_attachment_ancestor_symlink_swap_before_open_is_rejected(tmp_path, monkeypatch):
+    parent = tmp_path / "managed"
+    ancestor = parent / "existing"
+    ancestor.mkdir(parents=True)
+    root = ancestor / "missing" / "attachments"
+    monkeypatch.setenv("HERMES_KANBAN_ATTACHMENTS_ROOT", str(root))
+    external = tmp_path / "external"
+    external.mkdir(mode=0o700)
+    external_ancestor = external / ancestor.name
+    external_ancestor.mkdir(mode=0o700)
+    original_open = os.open
+    swapped = False
+
+    def open_then_swap(path, flags, mode=0o777, *, dir_fd=None):
+        nonlocal swapped
+        # Also intercept the old multi-component open so the vulnerable code
+        # would reach mkdir through the substituted intermediate ancestor.
+        if not swapped and (path == ancestor or (path == parent.name and dir_fd is not None)):
+            parent.rename(parent.with_name("original-managed"))
+            parent.symlink_to(external, target_is_directory=True)
+            swapped = True
+        return original_open(path, flags, mode, dir_fd=dir_fd)
+
+    def unexpected_mutation(*args, **kwargs):
+        pytest.fail("replaced attachment ancestor reached mkdir or fchmod")
+
+    monkeypatch.setattr(os, "open", open_then_swap)
+    monkeypatch.setattr(os, "mkdir", unexpected_mutation)
+    monkeypatch.setattr(os, "fchmod", unexpected_mutation)
+    with pytest.raises((OSError, ValueError)):
+        kb._prepare_attachment_dir("task")
+    assert swapped
+    assert parent.is_symlink()
+    assert stat.S_IMODE(external.stat().st_mode) == 0o700
+    assert stat.S_IMODE(external_ancestor.stat().st_mode) == 0o700
+    assert list(external.iterdir()) == [external_ancestor]
+    assert not list(external_ancestor.iterdir())
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX symlink and no-follow regression")
+def test_attachment_root_symlink_swap_before_chmod_is_rejected(
+    kanban_home, tmp_path, monkeypatch,
+):
+    root = kb.attachments_root()
+    root.parent.mkdir(parents=True, exist_ok=True)
+    external = tmp_path / "external"
+    external.mkdir(mode=0o700)
+    original_mkdir = os.mkdir
+
+    def mkdir_then_swap(path, mode=0o777, *, dir_fd=None):
+        original_mkdir(path, mode, dir_fd=dir_fd)
+        if path == root.name and dir_fd is not None:
+            root.rename(root.with_name("original-attachments"))
+            root.symlink_to(external, target_is_directory=True)
+
+    def unexpected_fchmod(*args, **kwargs):
+        pytest.fail("replaced attachment root reached fchmod")
+
+    monkeypatch.setattr(os, "mkdir", mkdir_then_swap)
+    monkeypatch.setattr(os, "fchmod", unexpected_fchmod)
+    with pytest.raises((OSError, ValueError)):
+        kb._prepare_attachment_dir("task")
+    assert root.is_symlink()
+    assert stat.S_IMODE(external.stat().st_mode) == 0o700
+    assert not list(external.iterdir())

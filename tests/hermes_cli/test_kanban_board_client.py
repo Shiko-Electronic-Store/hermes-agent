@@ -91,3 +91,15 @@ def test_no_server_is_unavailable_not_a_crash(tmp_path):
 def test_the_board_accounts_uid_is_mandatory(uid):
     with pytest.raises(TypeError):
         BoardClient("/nonexistent/board.sock", expected_server_uid=uid)
+
+
+@pytest.mark.parametrize("timeout", [float("nan"), float("inf"), -float("inf"), 1e300,
+                                     10**1000, True, False, "30", None, 0, -1])
+def test_invalid_timeouts_are_rejected_before_connect(timeout):
+    with pytest.raises(ValueError, match="timeout"):
+        BoardClient("/nonexistent/board.sock", expected_server_uid=1, timeout=timeout)
+
+
+@pytest.mark.parametrize("timeout", [0.01, 60, 86400 * 365])
+def test_finite_supported_timeouts_are_accepted(timeout):
+    assert BoardClient("/unused", expected_server_uid=1, timeout=timeout).timeout == timeout

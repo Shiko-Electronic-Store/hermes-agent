@@ -8,6 +8,7 @@ late-bound via ``_kb`` (import-cycle breaking) so monkeypatching
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 import hashlib
 import random
 import re
@@ -1236,6 +1237,20 @@ def _main_db_file(conn: sqlite3.Connection) -> Optional[str]:
     return None
 
 
+# Guards are request/context-local AND tied to one exact connection. They never
+# turn a kernel operation into a nested transaction.
+_WRITE_GUARD = ContextVar("kanban_write_guard", default=None)
+
+
+@contextlib.contextmanager
+def write_txn_guard(conn, before, after=None):
+    token = _WRITE_GUARD.set((conn, before, after))
+    try:
+        yield
+    finally:
+        _WRITE_GUARD.reset(token)
+
+
 @contextlib.contextmanager
 def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
     """IMMEDIATE write transaction; a claim CAS inside is atomic — at most one
@@ -1271,8 +1286,13 @@ def write_txn(conn: sqlite3.Connection, *, allow_nested: bool = False):
 
     _execute_boundary_with_retry(conn, "BEGIN IMMEDIATE")
     try:
+        guard = _WRITE_GUARD.get()
+        if guard is not None and guard[0] is conn:
+            guard[1]()  # BEGIN IMMEDIATE already owns the writer lock.
         yield conn
-    except Exception:
+        if guard is not None and guard[0] is conn and guard[2] is not None:
+            guard[2]()
+    except BaseException:
         # SQLite may already have auto-rolled-back (EIO, contention, corruption);
         # don't let this secondary failure shadow the real one.
         with contextlib.suppress(sqlite3.OperationalError):

@@ -8,6 +8,7 @@ server and collect operator requests or run tokens. ``expected_server_uid`` is t
 """
 from __future__ import annotations
 
+import math
 import socket
 from pathlib import Path
 from typing import Any, Optional
@@ -45,6 +46,9 @@ class BoardClient:
     def __init__(self, socket_path: Path | str, *, expected_server_uid: int, timeout: float = 60.0):
         if isinstance(expected_server_uid, bool) or not isinstance(expected_server_uid, int):
             raise TypeError("expected_server_uid must be the board account's uid")
+        if (isinstance(timeout, bool) or not isinstance(timeout, (int, float))
+                or not 0 < timeout <= 86400 * 365 or not math.isfinite(timeout)):
+            raise ValueError("timeout must be a finite positive number no greater than one year")
         self.socket_path = str(socket_path)
         self.expected_server_uid = expected_server_uid
         self.timeout = timeout
@@ -75,7 +79,7 @@ class BoardClient:
         sock = self._connect()
         try:
             send_frame(sock, request)
-            reply = recv_frame(sock)
+            reply = recv_frame(sock, timeout_s=self.timeout)
         finally:
             sock.close()
         if not isinstance(reply, dict):
