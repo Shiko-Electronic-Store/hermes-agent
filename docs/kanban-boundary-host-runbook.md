@@ -107,7 +107,8 @@ Run pre-cutover Hermes CLI commands in the existing service home/root context. B
 
 ```bash
 sudo install -d -o root -g root -m 0700 '<BACKUP_DIR>'
-sudo test -e '<KANBAN_HOME>/ESTOP'  # exit 0: exists; exit 1: absent; investigate other errors
+sudo test -e '<PREVIOUS_KANBAN_HOME>/ESTOP'  # original active root; same as <KANBAN_HOME> when not relocating
+# exit 0: exists; exit 1: absent; investigate other errors
 ```
 
 Write the manifest as an operator/root-only file (mode `0600`); do not source it as shell code. Record the original service account and absolute Hermes home, the gateway's `<AGENT_HERMES_HOME>`, `/var/lib/hermes-board/.hermes`, and every affected served-profile home. For each, inspect and record its pause state using the installed Hermes pause/status mechanism; record a nonexistent home as absent. Stop if the state cannot be determined. For every affected `config.yaml`, save its path and the exact pre-cutover `kanban.dispatch_in_gateway` value, including whether the key or file was absent, before changing it. Preserve the original config files securely too.
@@ -130,11 +131,11 @@ Add equivalent pre-state and mutation entries for each affected profile home. Re
 
 ```bash
 sudo -u '<AGENT_USER>' env HERMES_HOME='<AGENT_HERMES_HOME>' \
-  HERMES_KANBAN_HOME='<KANBAN_HOME>' '<HERMES_CLI>' pause
+  HERMES_KANBAN_HOME='<PREVIOUS_KANBAN_HOME>' '<HERMES_CLI>' pause
 # After success, set cutover_paused_agent_home=yes in the manifest.
 # Create the board-root pause only when the manifest records it was absent:
 if sudo grep -Fxq 'estop_preexisting=no' '<BACKUP_DIR>/pre-cutover-state.txt'; then
-  sudo touch '<KANBAN_HOME>/ESTOP'
+  sudo touch '<PREVIOUS_KANBAN_HOME>/ESTOP'
   # After success, set cutover_created_estop=yes in the manifest.
 fi
 hermes kanban list
@@ -149,16 +150,16 @@ Alternatively disable the old gateway dispatcher with `kanban.dispatch_in_gatewa
 sudo systemctl stop '<GATEWAY_SERVICE>'
 sudo systemctl is-active '<GATEWAY_SERVICE>'  # expect inactive
 sudo install -d -o root -g root -m 0700 '<BACKUP_DIR>'
-sudo getfacl -R -p '<KANBAN_HOME>' | sudo tee '<BACKUP_DIR>/kanban-acls.txt' >/dev/null
+sudo getfacl -R -p '<PREVIOUS_KANBAN_HOME>' | sudo tee '<BACKUP_DIR>/kanban-acls.txt' >/dev/null
 sudo systemctl cat '<GATEWAY_SERVICE>' | sudo tee '<BACKUP_DIR>/gateway-unit.txt' >/dev/null
 ```
 
-Securely preserve the original config files, unit/drop-ins, ownership/modes, pause state, group memberships, and any original `HERMES_KANBAN_HOME` setting in `<BACKUP_DIR>`. Config backups may contain secrets: do not paste their contents or logs into chat. If the original root is below an agent-owned home, copy the drained tree to `<KANBAN_HOME>` in a neutral location before Phase 4 and point every consumer there. Preserve the original tree for rollback; do not use an agent-controlled symlink as the migration.
+Securely preserve the original config files, unit/drop-ins, ownership/modes, pause state, group memberships, and any original `HERMES_KANBAN_HOME` setting in `<BACKUP_DIR>`. Config backups may contain secrets: do not paste their contents or logs into chat. If the original root is below an agent-owned home, copy the drained tree from `<PREVIOUS_KANBAN_HOME>` to `<KANBAN_HOME>` in a neutral location before Phase 4 and point every consumer there. This carries `<PREVIOUS_KANBAN_HOME>/ESTOP` into `<KANBAN_HOME>/ESTOP`, so the manifest's `estop_preexisting` and `cutover_created_estop` entries describe both Phase 8's destination ESTOP and Phase 10's original-root ESTOP. If `<KANBAN_HOME>` already has an unexpected pre-existing `ESTOP`, stop and inspect before overwriting. Preserve the original tree for rollback; do not use an agent-controlled symlink as the migration.
 
-Use SQLite's online backup API for each DB, including named boards. A raw copy of a live WAL database without its transaction state is not a consistent backup. Run the following with the actual original root if relocation has not yet happened:
+Use SQLite's online backup API for each DB, including named boards. A raw copy of a live WAL database without its transaction state is not a consistent backup. Run the following against the active original root before relocation:
 
 ```bash
-sudo '<HERMES_PYTHON>' - '<KANBAN_HOME>' '<BACKUP_DIR>' <<'PY'
+sudo '<HERMES_PYTHON>' - '<PREVIOUS_KANBAN_HOME>' '<BACKUP_DIR>' <<'PY'
 import contextlib
 import os
 import sqlite3
@@ -603,7 +604,7 @@ For missing WAL/SHM, verify that the server has opened the selected board and re
 
 Rollback returns to the previous trust model: the prior service user regains direct board writes. Keep services stopped while changing routing/ownership. Do not run old and boundary dispatchers together.
 
-1. Consult `<BACKUP_DIR>/pre-cutover-state.txt` before changing pause state. Pause dispatch with `<KANBAN_HOME>/ESTOP`; if rollback creates a missing ESTOP, record `rollback_created_estop=yes` in that manifest after success. Preserve an existing ESTOP. Record any additional rollback home pauses with their prior state and a separate mutation flag; never resume a home that was already paused. Drain/reclaim any newly started runs deliberately. Stop dashboards/CLI writers and detached workers as in Phase 3. Save a fresh consistent post-cutover backup before deciding whether to restore older data.
+1. Consult `<BACKUP_DIR>/pre-cutover-state.txt` before changing pause state. Check whether `<KANBAN_HOME>/ESTOP` already exists before creating it to pause dispatch at the active boundary root; preserve an existing ESTOP. If rollback creates a missing ESTOP, record `rollback_created_estop=yes` in that manifest after success. Record any additional rollback home pauses with their prior state and a separate mutation flag; never resume a home that was already paused. Drain/reclaim any newly started runs deliberately. Stop dashboards/CLI writers and detached workers as in Phase 3. Save a fresh consistent post-cutover backup before deciding whether to restore older data.
 2. Stop gateway and board server, then disable the board unit:
 
    ```bash
@@ -644,7 +645,8 @@ Rollback returns to the previous trust model: the prior service user regains dir
      sudo -u '<PREVIOUS_SERVICE_USER>' env HERMES_HOME='<PREVIOUS_SERVICE_HERMES_HOME>' \
        HERMES_KANBAN_HOME='<PREVIOUS_KANBAN_HOME>' '<HERMES_CLI>' resume
    fi
-   # Use the restored active root if relocation has been reversed.
+   # After reversing relocation, use the restored active root. Without relocation,
+   # <KANBAN_HOME> == <PREVIOUS_KANBAN_HOME>, so this targets the same ESTOP path.
    if sudo grep -Fxq 'estop_preexisting=no' '<BACKUP_DIR>/pre-cutover-state.txt' && \
       { sudo grep -Fxq 'cutover_created_estop=yes' '<BACKUP_DIR>/pre-cutover-state.txt' || \
         sudo grep -Fxq 'rollback_created_estop=yes' '<BACKUP_DIR>/pre-cutover-state.txt'; }; then
