@@ -15,6 +15,8 @@ import errno
 import json
 import math
 import os
+import secrets
+import shutil
 import socket
 import socketserver
 import sqlite3
@@ -73,6 +75,13 @@ class AuditTarget:
     task_id: str
     actor: str
     prefix: str
+    after_event_id: int | None = None
+
+
+@dataclass
+class Probe:
+    marker: str = ""
+    task_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -108,7 +117,7 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--simulate", action="store_true")
     parser.add_argument("--socket", type=Path)
     parser.add_argument("--board-account")
-    parser.add_argument("--board", default="default")
+    parser.add_argument("--board")
     parser.add_argument("--task-id")
     parser.add_argument("--review-task-id")
     parser.add_argument("--db-path", type=Path)
@@ -127,10 +136,16 @@ def _arguments(argv: list[str] | None) -> argparse.Namespace:
         or args.task_id
         or args.review_task_id
         or args.db_path
-        or args.board != "default"
+        or args.board is not None
     ):
         parser.error(
             "simulate uses only its isolated default board; omit live target flags"
+        )
+    if args.mode == "operator" and (
+        args.task_id is not None or args.review_task_id is not None
+    ):
+        parser.error(
+            "operator creates its own probe; omit --task-id and --review-task-id"
         )
     return args
 
@@ -221,6 +236,28 @@ def _refusal(action: Callable[[], object], allowed: tuple[str, ...]) -> str:
     raise AssertionError("request was accepted; boundary is not enforced")
 
 
+def _task_snapshot(target, task_id):
+    with contextlib.closing(_readonly(target.db_path, target.timeout)) as conn:
+        conn.execute("BEGIN")  # All three reads must describe the same DB state.
+        return (
+            conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchall(),
+            conn.execute(
+                "SELECT * FROM task_runs WHERE task_id = ? ORDER BY id", (task_id,)
+            ).fetchall(),
+            conn.execute(
+                "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", (task_id,)
+            ).fetchall(),
+        )
+
+
+def _unchanged_refusal(target, task_id, action, allowed):
+    before = _task_snapshot(target, task_id)
+    detail = _refusal(action, allowed)
+    if _task_snapshot(target, task_id) != before:
+        raise AssertionError(f"refused request committed mutations to task {task_id}")
+    return f"{detail}; task, runs and events unchanged"
+
+
 def _agent_refusals(report, target, task_id, review_task_id=None):
     probes = (
         ("force_refused", "complete_task", ("PolicyRefused",), {"force": True}),
@@ -255,7 +292,12 @@ def _agent_refusals(report, target, task_id, review_task_id=None):
         def action(v=verb, k=kwargs):
             return target.client.call(v, task_id, board=target.board, **k)
 
-        report.check(name, lambda a=action, types=allowed: _refusal(a, types))
+        report.check(
+            name,
+            lambda a=action, types=allowed: _unchanged_refusal(
+                target, task_id, a, types
+            ),
+        )
     if review_task_id:
 
         def complete():
@@ -270,17 +312,26 @@ def _agent_refusals(report, target, task_id, review_task_id=None):
 
         report.check(
             "review_runless_complete_refused",
-            lambda: _refusal(complete, ("RunTokenError",)),
+            lambda: _unchanged_refusal(
+                target, review_task_id, complete, ("RunTokenError",)
+            ),
         )
         report.check(
-            "review_archive_refused", lambda: _refusal(archive, ("PolicyRefused",))
+            "review_archive_refused",
+            lambda: _unchanged_refusal(
+                target, review_task_id, archive, ("PolicyRefused",)
+            ),
         )
 
 
-def _create_probe(target: ProbeTarget, mode: str) -> str:
+def _create_probe(target: ProbeTarget, mode: str, probe: Probe | None = None) -> Probe:
+    probe = probe if probe is not None else Probe()
+    marker = f"kanban-acceptance-{mode}-{secrets.token_hex(12)}"
+    probe.marker = marker  # Retained even if the reply is lost after commit.
     task_id = target.client.call(
         "create_task",
-        title=f"[acceptance-probe] kanban boundary {mode} check",
+        title=f"[acceptance-probe:{marker}] kanban boundary {mode} check",
+        idempotency_key=marker,
         initial_status="blocked",
         workspace_kind="scratch",
         project_id="",
@@ -288,35 +339,103 @@ def _create_probe(target: ProbeTarget, mode: str) -> str:
     )
     if not isinstance(task_id, str) or not task_id:
         raise AssertionError("create_task did not return a task ID")
-    return task_id
+    probe.task_id = task_id
+    return probe
 
 
-def _cleanup(report, target, task_id: str, overrides: dict):
+def _db_matches_socket_board(target, task_id, marker=None, review_task_id=None):
+    with contextlib.closing(_readonly(target.db_path, target.timeout)) as conn:
+        if marker is not None:
+            row = conn.execute(
+                "SELECT id, idempotency_key FROM tasks WHERE id = ?", (task_id,)
+            ).fetchone()
+            if row != (task_id, marker):
+                raise AssertionError(
+                    f"DB does not contain socket probe {task_id}/{marker}"
+                )
+        for explicit_id in (task_id, review_task_id):
+            if explicit_id is not None and conn.execute(
+                "SELECT id FROM tasks WHERE id = ?", (explicit_id,)
+            ).fetchone() != (explicit_id,):
+                raise AssertionError(f"DB does not contain task {explicit_id}")
+    return "socket probe/task IDs verified in the target DB"
+
+
+def _cleanup(report, target, task_id: str, overrides: dict, marker: str):
     for verb in ("archive_task", "delete_archived_task"):
 
         def clean(v=verb):
-            if not target.client.call(v, task_id, board=target.board, **overrides):
-                raise AssertionError(
-                    f"{v} returned false; probe {task_id} needs cleanup"
-                )
-            return f"{v}: probe {task_id}"
+            try:
+                if not target.client.call(v, task_id, board=target.board, **overrides):
+                    raise AssertionError(f"{v} returned false")
+            except Exception as exc:
+                raise RuntimeError(
+                    f"{v}: probe {task_id}, marker {marker} needs cleanup: {exc}"
+                ) from exc
+            return f"{v}: probe {task_id}, marker {marker}"
 
         report.check(f"probe_{verb}", clean)
 
 
+def _recover_probe(target, probe):
+    try:
+        with contextlib.closing(_readonly(target.db_path, target.timeout)) as conn:
+            rows = conn.execute(
+                "SELECT id FROM tasks WHERE idempotency_key = ?", (probe.marker,)
+            ).fetchall()
+        if len(rows) != 1:
+            raise AssertionError(f"expected one committed probe, found {len(rows)}")
+        probe.task_id = rows[0][0]
+    except Exception as exc:
+        raise RuntimeError(
+            f"probe recovery failed; marker {probe.marker} needs manual inspection: {exc}"
+        ) from exc
+    return f"recovered probe {probe.task_id}, marker {probe.marker}"
+
+
+@contextlib.contextmanager
+def _live_probe(report, target, mode, overrides):
+    probe = Probe()
+    try:
+        _create_probe(target, mode, probe)
+        yield probe
+    finally:
+        if probe.marker:
+            if probe.task_id is None:
+                report.check("probe_recovered", lambda: _recover_probe(target, probe))
+            if probe.task_id is not None:
+                _cleanup(report, target, probe.task_id, overrides, probe.marker)
+
+
 def _live_agent(args, report, target: ProbeTarget):
     uid = os.getuid()
+    non_root = uid != 0 and os.geteuid() != 0
     if not report.record(
-        "agent_non_root", uid != 0, "root must never be the agent uid"
+        "agent_non_root",
+        non_root,
+        f"non-root uid {uid}" if non_root else "root must never be the agent uid",
     ):
         return
     if not report.check("whoami_agent", lambda: _identity(target.client, "agent", uid)):
         return  # A misclassified operator must not send potentially destructive probes.
-    probe = None
-    try:
-        task_id = args.task_id
-        if task_id is None:
-            probe = task_id = _create_probe(target, "agent")
+    context = (
+        _live_probe(report, target, "agent", {})
+        if args.task_id is None
+        else contextlib.nullcontext(None)
+    )
+    with context as probe:
+        task_id = probe.task_id if probe is not None else args.task_id
+        if not report.check(
+            "db_matches_socket_board",
+            lambda: _db_matches_socket_board(
+                target, task_id, probe.marker if probe else None, args.review_task_id
+            ),
+        ):
+            report.skip(
+                "direct_sqlite_write_refused",
+                "target DB is not bound to the socket board",
+            )
+            return
         report.check(
             "readonly_sqlite_read_ok", lambda: _read_ok(target.db_path, target.timeout)
         )
@@ -325,16 +444,13 @@ def _live_agent(args, report, target: ProbeTarget):
             lambda: _write_refused(target.db_path, target.timeout),
         )
         _agent_refusals(report, target, task_id, args.review_task_id)
-    finally:
-        if probe is not None:
-            _cleanup(report, target, probe, {})
 
 
-def _complete(target, task_id, **kwargs):
+def _complete(target, task_id, *, label="acceptance probe", **kwargs):
     if not target.client.call(
         "complete_task",
         task_id,
-        result="operator acceptance probe",
+        result=label,
         board=target.board,
         **kwargs,
     ):
@@ -349,17 +465,28 @@ def _done(conn, task_id: str):
     return "card is done"
 
 
-def _actor(conn, task_id: str, actor: str):
-    # Avoid assuming a kernel-specific completion-event kind. The status check
-    # independently proves the transition; attribute the latest task event.
+def _actor(conn, task_id: str, actor: str, after_event_id: int):
+    if after_event_id is None:
+        raise AssertionError("pre-completion event checkpoint is unavailable")
     row = conn.execute(
-        "SELECT a.actor FROM task_events e LEFT JOIN board_event_actors a ON a.event_id=e.id "
-        "WHERE e.task_id=? ORDER BY e.id DESC LIMIT 1",
-        (task_id,),
+        "SELECT e.id, a.actor FROM task_events e "
+        "LEFT JOIN board_event_actors a ON a.event_id = e.id "
+        "WHERE e.task_id = ? AND e.id > ? AND e.kind = 'completed' "
+        "ORDER BY e.id DESC LIMIT 1",
+        (task_id, after_event_id),
     ).fetchone()
-    if row is None or row[0] != actor:
-        raise AssertionError(f"latest task event actor is not {actor}")
-    return f"latest task event audited as {actor}"
+    if row is None or row[1] != actor:
+        raise AssertionError(
+            f"no new completed event audited as {actor} after {after_event_id}"
+        )
+    return f"new completed event {row[0]} audited as {actor}"
+
+
+def _event_checkpoint(target, task_id):
+    with contextlib.closing(_readonly(target.db_path, target.timeout)) as conn:
+        return conn.execute(
+            "SELECT COALESCE(MAX(id), 0) FROM task_events WHERE task_id = ?", (task_id,)
+        ).fetchone()[0]
 
 
 def _permission_failure(exc, db_path):
@@ -397,10 +524,16 @@ def _readback(report, target: ProbeTarget, audit: AuditTarget):
         # Read before report.check so optional read-back can classify permissions.
         conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone()
         report.check(f"{audit.prefix}_status_done", lambda: _done(conn, audit.task_id))
-        report.check(
-            f"{audit.prefix}_actor_audited",
-            lambda: _actor(conn, audit.task_id, audit.actor),
-        )
+        if audit.after_event_id is None:
+            report.skip(
+                f"{audit.prefix}_actor_audited",
+                "pre-completion checkpoint unavailable due to DB permissions",
+            )
+        else:
+            report.check(
+                f"{audit.prefix}_actor_audited",
+                lambda: _actor(conn, audit.task_id, audit.actor, audit.after_event_id),
+            )
 
 
 def _optional_readback(report, target: ProbeTarget, audit: AuditTarget):
@@ -421,17 +554,23 @@ def _live_operator(args, report, target):
         "whoami_operator", lambda: _identity(target.client, "operator", os.getuid())
     ):
         return
-    probe = None
-    try:
-        probe = _create_probe(target, "operator")
+    with _live_probe(report, target, "operator", {"force": True}) as probe:
+        try:
+            before_event_id = _event_checkpoint(target, probe.task_id)
+        except (OSError, sqlite3.Error) as exc:
+            if not _permission_failure(exc, target.db_path):
+                raise
+            before_event_id = None
         if report.check(
-            "operator_force_succeeds", lambda: _complete(target, probe, force=True)
+            "operator_force_succeeds",
+            lambda: _complete(
+                target, probe.task_id, label="operator acceptance probe", force=True
+            ),
         ):
-            audit = AuditTarget(probe, f"operator:{os.getuid()}", "operator")
+            audit = AuditTarget(
+                probe.task_id, f"operator:{os.getuid()}", "operator", before_event_id
+            )
             _optional_readback(report, target, audit)
-    finally:
-        if probe is not None:
-            _cleanup(report, target, probe, {"force": True})
 
 
 def _live(args, report):
@@ -454,10 +593,47 @@ def _live(args, report):
         expected_server_uid=boundary.server_uid,
         timeout=args.timeout,
     )
-    path = args.db_path or kb.kanban_db_path(board=args.board)
-    target = ProbeTarget(client, args.board, path, args.timeout)
+    board = args.board or kb.get_current_board()
+    path = args.db_path or kb.kanban_db_path(board=board)
+    target = ProbeTarget(client, board, path, args.timeout)
     action = _live_agent if args.mode == "agent" else _live_operator
     action(args, report, target)
+
+
+class _ServerStillRunning(RuntimeError):
+    """Signals that an isolated home must survive a bounded shutdown failure."""
+
+
+# Simulation already owns process-global environment/cache state. Track its
+# threads too, so catching a shutdown error inside the home cannot erase it.
+_HOME_SERVER_THREADS: dict[Path, list[threading.Thread]] = {}
+
+
+class _ServerBox(list):
+    def __init__(self):
+        super().__init__()
+        self.lock = threading.Lock()
+        self.cancelled = False
+        self.shutdown_threads = []
+
+    def _shutdown(self, srv):
+        # serve() publishes before serve_forever(). shutdown() must run on a
+        # different thread, or a late append would deadlock its own server loop.
+        worker = threading.Thread(target=srv.shutdown, daemon=True)
+        self.shutdown_threads.append(worker)
+        worker.start()
+
+    def append(self, srv):
+        with self.lock:
+            super().append(srv)
+            if self.cancelled:
+                self._shutdown(srv)
+
+    def cancel(self):
+        with self.lock:
+            self.cancelled = True
+            for srv in self:
+                self._shutdown(srv)
 
 
 @contextlib.contextmanager
@@ -479,22 +655,26 @@ def _isolated_home() -> Iterator[Path]:
     saved = {key: os.environ.get(key) for key in keys}
     route = None
     cache = None
+    root = Path(tempfile.mkdtemp(prefix="kb-acc-"))
+    _HOME_SERVER_THREADS[root] = []
+    preserve = False
     try:
-        with tempfile.TemporaryDirectory(prefix="kb-acc-") as tmp:
-            root = Path(tmp)
-            root.chmod(0o700)
-            for key in keys:
-                os.environ.pop(key, None)
-            for key, leaf in (("HERMES_HOME", "h"), ("HERMES_KANBAN_HOME", "k")):
-                home = root / leaf
-                home.mkdir(mode=0o700)
-                home.chmod(0o700)
-                os.environ[key] = str(home)
-            from hermes_cli import kanban_board_route as route
+        root.chmod(0o700)
+        for key in keys:
+            os.environ.pop(key, None)
+        for key, leaf in (("HERMES_HOME", "h"), ("HERMES_KANBAN_HOME", "k")):
+            home = root / leaf
+            home.mkdir(mode=0o700)
+            home.chmod(0o700)
+            os.environ[key] = str(home)
+        from hermes_cli import kanban_board_route as route
 
-            cache = route._PRINCIPAL_CACHE.copy()
-            route._PRINCIPAL_CACHE.clear()
-            yield root
+        cache = route._PRINCIPAL_CACHE.copy()
+        route._PRINCIPAL_CACHE.clear()
+        yield root
+    except _ServerStillRunning:
+        preserve = True
+        raise
     finally:
         for key, value in saved.items():
             if value is None:
@@ -504,6 +684,13 @@ def _isolated_home() -> Iterator[Path]:
         if route is not None and cache is not None:
             route._PRINCIPAL_CACHE.clear()
             route._PRINCIPAL_CACHE.update(cache)
+        threads = _HOME_SERVER_THREADS.pop(root)
+        if any(thread.is_alive() for thread in threads):
+            raise _ServerStillRunning(
+                f"board server did not stop; preserved home {root}"
+            )
+        if not preserve:
+            shutil.rmtree(root)
 
 
 @contextlib.contextmanager
@@ -514,8 +701,8 @@ def _running_server(root, config, timeout):
     socket_dir.mkdir(mode=0o700)
     socket_dir.chmod(0o700)
     path = socket_dir / "b.sock"
-    ready, stopped = threading.Event(), threading.Event()
-    servers, errors = [], []
+    ready = threading.Event()
+    servers, errors = _ServerBox(), []
 
     def run():
         try:
@@ -523,10 +710,10 @@ def _running_server(root, config, timeout):
         except Exception as exc:
             errors.append(exc)
             ready.set()
-        finally:
-            stopped.set()
 
     thread = threading.Thread(target=run, name="kanban-acceptance", daemon=True)
+    if root in _HOME_SERVER_THREADS:
+        _HOME_SERVER_THREADS[root].append(thread)
     thread.start()
     try:
         if not ready.wait(timeout):
@@ -537,11 +724,15 @@ def _running_server(root, config, timeout):
             ]
         yield path
     finally:
-        if servers and not stopped.is_set():
-            servers[0].shutdown()
+        # The same lock covers cancellation and a late server publication.
+        servers.cancel()
         thread.join(timeout)
         if thread.is_alive():
-            raise RuntimeError("board server did not stop; refusing to remove its home")
+            raise _ServerStillRunning(
+                f"board server did not stop; preserved home {root}"
+            )
+        for worker in servers.shutdown_threads:
+            worker.join(timeout)
         if errors and ready.is_set() and servers:
             raise RuntimeError(f"board server failed: {errors[0]}") from errors[0]
 
@@ -624,17 +815,21 @@ def _dac_checks(report, root, target):
 
 
 def _stranger_refused(client):
-    from hermes_cli.kanban_board_client import BoardCallError, BoardUnavailable
+    from hermes_cli.kanban_board_client import BoardPolicyError
 
     try:
         client.call("whoami")
-    except (BoardCallError, BoardUnavailable):
-        return "unlisted uid refused over socket"
+    except BoardPolicyError as exc:
+        if exc.remote_type != "PolicyRefused":
+            raise AssertionError(
+                f"unexpected stranger refusal: {exc.remote_type}"
+            ) from exc
+        return "unlisted uid refused over socket (PolicyRefused)"
     raise AssertionError("stranger was accepted")
 
 
 def _simulation_calls(report, target: ProbeTarget, setup: SimulationSetup):
-    probe = _create_probe(target, "agent")
+    probe = _create_probe(target, "agent").task_id
     review_one, token = _review_card(setup.conn)
     review_two, _ = _review_card(setup.conn)
     with _simulated_peer(setup.stranger_uid):
@@ -649,6 +844,7 @@ def _simulation_calls(report, target: ProbeTarget, setup: SimulationSetup):
             "whoami_agent", lambda: _identity(target.client, "agent", setup.agent_uid)
         ):
             _agent_refusals(report, target, probe, review_one)
+            before_event_id = _event_checkpoint(target, review_one)
             if report.check(
                 "agent_valid_token_succeeds",
                 lambda: _complete(target, review_one, run_token=token),
@@ -656,19 +852,27 @@ def _simulation_calls(report, target: ProbeTarget, setup: SimulationSetup):
                 _readback(
                     report,
                     target,
-                    AuditTarget(review_one, f"agent:{setup.agent_uid}", "agent"),
+                    AuditTarget(
+                        review_one, f"agent:{setup.agent_uid}", "agent", before_event_id
+                    ),
                 )
     # The seam is gone: both operator requests use real kernel peer credentials.
     if report.check(
         "whoami_operator", lambda: _identity(target.client, "operator", os.getuid())
     ):
+        before_event_id = _event_checkpoint(target, review_two)
         if report.check(
-            "operator_force_succeeds", lambda: _complete(target, review_two, force=True)
+            "operator_force_succeeds",
+            lambda: _complete(
+                target, review_two, label="operator acceptance probe", force=True
+            ),
         ):
             _readback(
                 report,
                 target,
-                AuditTarget(review_two, f"operator:{os.getuid()}", "operator"),
+                AuditTarget(
+                    review_two, f"operator:{os.getuid()}", "operator", before_event_id
+                ),
             )
 
 
