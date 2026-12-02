@@ -412,6 +412,10 @@ def _dispatch_settings(raw: Any) -> Optional[dict]:
     enabled = settings.pop("enabled", True)
     if not isinstance(enabled, bool):
         raise ConfigError(f"dispatch.enabled must be true or false, not {enabled!r}")
+    from hermes_cli.kanban_board_dispatch import validate_dispatch_settings
+    problems = validate_dispatch_settings(settings)
+    if problems:
+        raise ConfigError("; ".join(problems))
     return settings if enabled else None
 
 
@@ -1141,22 +1145,45 @@ def _agent_gids(agent_uids: frozenset[int]) -> set[int]:
 
 
 def check_not_agent_writable(path: Path, config: BoardServerConfig) -> None:
-    """Refuse a board location an agent account could replace: ``path`` or any parent owned by an agent
-    uid, writable by an agent group, or world-writable without the sticky bit."""
+    """Refuse a board location an agent account could replace or redirect.
+
+    The path is walked as given (the server keeps using it unresolved), component by component with
+    ``lstat``: no component may be owned by an agent account, and no symlink may sit in a directory an
+    agent can write. Every directory above the location may be agent- or world-writable only with the
+    sticky bit, and only when the next component exists and is not the agent's; the location itself (or,
+    when it does not exist yet, the directory that will hold it) must not be writable by an agent at all."""
     agent_gids = _agent_gids(config.agent_uids)
-    current = Path(path).resolve()
-    for node in (current, *current.parents):
+
+    def agent_writable(st) -> bool:
+        return bool(st.st_mode & stat.S_IWOTH) or bool(st.st_mode & stat.S_IWGRP and st.st_gid in agent_gids)
+
+    target = Path(os.path.abspath(path))
+    parts = target.parts
+    nodes = [Path(*parts[:i]) for i in range(1, len(parts) + 1)]
+    seen = []
+    for node in nodes:
         try:
-            st = node.stat()
+            st = os.lstat(node)
         except FileNotFoundError:
-            continue
-        sticky = bool(st.st_mode & stat.S_ISVTX)
+            break
+        seen.append((node, st))
+    if len(seen) < len(nodes):  # the location (or a parent) does not exist yet: its creator is what matters
+        holder, holder_st = seen[-1]
+        if holder_st.st_uid in config.agent_uids or agent_writable(holder_st):
+            raise ConfigError(f"{holder} would hold {target} and an agent account can write it")
+    for index, (node, st) in enumerate(seen):
+        is_leaf = index == len(seen) - 1
         if st.st_uid in config.agent_uids:
             raise ConfigError(f"{node} is owned by an agent account; the board must not live under it")
-        if st.st_mode & stat.S_IWGRP and st.st_gid in agent_gids and not sticky:
-            raise ConfigError(f"{node} is writable by an agent account's group")
-        if st.st_mode & stat.S_IWOTH and not sticky:
-            raise ConfigError(f"{node} is world-writable")
+        if stat.S_ISLNK(st.st_mode) and index > 0 and agent_writable(seen[index - 1][1]):
+            raise ConfigError(f"{node} is a symlink in a directory an agent account can write")
+        if agent_writable(st):
+            sticky = bool(st.st_mode & stat.S_ISVTX)
+            if is_leaf or not sticky:
+                raise ConfigError(f"{node} is writable by an agent account (or by everyone)")
+    real = target.resolve()
+    if real != target:  # a symlink on the way: its target must pass the same checks
+        check_not_agent_writable(real, config)
 
 
 def check_board_locations(config: BoardServerConfig) -> None:
@@ -1303,8 +1330,7 @@ def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threa
         if config.dispatch is not None:
             from hermes_cli.kanban_board_dispatch import BoardDispatcher
             dispatcher = BoardDispatcher(config.dispatch)
-            if not dispatcher.start():
-                dispatcher = None
+            dispatcher.start()
         srv.dispatcher = dispatcher  # type: ignore[attr-defined]
         if server_box is not None:
             server_box.append(srv)

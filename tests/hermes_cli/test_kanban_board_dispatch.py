@@ -33,8 +33,10 @@ def conn(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
     kb._INITIALIZED_PATHS.clear()
     kb.init_db()
+    kbdisp._CHILDREN.clear()
     with kbc.connect() as c:
         yield c
+    kbdisp._CHILDREN.clear()
 
 
 def _row(conn, tid):
@@ -50,6 +52,9 @@ class _Child:
         capture["token"] = os.read(fd, 4096).decode()
         self._proc = _REAL_POPEN([sys.executable, "-c", "import time; time.sleep(5)"])
         self.pid = self._proc.pid
+
+    def poll(self):
+        return self._proc.poll()
 
 
 @pytest.fixture
@@ -73,7 +78,7 @@ def test_a_tick_claims_board_side_and_mints_the_token_before_the_spawn(conn, cap
     monkeypatch.setenv("OPENAI_API_KEY", "sk-board-should-not-leak")
     tid = kb.create_task(conn, title="build", assignee="default")
 
-    result = kbdisp.BoardDispatcher({}).tick_board("default")
+    result = kbdisp.BoardDispatcher({}).tick_once_for_board("default")
 
     assert tid in [t for t, _a, _w in result.spawned], result
     row = _row(conn, tid)
@@ -87,7 +92,7 @@ def test_a_tick_claims_board_side_and_mints_the_token_before_the_spawn(conn, cap
     assert env[kbdisp.TOKEN_FD_ENV] == str(capture["kwargs"]["pass_fds"][0])
     assert env["HERMES_KANBAN_TASK"] == tid and env["HERMES_KANBAN_RUN_ID"] == str(row["current_run_id"])
     assert "OPENAI_API_KEY" not in env, "the board server binds no agent or host secrets"
-    assert capture["argv"][1:] == ["-m", "hermes_cli.kanban_worker_client"]
+    assert capture["argv"][1:] == ["-P", "-m", "hermes_cli.kanban_worker_client"]
 
 
 def test_the_parent_keeps_no_copy_of_the_token_pipe(conn, capture):
@@ -246,7 +251,7 @@ def test_the_board_must_not_live_where_an_agent_can_write(tmp_path):
     others = bs.BoardServerConfig(operator_uids=frozenset({me}), agent_uids=frozenset({42001}))
     bs.check_not_agent_writable(board_dir, others)
     board_dir.chmod(0o777)
-    with pytest.raises(bs.ConfigError, match="world-writable"):
+    with pytest.raises(bs.ConfigError, match="writable"):
         bs.check_not_agent_writable(board_dir, others)
     board_dir.chmod(0o755)
 
@@ -278,3 +283,137 @@ def test_the_server_runs_its_dispatcher_and_stops_it(conn, monkeypatch, tmp_path
         thread.join(10)
         shutil.rmtree(folder, ignore_errors=True)
     assert not dispatcher.thread.is_alive()
+
+
+# --- review follow-ups ---------------------------------------------------------------------------------
+
+def test_agent_planted_code_in_the_workspace_never_runs_as_the_board_account(conn, tmp_path, monkeypatch):
+    """The worker client starts from a board-owned directory with -P: a hermes_bootstrap.py or a
+    shadow hermes_cli/ package in the agent's workspace is not on its sys.path."""
+    import time
+    workspace = tmp_path / "agent-workspace"
+    (workspace / "hermes_cli").mkdir(parents=True)
+    marker = tmp_path / "planted-ran"
+    payload = f"open({str(marker)!r}, 'w').write('ran')\n"
+    (workspace / "hermes_bootstrap.py").write_text(payload)
+    (workspace / "hermes_cli" / "__init__.py").write_text(payload)
+    tid = kb.create_task(conn, title="build", assignee="default", workspace_kind="dir",
+                         workspace_path=str(workspace))
+    monkeypatch.setattr(kbdisp.subprocess, "Popen", _REAL_POPEN)
+
+    kbdisp.BoardDispatcher({}).tick_once_for_board("default")
+
+    pid = _row(conn, tid)["worker_pid"]
+    assert pid
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline and kbdisp.reap_own_worker_clients() == [] and pid in kbdisp._CHILDREN:
+        time.sleep(0.2)
+    assert not marker.exists(), "agent-planted code ran as the board account"
+
+
+def test_the_worker_client_home_is_the_boards_not_the_agents(conn, capture):
+    kb.create_task(conn, title="build", assignee="default")
+
+    kbdisp.BoardDispatcher({}).tick_once_for_board("default")
+
+    env, home = capture["env"], kbdisp.client_home()
+    assert env["HERMES_HOME"] == str(home) and env["TMPDIR"].startswith(str(home))
+    assert env["HERMES_SCRATCH_DIR"].startswith(str(home)) and env["PYTHONSAFEPATH"] == "1"
+    assert env[kbdisp.OWNER_HOME_ENV] != str(home)
+    assert capture["argv"][-3:] == ["-P", "-m", "hermes_cli.kanban_worker_client"][-3:]
+    assert capture["kwargs"]["cwd"] == str(home)
+    assert oct(home.stat().st_mode & 0o777) == "0o700"
+
+
+def test_the_server_reaps_only_its_own_worker_clients(conn, capture):
+    from hermes_cli import kanban_db_dispatch as kbd
+    other = _REAL_POPEN([sys.executable, "-c", "pass"])
+    other.wait(10) if False else None
+    dispatcher = kbdisp.BoardDispatcher({})
+    original = kbd.reap_worker_zombies
+    try:
+        dispatcher.start()
+        assert kbd.reap_worker_zombies is kbdisp.reap_own_worker_clients
+        import time
+        time.sleep(0.5)
+        kbd.reap_worker_zombies()
+        assert other.wait(10) == 0, "a child the dispatcher did not spawn kept its own exit status"
+    finally:
+        dispatcher.shutdown()
+        kbd.reap_worker_zombies = original
+
+
+def test_the_dispatcher_lock_is_retried_and_unreadable_to_agents(conn, capture):
+    from gateway.kanban_watchers_common import _acquire_singleton_lock, _release_singleton_lock
+    lock = kb.kanban_home() / "kanban" / ".dispatcher.lock"
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    holder, state = _acquire_singleton_lock(lock)
+    assert state == "held"
+    dispatcher = kbdisp.BoardDispatcher({})
+    try:
+        assert dispatcher.tick() is None, "no dispatch while another process holds the lock"
+        _release_singleton_lock(holder)
+        assert dispatcher.tick() is not None, "the next tick takes the freed lock"
+        assert oct(lock.stat().st_mode & 0o777) == "0o600"
+    finally:
+        dispatcher.release()
+
+
+def test_an_estop_file_in_the_kanban_root_pauses_dispatch(conn, capture):
+    kb.create_task(conn, title="build", assignee="default")
+    (kb.kanban_home() / "ESTOP").write_text("operator")
+    dispatcher = kbdisp.BoardDispatcher({})
+    try:
+        assert dispatcher.tick() is None and "token" not in capture
+    finally:
+        dispatcher.release()
+        (kb.kanban_home() / "ESTOP").unlink()
+
+
+@pytest.mark.parametrize("body, needle", [
+    ("  default_assignee: 5\n", "default_assignee"),
+    ("  dispatch_interval_seconds: .nan\n", "dispatch_interval_seconds"),
+    ("  dispatch_interval_seconds: .inf\n", "dispatch_interval_seconds"),
+    ("  max_spawn: 0\n", "max_spawn"),
+    ("  dispach_interval: 5\n", "unknown dispatch setting"),
+])
+def test_bad_dispatch_settings_are_config_errors(tmp_path, body, needle):
+    path = tmp_path / "board-server.yaml"
+    path.write_text("operator_uids: [41001]\nagent_uids: [42001]\ndispatch:\n" + body)
+    path.chmod(0o644)
+    with pytest.raises(bs.ConfigError, match=needle):
+        bs.load_config(path)
+
+
+def test_a_board_dispatched_client_waits_for_an_absent_owner(monkeypatch):
+    from hermes_cli import kanban_worker_client as wc
+    from hermes_cli.gateway_client import GatewayUnavailableError
+    absent = GatewayUnavailableError("Gateway absent", "absent", "no_owner")
+    monkeypatch.setattr(wc, "_START_GATEWAY", False)
+    assert wc._owner_may_still_come(absent) is True
+    assert wc._owner_may_still_come(GatewayUnavailableError("x", "inaccessible", "unsafe")) is False
+    monkeypatch.setattr(wc, "_START_GATEWAY", True)
+    assert wc._owner_may_still_come(absent) is False
+
+
+def test_location_checks_cover_symlinks_sticky_leaves_and_missing_leaves(tmp_path):
+    me = os.getuid()
+    others = bs.BoardServerConfig(operator_uids=frozenset({me}), agent_uids=frozenset({42001}))
+    shared = tmp_path / "shared"
+    shared.mkdir()
+    shared.chmod(0o1777)
+    try:
+        # a sticky, world-writable leaf: anyone can still create files in it
+        with pytest.raises(bs.ConfigError, match="writable"):
+            bs.check_not_agent_writable(shared, others)
+        # a location that does not exist yet, inside a directory everyone can write
+        with pytest.raises(bs.ConfigError, match="would hold"):
+            bs.check_not_agent_writable(shared / "kanban-root", others)
+        # a symlink inside a directory everyone can write: whoever wrote it could repoint it
+        real = tmp_path / "real-root"
+        real.mkdir()
+        (shared / "link").symlink_to(real)
+        with pytest.raises(bs.ConfigError, match="symlink"):
+            bs.check_not_agent_writable(shared / "link", others)
+    finally:
+        shared.chmod(0o755)

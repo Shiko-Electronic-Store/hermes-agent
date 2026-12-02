@@ -81,7 +81,7 @@ async def run(params, board_db):
         # A restart also surfaces as a refused or reset dial, a failed handshake, or an answer
         # that never came.
         except (GatewayClientError, WebSocketException, OSError, TimeoutError) as exc:
-            if not restartable(exc):
+            if not restartable(exc) and not _owner_may_still_come(exc):
                 raise
             if claim.silent_for() >= OWNER_WAIT_S:
                 # WebSocket errors can embed remote bodies; only our own messages are quoted.
@@ -175,6 +175,15 @@ def _read_run_token():
         os.close(fd)
     token = b''.join(chunks).decode('ascii').strip()
     return token or None
+
+
+def _owner_may_still_come(exc):
+    """A client that may not start its owner (boundary mode) waits for an absent or starting one
+    within ``OWNER_WAIT_S`` instead of failing the attempt at once: the gateway is the agent
+    account's service and may be restarting between the claim and the dial."""
+    from hermes_cli.gateway_client import GatewayUnavailableError
+    return (not _START_GATEWAY and isinstance(exc, GatewayUnavailableError)
+            and exc.state in ('absent', 'starting'))
 
 
 def _may_start_gateway():
