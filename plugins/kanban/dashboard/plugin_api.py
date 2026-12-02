@@ -766,12 +766,12 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
             resume_status = kanban_db._retry_status_for_run(conn, task_id, prev["current_run_id"])
             if resume_status == "review":
                 effective_status = "review" if kanban_db._parents_satisfied(conn, task_id) else "todo"
-        # Restoring a card that was archived before its review gave a verdict: it goes back to
-        # its review (and the status event says so), not to implementation work -- else a later
-        # plain archive would count it as finished and release its children unreviewed.
-        restore_review = (prev["status"] == "archived" and new_status in ("ready", "todo")
-                          and kanban_db._archived_unreviewed(conn, task_id))
-        if restore_review:
+        # Preserve unresolved review across every non-terminal hop, including parking after
+        # an archive restore, so a later plain archive cannot release children unreviewed.
+        restore_review = new_status not in ("done", "archived") and (
+            kanban_db._archived_unreviewed(conn, task_id) if prev["status"] == "archived"
+            else kanban_db.in_review_phase(conn, task_id))
+        if restore_review and new_status in ("ready", "todo"):
             effective_status = "review" if kanban_db._parents_satisfied(conn, task_id) else "todo"
         # Never promote to 'ready' unless all parents are done/archived — otherwise the
         # dispatcher spawns a child whose upstream work hasn't completed.

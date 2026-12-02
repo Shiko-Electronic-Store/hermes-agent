@@ -47,7 +47,7 @@ ARCHIVE_FORMAT_VERSION = 1
 # workspace cannot be rebuilt on this machine is parked in ``triage`` only
 # if it is in one of these — terminal and already-parked tasks are left
 # alone rather than having their history rewritten.
-_DISPATCHABLE_STATUSES = ("ready", "running", "todo", "scheduled")
+_DISPATCHABLE_STATUSES = ("ready", "review", "running", "todo", "scheduled")
 _COUNTED_TABLES = ("tasks", "task_links", "task_comments", "task_events", "task_runs", "task_attachments")
 
 
@@ -300,9 +300,12 @@ def _relocate_imported_rows(conn: sqlite3.Connection, slug: str) -> tuple[dict[s
                 _DISPATCHABLE_STATUSES,
             ).fetchall()
         ]
+        review_parked = {tid for tid in parked if kb.in_review_phase(conn, tid)}
         conn.execute("UPDATE tasks SET workspace_path = NULL, branch_name = NULL")
         if parked:
             conn.execute(f"UPDATE tasks SET status = 'triage' WHERE id IN ({_placeholders(parked)})", parked)
+            for tid in review_parked:
+                kb._append_event(conn, tid, "status", {"status": "triage", "resume_status": "review"})
             warnings.append(
                 f"{len(parked)} task(s) moved to triage — their workspace was a directory or git "
                 f"worktree on the exporting machine and needs to be pointed somewhere on this one"

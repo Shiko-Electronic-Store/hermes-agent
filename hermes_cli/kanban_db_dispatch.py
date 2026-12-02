@@ -728,6 +728,9 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                     error=error, metadata=payload,
                 )
                 _kb._append_event(conn, tid, "timed_out", payload, run_id=run_id)
+                recovery_event_id = conn.execute(
+                    "SELECT MAX(id) FROM task_events WHERE task_id = ?", (tid,),
+                ).fetchone()[0]
                 timed_out.append(tid)
         # Outside the write_txn above because ``_record_task_failure`` opens its
         # own. If the breaker trips this flips the task to ``blocked`` and emits
@@ -739,6 +742,7 @@ def enforce_max_runtime(conn: sqlite3.Connection, *, signal_fn=None) -> list[str
                 outcome="timed_out",
                 release_claim=False,
                 end_run=False,
+                expected_recovery_event_id=recovery_event_id,
                 event_payload_extra={"pid": pid, "sigkill": killed, "retry_status": retry_status},
             )
     return timed_out
@@ -1057,6 +1061,8 @@ class _DeadWorker:
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
 
+    recovery_event_id: Optional[int] = None
+
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
@@ -1218,6 +1224,9 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 metadata=dict(dead.event_payload),
             )
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
+            dead.recovery_event_id = conn.execute(
+                "SELECT MAX(id) FROM task_events WHERE task_id = ?", (row["id"],),
+            ).fetchone()[0]
             sweep.exited_hook_payloads.append({
                 "task_id": row["id"],
                 "assignee": row["assignee"],
@@ -1246,13 +1255,6 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     return sweep
 
 
-def _phase_of(dead) -> dict:
-    """``retry_status`` the crash sweep read when it closed the run. ``_record_task_failure``
-    runs in a later transaction and would otherwise infer it from the status then."""
-    status = (getattr(dead, "event_payload", None) or {}).get("retry_status")
-    return {"retry_status": status} if status else {}
-
-
 def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]:
     """Count each crash against the breaker; returns the task ids it tripped.
 
@@ -1268,6 +1270,8 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
         fp = _error_fingerprint(dead.error_text)
         fp_counts[fp] = fp_counts.get(fp, 0) + 1
     for tid, pid, claimer, dead in crash_details:
+        if dead.recovery_event_id is None:
+            continue  # no recovery transition to account for
         error_text = dead.error_text
         if dead.protocol_violation:
             streak = _protocol_violation_streak(conn, tid)
@@ -1292,12 +1296,12 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 force_trip=True,
                 release_claim=False,
                 end_run=False,
+                expected_recovery_event_id=dead.recovery_event_id,
                 event_payload_extra={
                     "pid": pid,
                     "claimer": claimer,
                     "protocol_violations": streak,
                     "protocol_violation_limit": violation_limit,
-                    **_phase_of(dead),
                 },
             )
         elif dead.terminal_provider:
@@ -1312,11 +1316,12 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 force_trip=True,
                 release_claim=False,
                 end_run=False,
-                event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True, **_phase_of(dead)},
+                expected_recovery_event_id=dead.recovery_event_id,
+                event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
             )
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
-            extra = {"pid": pid, "claimer": claimer, **_phase_of(dead)}
+            extra = {"pid": pid, "claimer": claimer}
             if is_systemic:
                 # Trips at 1, below any ``failure_limit``: hold it for an operator.
                 extra["sticky"] = True
@@ -1327,6 +1332,7 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 failure_limit=1 if is_systemic else None,
                 release_claim=False,
                 end_run=False,
+                expected_recovery_event_id=dead.recovery_event_id,
                 event_payload_extra=extra,
             )
         if tripped:
@@ -1396,6 +1402,7 @@ def _record_task_failure(
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
     expected_run_id: Optional[int] = None,
+    expected_recovery_event_id: Optional[int] = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1415,6 +1422,10 @@ def _record_task_failure(
     is recorded: closing or blocking the successor's run is not this caller's
     to do.
 
+    ``expected_recovery_event_id`` binds delayed accounting to the sweep transition.
+    Any intervening task event invalidates it, even if the card returned to the
+    same phase with no current run (for example review requested then reopened).
+
     ``infrastructure=True``: the host refused the spawn (no restart-safe scope,
     #114720) — nothing about the card ran, so the run and event are recorded
     with ``infrastructure: true`` but ``consecutive_failures`` is left alone and
@@ -1431,7 +1442,15 @@ def _record_task_failure(
         ).fetchone()
         if row is None:
             return False
-        if release_claim and expected_run_id is not None and row["current_run_id"] != int(expected_run_id):
+        if expected_recovery_event_id is not None:
+            latest = conn.execute(
+                "SELECT MAX(id) FROM task_events WHERE task_id = ?", (task_id,),
+            ).fetchone()[0]
+            if latest != expected_recovery_event_id:
+                return False
+        if not release_claim and row["status"] not in ("ready", "review"):
+            return False
+        if expected_run_id is not None and row["current_run_id"] != int(expected_run_id):
             return False
         if release_claim and row["status"] != "running":
             # Spawn path, but the card left ``running`` between the claim and this
@@ -1526,6 +1545,7 @@ def _record_task_failure(
             payload["sticky"] = True
         if event_payload_extra:
             payload.update(event_payload_extra)
+        payload["retry_status"] = retry_status  # diagnostic extras cannot override the phase
         _kb._append_event(conn, task_id, "gave_up", payload, run_id=run_id)
         return True
 
@@ -2174,6 +2194,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, f"workspace: {exc}",
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            expected_run_id=claimed.current_run_id,
         ):
             result.auto_blocked.append(claimed.id)
         return False
@@ -2209,6 +2230,7 @@ def _dispatch_lane_task(
         if _record_task_failure(
             conn, claimed.id, str(exc),
             outcome="spawn_failed", failure_limit=failure_limit, release_claim=True, end_run=True,
+            expected_run_id=claimed.current_run_id,
             infrastructure=infrastructure,
         ):
             result.auto_blocked.append(claimed.id)

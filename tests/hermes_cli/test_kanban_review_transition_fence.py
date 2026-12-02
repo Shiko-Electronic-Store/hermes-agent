@@ -1198,24 +1198,57 @@ def test_kernel_operator_verbs_stay_open_on_ordinary_cards(conn):
 # --- crash path keeps the phase ----------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("source,transition", [
+    ("ready", None), ("review", None), ("ready", "request_review"),
+    ("review", "reopen_review"), ("ready", "request_then_reopen"),
+])
+@pytest.mark.parametrize("failure_kind", ["crash", "terminal_provider", "protocol_violation"])
+def test_delayed_crash_accounting_is_bound_to_its_recovery(conn, monkeypatch, source, transition, failure_kind):
+    tid = (_parked_review_card(conn) if source == "review"
+           else kb.create_task(conn, title="implement", assignee="dev"))
+    claim = kb.claim_review_task if source == "review" else kb.claim_task
+    assert claim(conn, tid, claimer=kb._claimer_id()) is not None
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET worker_pid = 999999, max_retries = 1 WHERE id = ?", (tid,))
+    dead = kbd._DeadWorker(
+        "error", 1, "worker crashed", "crashed", {},
+        terminal_provider=failure_kind == "terminal_provider",
+        protocol_violation=failure_kind == "protocol_violation",
+    )
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+    monkeypatch.setattr(kbd, "_worker_alive", lambda *a: False)
+    monkeypatch.setattr(kbd, "_classify_dead_worker", lambda *a, **kw: dead)
+    monkeypatch.setattr(kbd, "_protocol_violation_streak", lambda *a: 1)
+    sweep = kbd._reclaim_dead_workers(conn)
+    assert len(sweep.crash_details) == 1 and dead.recovery_event_id is not None
+    assert _status(conn, tid) == source
+    if transition in ("request_review", "request_then_reopen"):
+        assert kb.request_review(conn, tid, summary="ready", reviewer="orchestrator") is True
+    if transition in ("reopen_review", "request_then_reopen"):
+        assert kb.reopen_review_task(conn, tid, force=True) is True
+    before = (dict(_row(conn, tid)), _kinds(conn, tid))
+
+    result = kbd._account_crashes(conn, sweep.crash_details)
+
+    if transition:
+        assert result == []
+        assert (dict(_row(conn, tid)), _kinds(conn, tid)) == before
+        if transition == "request_review":
+            assert not _unowned_complete(conn, tid)
+    else:
+        assert result == [tid] and _status(conn, tid) == "blocked"
+        assert _last_payload(conn, tid, "gave_up")["retry_status"] == source
+        if source == "review":
+            assert not _unowned_complete(conn, tid)
+
+
 def test_a_crash_trip_records_the_phase_the_sweep_read(conn):
-    """``_account_crashes`` accounts in a later transaction; the sweep's ``retry_status`` rides
-    along instead of being re-inferred from whatever the status is by then."""
-    from types import SimpleNamespace
-
-    tid, _ = _review_run(conn, live=False)
-    with kb.write_txn(conn):  # what detect_crashed_workers leaves: back in review, run closed
-        conn.execute("UPDATE tasks SET status = 'running' WHERE id = ?", (tid,))
-    kb.reclaim_task(conn, tid, signal_fn=lambda *a: None, force=True)
-    assert _status(conn, tid) == "review"
-    dead = SimpleNamespace(error_text="credential revoked", protocol_violation=False, terminal_provider=True,
-                           event_payload={"retry_status": "review"})
-    with kb.write_txn(conn):  # an interleaved writer moved it on in between
-        conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ?", (tid,))
-
-    assert kbd._account_crashes(conn, [(tid, 4242, "x:1", dead)]) == [tid]
-
-    assert _status(conn, tid) == "blocked"
+    """Diagnostic extras cannot override the authoritative phase at accounting time."""
+    tid = _parked_review_card(conn)
+    assert kbd._record_task_failure(
+        conn, tid, "boom", outcome="crashed", force_trip=True,
+        event_payload_extra={"retry_status": "ready"},
+    ) is True
     assert _last_payload(conn, tid, "gave_up")["retry_status"] == "review"
     assert not _unowned_complete(conn, tid)
 
@@ -1406,3 +1439,284 @@ def test_dashboard_restore_of_an_unreviewed_archive_goes_back_to_review(conn):
     assert kb.archive_task(conn, tid, signal_fn=lambda *a: None, force=True) is True  # still unreviewed
     kb.recompute_ready(conn)
     assert _status(conn, child) == "todo"
+
+
+@pytest.mark.parametrize("parent_open", [False, True])
+@pytest.mark.parametrize("hops", [
+    ("todo",), ("ready",), ("blocked",), ("scheduled",), ("todo", "triage", "ready"),
+])
+def test_dashboard_multihop_restore_preserves_unresolved_review(conn, parent_open, hops):
+    api = _load_dashboard_api()
+    tid = _parked_review_card(conn)
+    parent = kb.create_task(conn, title="upstream", assignee="dev")
+    if not parent_open:
+        assert kb.complete_task(conn, parent, result="done") is True
+    kb.link_tasks(conn, parent, tid)
+    child = kb.create_task(conn, title="downstream", assignee="dev", parents=[tid])
+    assert kb.archive_task(conn, tid, force=True) is True
+
+    for destination in ("triage", *hops):
+        assert api._set_status_direct(conn, tid, destination) is True
+        expected = (("todo" if parent_open else "review")
+                    if destination in ("todo", "ready") else destination)
+        assert _status(conn, tid) == expected
+        assert _last_payload(conn, tid, "status")["resume_status"] == "review"
+        assert kb._resume_status_from_events(conn, tid) == "review"
+        assert kb.in_review_phase(conn, tid)
+        assert not _unowned_complete(conn, tid)
+
+    assert kb.archive_task(conn, tid, force=True) is True
+    assert _last_payload(conn, tid, "archived")["unreviewed"] is True
+    kb.recompute_ready(conn)
+    assert _status(conn, child) == "todo"
+
+
+@pytest.mark.parametrize("destination", ["todo", "ready"])
+def test_dashboard_explicit_review_reopen_still_returns_to_implementation(conn, destination):
+    api = _load_dashboard_api()
+    tid = _parked_review_card(conn)
+
+    assert api._drag_to(conn, tid, destination) is True
+
+    assert _status(conn, tid) == "ready"
+    assert "review_reopened" in _kinds(conn, tid)
+    assert not kb.in_review_phase(conn, tid)
+
+
+@pytest.mark.parametrize("sweep", ["timed_out", "stale_claim"])
+@pytest.mark.parametrize("transition", [None, "request_review", "request_then_reopen", "reopen_review"])
+def test_delayed_timeout_and_stale_claim_accounting_is_bound_to_recovery(conn, monkeypatch, sweep, transition):
+    source = "review" if transition == "reopen_review" else "ready"
+    tid = (_parked_review_card(conn) if source == "review"
+           else kb.create_task(conn, title="implement", assignee="dev"))
+    claim = kb.claim_review_task if source == "review" else kb.claim_task
+    task = claim(conn, tid, claimer=kb._claimer_id())
+    assert task is not None
+    now = int(kbd.time.time())
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET worker_pid = 999999, claim_expires = ?, "
+            "max_runtime_seconds = 1, max_retries = 1 WHERE id = ?", (now - 120, tid))
+        conn.execute("UPDATE task_runs SET started_at = ? WHERE id = ?",
+                     (now - 120, task.current_run_id))
+    monkeypatch.setattr(kb, "_pid_alive", lambda *a: False)
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", lambda *a, **kw: {})
+    monkeypatch.setattr(kbd, "_worker_alive", lambda *a: False)
+    monkeypatch.setattr(kbd, "_poll_worker_exit", lambda *a: None)
+    accounting_module = kbd if sweep == "timed_out" else kb
+    real_failure = accounting_module._record_task_failure
+    accounted = []
+
+    def delayed_failure(c, task_id, *args, **kwargs):
+        assert task_id == tid and not c.in_transaction
+        recovery = c.execute(
+            "SELECT id, kind FROM task_events WHERE task_id = ? ORDER BY id DESC LIMIT 1",
+            (tid,)).fetchone()
+        assert kwargs["expected_recovery_event_id"] == recovery["id"]
+        assert recovery["kind"] == ("timed_out" if sweep == "timed_out" else "reclaimed")
+        assert _status(c, tid) == source and not _run_open(c, task.current_run_id)
+        if transition in ("request_review", "request_then_reopen"):
+            assert kb.request_review(c, tid, summary="ready", reviewer="orchestrator") is True
+        if transition in ("reopen_review", "request_then_reopen"):
+            assert kb.reopen_review_task(c, tid, force=True) is True
+        before = (dict(_row(c, tid)), _kinds(c, tid))
+        result = real_failure(c, task_id, *args, **kwargs)
+        accounted.append(result)
+        if transition:
+            assert result is False
+            assert (dict(_row(c, tid)), _kinds(c, tid)) == before
+        return result
+
+    monkeypatch.setattr(accounting_module, "_record_task_failure", delayed_failure)
+    if sweep == "timed_out":
+        assert kbd.enforce_max_runtime(conn, signal_fn=lambda *a: None) == [tid]
+    else:
+        assert kb.release_stale_claims(conn, signal_fn=lambda *a: None) == 1
+    assert accounted == [not bool(transition)]
+    assert _row(conn, tid)["consecutive_failures"] == (0 if transition else 1)
+    assert _status(conn, tid) == ("review" if transition == "request_review"
+                                  else "ready" if transition else "blocked")
+
+
+@pytest.mark.parametrize("verb", ["reopen", "reclaim"])
+def test_review_authorization_is_checked_after_acquiring_the_write_lock(conn, monkeypatch, verb):
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    real_txn = kb.write_txn
+    terminated = []
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", lambda *a, **kw: terminated.append(a))
+
+    def race(c, *a, **kw):
+        monkeypatch.setattr(kb, "write_txn", real_txn)
+        assert kb.request_review(c, tid, summary="ready", reviewer="orchestrator",
+                                 expected_run_id=kb._current_run_id(c, tid)) is True
+        if verb == "reclaim":
+            assert kb.claim_review_task(c, tid, claimer=kb._claimer_id()) is not None
+        return real_txn(c, *a, **kw)
+
+    monkeypatch.setattr(kb, "write_txn", race)
+    with pytest.raises(kb.ReviewApprovalError):
+        (kb.reopen_review_task if verb == "reopen" else kb.reclaim_task)(conn, tid)
+    assert terminated == []
+    assert kb.in_review_phase(conn, tid)
+
+
+@pytest.mark.parametrize("successor_phase", ["ready", "review"])
+def test_reclaim_does_not_follow_a_reused_lock_to_a_successor_run(conn, monkeypatch, successor_phase):
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    original = kb.claim_task(conn, tid, claimer=kb._claimer_id())
+    with kb.write_txn(conn):
+        conn.execute("UPDATE tasks SET worker_pid = 111111 WHERE id = ?", (tid,))
+    terminated = []
+    successors = []
+
+    def terminate(pid, lock, **kw):
+        terminated.append((pid, lock))
+        assert lock == original.claim_lock
+        kbd._record_task_failure(conn, tid, "old spawn failed", outcome="spawn_failed",
+                                 release_claim=True, end_run=True, expected_run_id=original.current_run_id)
+        if successor_phase == "review":
+            assert kb.request_review(conn, tid, summary="ready", reviewer="orchestrator") is True
+        claim = kb.claim_review_task if successor_phase == "review" else kb.claim_task
+        successor = claim(conn, tid, claimer=original.claim_lock)
+        assert successor.current_run_id != original.current_run_id
+        successors.append(successor.current_run_id)
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET worker_pid = 222222 WHERE id = ?", (tid,))
+
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", terminate)
+    assert kb.reclaim_task(conn, tid, force=True) is False
+    assert terminated == [(111111, original.claim_lock)]
+    assert _row(conn, tid)["worker_pid"] == 222222
+    assert _row(conn, tid)["current_run_id"] == successors[0]
+    assert _run_open(conn, successors[0]) and _status(conn, tid) == "running"
+
+
+def test_reclaim_rechecks_review_authorization_in_its_final_transaction(conn, monkeypatch):
+    tid = kb.create_task(conn, title="implement", assignee="dev")
+    original = kb.claim_task(conn, tid, claimer=kb._claimer_id())
+
+    def phase_changed(*a, **kw):
+        with kb.write_txn(conn):
+            conn.execute("UPDATE task_events SET payload = ? WHERE task_id = ? AND kind = 'claimed'",
+                         (json.dumps({"source_status": "review"}), tid))
+
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", phase_changed)
+    real_check = kb.in_review_phase
+
+    def checked_in_txn(c, task_id):
+        assert c.in_transaction
+        return real_check(c, task_id)
+
+    monkeypatch.setattr(kb, "in_review_phase", checked_in_txn)
+    with pytest.raises(kb.ReviewApprovalError):
+        kb.reclaim_task(conn, tid)
+    assert _run_open(conn, original.current_run_id)
+
+
+@pytest.mark.parametrize("verb", ["reclaim", "reassign", "purge"])
+@pytest.mark.parametrize("agent_shell", [True, False])
+@pytest.mark.parametrize("race", [False, True])
+def test_cli_passes_only_the_shells_actual_operator_authority(conn, monkeypatch, verb, agent_shell, race):
+    tid = kb.create_task(conn, title="ordinary", assignee="dev")
+    if verb == "purge":
+        kb.create_task(conn, title="dependent", assignee="dev", parents=[tid])
+        assert kb.archive_task(conn, tid) is True
+    else:
+        assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    if agent_shell:
+        monkeypatch.setenv("HERMES_SESSION_ID", "20261130_154236_abcdef")
+    monkeypatch.setattr(kb, "_terminate_reclaimed_worker", lambda *a, **kw: {})
+    real_refusal = kc._review_phase_refusal
+
+    def preflight(c, action, task_id):
+        refusal = real_refusal(c, action, task_id)
+        assert refusal is None
+        if race:
+            if verb == "purge":
+                assert _load_dashboard_api()._set_status_direct(c, tid, "ready") is True
+            assert kb.request_review(c, tid, summary="ready", reviewer="orchestrator", force=True) is True
+            if verb == "purge":
+                assert kb.archive_task(c, tid, force=True) is True
+            else:
+                assert kb.claim_review_task(c, tid, claimer=kb._claimer_id()) is not None
+        return refusal
+
+    monkeypatch.setattr(kc, "_review_phase_refusal", preflight)
+    name = {"reclaim": "reclaim_task", "reassign": "reassign_task", "purge": "delete_archived_task"}[verb]
+    real_mutate = getattr(kb, name)
+    forces = []
+
+    def mutate(*a, **kw):
+        forces.append(kw["force"])
+        return real_mutate(*a, **kw)
+
+    monkeypatch.setattr(kb, name, mutate)
+    if verb == "purge":
+        args = argparse.Namespace(kanban_action="archive", task_ids=[], purge_ids=[tid])
+    else:
+        args = argparse.Namespace(kanban_action=verb, task_id=tid, profile="dev", reclaim=True, reason=None)
+    result = kc.kanban_command(args)
+    if race and agent_shell:
+        assert result != 0
+        assert kb.in_review_phase(conn, tid)
+    else:
+        assert result == 0
+    assert forces == [not agent_shell]
+
+
+@pytest.mark.parametrize("destination", ["triage", "blocked", "scheduled"])
+def test_unreviewed_archive_parking_keeps_the_resume_phase(conn, destination):
+    api = _load_dashboard_api()
+    tid = _parked_review_card(conn)
+    assert kb.archive_task(conn, tid, force=True) is True
+    assert api._set_status_direct(conn, tid, destination) is True
+    assert _last_payload(conn, tid, "status")["resume_status"] == "review"
+    assert kb.in_review_phase(conn, tid)
+    if destination == "triage":
+        assert kb.specify_triage_task(conn, tid, body="workspace clarified") is True
+        assert _status(conn, tid) == "review"
+        assert not _unowned_complete(conn, tid)
+    assert kb.archive_task(conn, tid, force=True) is True
+    assert _last_payload(conn, tid, "archived")["unreviewed"] is True
+
+
+@pytest.mark.parametrize("verdict", ["request_changes", "reopen"])
+def test_gc_preserves_the_implementer_handoff_for_an_unreviewed_archive(conn, verdict):
+    tid = _parked_review_card(conn)
+    assert kb.reopen_review_task(conn, tid, force=True) is True
+    implementer = kb.claim_task(conn, tid, claimer=kb._claimer_id())
+    assert kb.request_review(conn, tid, summary="revised", reviewer="orchestrator",
+                             expected_run_id=implementer.current_run_id) is True
+    assert kb.archive_task(conn, tid, force=True) is True
+    with kb.write_txn(conn):
+        conn.execute("UPDATE task_events SET created_at = 0 WHERE task_id = ?", (tid,))
+    assert kb.gc_events(conn, older_than_seconds=1) > 0
+    assert _last_payload(conn, tid, "review_requested")["implementer"] == "dev"
+    assert _kinds(conn, tid).count("review_requested") == 1
+    assert _load_dashboard_api()._set_status_direct(conn, tid, "ready") is True
+    if verdict == "request_changes":
+        reviewer = kb.claim_review_task(conn, tid, claimer=kb._claimer_id())
+        ok, reason = kb.request_changes(conn, tid, reason="needs tests", expected_run_id=reviewer.current_run_id)
+        assert ok, reason
+    else:
+        assert kb.reopen_review_task(conn, tid, force=True) is True
+    task = kb.get_task(conn, tid)
+    assert (task.status, task.assignee) == ("ready", "dev")
+
+
+@pytest.mark.parametrize("raw_run_id", [None, "bad-run-id"])
+def test_finalizer_without_proven_ownership_does_not_mutate_a_live_review_run(conn, monkeypatch, raw_run_id):
+    import logging
+    from agent.turn_finalizer import _record_kanban_budget_exhausted
+
+    tid, run_id = _review_run(conn, live=True)
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    if raw_run_id is None:
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", raw_run_id)
+    before = (dict(_row(conn, tid)), _kinds(conn, tid))
+    _record_kanban_budget_exhausted(tid, 60, 60, logging.getLogger(__name__))
+    assert (dict(_row(conn, tid)), _kinds(conn, tid)) == before
+    assert _run_open(conn, run_id)

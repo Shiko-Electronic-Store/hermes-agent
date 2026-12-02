@@ -627,8 +627,8 @@ def _cmd_reclaim(args: argparse.Namespace) -> int:
         refusal = _review_phase_refusal(conn, "reclaim", args.task_id)
         if refusal:
             return _err(refusal)
-        # A person (the agent shell was refused above): the operator override.
-        ok = kb.reclaim_task(conn, args.task_id, reason=getattr(args, "reason", None), force=True)
+        # Only a person supplies operator authority, including across the preflight race.
+        ok = kb.reclaim_task(conn, args.task_id, reason=getattr(args, "reason", None), force=not _agent_session_shell())
     return _ok_or_err(ok, f"cannot reclaim {args.task_id} (not running or unknown id)",
                       f"Reclaimed {args.task_id}")
 
@@ -641,7 +641,7 @@ def _cmd_reassign(args: argparse.Namespace) -> int:
         if refusal:
             return _err(refusal)
         ok = kb.reassign_task(conn, args.task_id, profile, reclaim_first=reclaim,
-                              reason=getattr(args, "reason", None), force=True)
+                              reason=getattr(args, "reason", None), force=not _agent_session_shell())
     return _ok_or_err(
         ok,
         f"cannot reassign {args.task_id} (unknown id, or still running — pass --reclaim to release first)",
@@ -1313,7 +1313,7 @@ def _cmd_archive(args: argparse.Namespace) -> int:
                 if refusal:
                     refused[tid] = refusal
                     return False
-                return kb.delete_archived_task(conn, tid, force=True)
+                return kb.delete_archived_task(conn, tid, force=not _agent_session_shell())
 
             return _bulk_apply(purge_ids, purge, lambda tid: f"Deleted {tid}",
                                lambda tid: refused.get(tid, f"cannot delete {tid} (must already be archived)"))

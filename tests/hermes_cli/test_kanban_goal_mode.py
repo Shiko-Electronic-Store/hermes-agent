@@ -331,3 +331,57 @@ def test_goal_loop_accepts_a_launcher_further_up_its_process_chain(kanban_home, 
     import os as _os
     chain = csq._own_process_chain()
     assert _os.getpid() in chain and _os.getppid() in chain
+
+
+@pytest.mark.parametrize("raw_run_id", [None, "bad-run-id"])
+@pytest.mark.parametrize("ownership", ["unresolved", "lost"])
+def test_goal_worker_loop_stops_without_ownership_and_never_adopts_a_successor(
+        kanban_home, monkeypatch, raw_run_id, ownership):
+    import os
+    from types import SimpleNamespace
+    from hermes_cli import cli_single_query as csq
+    from hermes_cli import kanban_db_dispatch as kbd
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="goal", body="finish the implementation", assignee="dev",
+                             goal_mode=True, goal_max_turns=4)
+        original = kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        if ownership == "lost":
+            kbd._set_worker_pid(conn, tid, os.getpid())
+    monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+    monkeypatch.setenv("HERMES_KANBAN_CLAIM_LOCK", original.claim_lock)
+    if raw_run_id is None:
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", raw_run_id)
+    turns = []
+    judged = []
+    successors = []
+
+    def judge(*a, **kw):
+        judged.append(True)
+        return "continue", "needs more work", False, None, False
+
+    def run_turn(prompt):
+        turns.append(prompt)
+        assert len(turns) == 1, "the old worker continued after ownership loss"
+        with kbc.connect() as c:
+            kbd._record_task_failure(c, tid, "old run failed", outcome="spawn_failed",
+                                     release_claim=True, end_run=True, expected_run_id=original.current_run_id)
+            successor = kb.claim_task(c, tid, claimer=original.claim_lock, spawning=True)
+            # Even the same published launcher cannot cause the loop to rebind its run.
+            kbd._set_worker_pid(c, tid, os.getpid())
+            successors.append(successor.current_run_id)
+        return "continuation finished"
+
+    monkeypatch.setattr(goals, "judge_goal", judge)
+    csq._run_kanban_goal_loop_q(SimpleNamespace(), "first attempt", run_turn=run_turn)
+
+    assert len(turns) == (1 if ownership == "lost" else 0)
+    if ownership == "unresolved":
+        assert judged == []
+    with kbc.connect() as conn:
+        task = kb.get_task(conn, tid)
+        expected = successors[0] if successors else original.current_run_id
+        assert task.status == "running" and task.current_run_id == expected
+        assert conn.execute("SELECT ended_at FROM task_runs WHERE id = ?", (expected,)).fetchone()[0] is None

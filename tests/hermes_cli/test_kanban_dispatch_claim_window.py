@@ -231,3 +231,56 @@ def test_a_dead_dispatcher_stops_protecting_its_pending_spawn_after_the_launch_w
         tid = _review_card(conn)
         assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id(), spawning=True) is not None
         assert kb._claim_protects_run(conn, tid) is True  # this test process is the live dispatcher
+
+
+def test_foreign_dispatcher_pending_spawn_is_protected_until_expiry(kanban_home, monkeypatch):
+    now = 2_000_000_000
+    monkeypatch.setattr(kb.time, "time", lambda: now)
+    with kbc.connect() as conn:
+        tid = _review_card(conn)
+        claimed = kb.claim_review_task(conn, tid, claimer="foreign-host:4242", spawning=True)
+        assert claimed is not None and claimed.worker_pid is None
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET claim_expires = ? WHERE id = ?", (now + 1, tid))
+        assert kb._claim_protects_run(conn, tid) is True
+        with pytest.raises(kb.LiveClaimError):
+            kb.block_task(conn, tid, reason="not my pending spawn")
+        now += 1
+        assert kb._claim_protects_run(conn, tid) is False
+
+
+@pytest.mark.parametrize("failure_path", ["workspace", "spawn"])
+def test_dispatch_failure_cannot_close_a_successor_review_run(
+        kanban_home, all_assignees_spawnable, monkeypatch, failure_path):
+    original_runs = []
+    successor_runs = []
+    reports = []
+    real_failure = kbd._record_task_failure
+
+    def report(*a, **kw):
+        reports.append(kw)
+        return real_failure(*a, **kw)
+
+    def replace_then_fail(task, *a, **kw):
+        original_runs.append(task.current_run_id)
+        with kbc.connect() as other:
+            real_failure(other, task.id, "previous failure", outcome="spawn_failed",
+                         release_claim=True, end_run=True, expected_run_id=task.current_run_id)
+            assert kb.request_review(other, task.id, summary="ready", reviewer="worker-a") is True
+            successor = kb.claim_review_task(other, task.id, claimer=task.claim_lock, spawning=True)
+            successor_runs.append(successor.current_run_id)
+        raise RuntimeError("delayed dispatcher failure")
+
+    monkeypatch.setattr(kbd, "_record_task_failure", report)
+    if failure_path == "workspace":
+        monkeypatch.setattr(kbd._kbw, "resolve_workspace", replace_then_fail)
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="implement", assignee="worker-a")
+        result = kbd.dispatch_once(conn, spawn_fn=replace_then_fail, failure_limit=1)
+        task = kb.get_task(conn, tid)
+        assert result.spawned == [] and result.auto_blocked == []
+        assert len(reports) == 1 and reports[0]["expected_run_id"] == original_runs[0]
+        assert successor_runs[0] != original_runs[0]
+        assert task.current_run_id == successor_runs[0] and task.status == "running"
+        assert conn.execute("SELECT ended_at FROM task_runs WHERE id = ?", (successor_runs[0],)).fetchone()[0] is None
+        assert task.consecutive_failures == 1

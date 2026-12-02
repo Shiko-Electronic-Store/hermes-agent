@@ -64,11 +64,14 @@ def _record_kanban_budget_exhausted(
         from hermes_cli import kanban_db_dispatch as _kbd
         # The run this worker owns: a stale worker reporting after the card was
         # reclaimed and claimed again must not end its successor's run.
-        _owned_run: dict = {}
         _raw_run = os.environ.get("HERMES_KANBAN_RUN_ID") if os.environ.get("HERMES_KANBAN_TASK") == kanban_task else None
-        if _raw_run:
-            with suppress(ValueError):
-                _owned_run["expected_run_id"] = int(_raw_run)
+        try:
+            owned_run_id = int(_raw_run)
+            if owned_run_id <= 0:
+                raise ValueError("run id must be positive")
+        except (TypeError, ValueError):
+            logger.warning("Cannot record budget-exhausted failure for task %s: no valid owned run id", kanban_task)
+            return
         _conn = _kbc.connect()
         try:
             _kbd._record_task_failure(
@@ -82,7 +85,7 @@ def _record_kanban_budget_exhausted(
                 release_claim=True,
                 end_run=True,
                 event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
-                **_owned_run,
+                expected_run_id=owned_run_id,
             )
         finally:
             with suppress(Exception):

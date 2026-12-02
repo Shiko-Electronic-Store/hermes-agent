@@ -443,3 +443,33 @@ def test_a_card_reopened_after_an_import_stays_ready_through_the_next_transfer(k
     kanban_root("target")
     result = kt.import_board(again)
     assert _tasks_by_title(result["board"])["reviewed task"]["status"] == "ready"
+
+
+@pytest.mark.parametrize("workspace_kind", ["dir", "worktree"])
+def test_running_review_with_a_local_workspace_is_parked_until_remediated(kanban_root, tmp_path, workspace_kind):
+    kb.create_board("alpha", name="Alpha Board")
+    with kbc.connect_closing(board="alpha") as conn:
+        tid = kb.create_task(conn, title="review workspace", assignee="coder",
+                             workspace_kind=workspace_kind, workspace_path="/exporter/repo")
+        implementer = kb.claim_task(conn, tid, claimer=kb._claimer_id())
+        assert kb.request_review(conn, tid, summary="ready", reviewer="reviewer",
+                                 expected_run_id=implementer.current_run_id) is True
+        assert kb.claim_review_task(conn, tid, claimer=kb._claimer_id()) is not None
+    archive = kt.export_board("alpha", str(tmp_path / "alpha"))["archive"]
+    kanban_root("target")
+    result = kt.import_board(archive)
+
+    assert result["tasks_parked"] == 1
+    with kbc.connect_closing(board=result["board"]) as conn:
+        task = kb.get_task(conn, tid)
+        assert task.status == "triage"
+        assert task.workspace_path is None and task.branch_name is None and task.project_id is None
+        assert kb._resume_status_from_events(conn, tid) == "review"
+        status_event = kb._latest_event(conn, tid, "status")
+        assert json.loads(status_event["payload"])["resume_status"] == "review"
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET workspace_path = ? WHERE id = ?", (str(tmp_path), tid))
+        assert kb.specify_triage_task(conn, tid, body="workspace remediated") is True
+        assert kb.get_task(conn, tid).status == "review"
+        with pytest.raises(kb.ReviewApprovalError):
+            kb.complete_task(conn, tid, result="unowned approval")

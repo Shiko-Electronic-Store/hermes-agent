@@ -2473,6 +2473,9 @@ def release_stale_claims(
                     "retry_status": retry_status,
                 },
             )
+            recovery_event_id = conn.execute(
+                "SELECT MAX(id) FROM task_events WHERE task_id = ?", (row["id"],),
+            ).fetchone()[0]
             reclaimed += 1
         # Own txn, after the reclaim commit (same shape as ``enforce_max_runtime``):
         # the run ended without a verdict, so it counts toward the breaker and a
@@ -2481,6 +2484,7 @@ def release_stale_claims(
             conn, row["id"], error,
             outcome="reclaimed", failure_limit=failure_limit,
             release_claim=False, end_run=False,
+            expected_recovery_event_id=recovery_event_id,
             event_payload_extra={"worker_pid": _opt_int(row["worker_pid"]), "retry_status": retry_status},
         )
         # Post-commit observer; every non-reclaim branch ``continue``d above.
@@ -2544,26 +2548,35 @@ def reclaim_task(
     phase, reset the failure counter. False when not running. A review run (live or
     not) is only reclaimed with ``force=True`` (operator), else
     :class:`ReviewApprovalError`: it ends the review and kills a live reviewer."""
-    if not force and in_review_phase(conn, task_id) and _task_status(conn, task_id) == "running":
-        raise ReviewApprovalError(task_id)
-    row = conn.execute(
-        "SELECT status, claim_lock, worker_pid, worker_started_at FROM tasks WHERE id = ?", (task_id,),
-    ).fetchone()
-    if not row:
-        return False
-    if row["status"] != "running" and row["claim_lock"] is None:
-        # Nothing to reclaim — already ready / blocked / done.
-        return False
-    prev_lock = row["claim_lock"]
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, current_run_id, claim_lock, worker_pid, worker_started_at "
+            "FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if not row or (row["status"] != "running" and row["claim_lock"] is None):
+            return False
+        if not force and row["status"] == "running" and in_review_phase(conn, task_id):
+            raise ReviewApprovalError(task_id)
+        prev_lock = row["claim_lock"]
+        prev_run_id = row["current_run_id"]
     termination = _terminate_reclaimed_worker(
         row["worker_pid"], prev_lock, signal_fn=signal_fn, started_at=row["worker_started_at"])
     with write_txn(conn):
+        current = conn.execute(
+            "SELECT status, current_run_id, claim_lock FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if (current is None or current["current_run_id"] != prev_run_id
+                or current["claim_lock"] != prev_lock):
+            return False
+        if not force and current["status"] == "running" and in_review_phase(conn, task_id):
+            raise ReviewApprovalError(task_id)
         retry_status = _retry_status_for_run(conn, task_id)
         cur = conn.execute(
             "UPDATE tasks SET status = ?, claim_lock = NULL, "
-            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
+            "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL, "
+            "consecutive_failures = 0, last_failure_error = NULL "
             "WHERE id = ? AND status IN ('running', 'ready', 'blocked') "
-            "AND claim_lock IS ?", (retry_status, task_id, prev_lock),
+            "AND claim_lock IS ? AND current_run_id IS ?", (retry_status, task_id, prev_lock, prev_run_id),
         )
         if cur.rowcount != 1:
             return False
@@ -2572,8 +2585,6 @@ def reclaim_task(
             error=f"manual_reclaim: {reason}" if reason else f"manual_reclaim lock={prev_lock}",
             payload={"manual": True, "reason": reason, "prev_lock": prev_lock, "retry_status": retry_status},
         )
-    # Operator intervention = fresh retry budget (own txn, runs after commit).
-    _clear_failure_counter(conn, task_id)
     return True
 
 
@@ -2812,7 +2823,7 @@ def _claim_protects_run(conn: sqlite3.Connection, task_id: str) -> bool:
             return _claim_is_live(row)
         expires = _to_epoch(row["claim_expires"])
         return expires is not None and expires > time.time()
-    if not host_local or row["current_run_id"] is None:
+    if row["current_run_id"] is None:
         return False
     run_id = int(row["current_run_id"])
     claimed = _latest_event(conn, task_id, "claimed", run_id)
@@ -2823,6 +2834,8 @@ def _claim_protects_run(conn: sqlite3.Connection, task_id: str) -> bool:
     expires = _to_epoch(row["claim_expires"])
     if expires is None or expires <= time.time():
         return False
+    if not host_local:
+        return True  # a remote dispatcher's pid cannot be checked on this host
     try:
         dispatcher_pid = int(str(row["claim_lock"]).rsplit(":", 1)[1])
     except (IndexError, ValueError):
@@ -3876,10 +3889,10 @@ def reopen_review_task(conn: sqlite3.Connection, task_id: str, *, force: bool = 
     The same contract as :func:`request_changes`: from ``ready`` the card completes
     with no review, so this needs ``force=True`` (an operator: CLI from a person's
     shell, dashboard), else :class:`ReviewApprovalError`."""
-    if not force and _task_status(conn, task_id) == "review":
-        raise ReviewApprovalError(task_id)
     now = int(time.time())
     with write_txn(conn):
+        if not force and _task_status(conn, task_id) == "review":
+            raise ReviewApprovalError(task_id)
         _reclaim_dangling_run(
             conn, task_id, statuses=("review",), now=now,
             note="invariant recovery on review reopen",
@@ -4345,7 +4358,16 @@ def gc_events(conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3
             # ``archived`` events stay: the newest one says whether the card was archived
             # before its review (``unreviewed``), which still gates its children.
             "DELETE FROM task_events WHERE created_at < ? AND kind NOT IN ('decomposed', 'archived') AND task_id IN "
-            "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))", (cutoff,),
+            "(SELECT id FROM tasks WHERE status IN ('done', 'archived')) "
+            # Keep the handoff needed by request_changes/reopen after an unreviewed restore.
+            "AND NOT (kind = 'review_requested' AND id = ("
+            "  SELECT MAX(h.id) FROM task_events h WHERE h.task_id = task_events.task_id "
+            "  AND h.kind = 'review_requested') AND EXISTS ("
+            "  SELECT 1 FROM task_events a WHERE a.task_id = task_events.task_id "
+            "  AND a.id = (SELECT MAX(n.id) FROM task_events n "
+            "            WHERE n.task_id = a.task_id AND n.kind = 'archived') "
+            "  AND CASE WHEN json_valid(a.payload) THEN json_extract(a.payload, '$.unreviewed') END = 1))",
+            (cutoff,),
         )
     return int(cur.rowcount or 0)
 

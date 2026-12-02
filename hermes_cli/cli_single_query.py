@@ -110,6 +110,8 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
     # Goal text = title + body (the acceptance criteria the judge evaluates against).
     with _kbc.connect_closing() as conn:
         task = _kb.get_task(conn, task_id)
+        if worker_run_id is None:
+            worker_run_id = goal_loop_run_id(conn, task_id)
     if task is None:
         return
 
@@ -133,11 +135,12 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
 
     def _task_status() -> str | None:
         with _kbc.connect_closing() as c:
-            return _kb.goal_run_status(c, task_id, worker_run_id)
+            return (_kb.goal_run_status(c, task_id, worker_run_id)
+                    if worker_run_id is not None else "superseded")
 
     def _block(reason: str) -> None:
         with _kbc.connect_closing() as c:
-            run_id = worker_run_id if worker_run_id is not None else goal_loop_run_id(c, task_id)
+            run_id = worker_run_id  # bound once; never adopt a successor during the loop
             if run_id is None:
                 # Cannot prove this process owns the card's run: block_task would refuse
                 # (live claim) or, worse, close a successor's run. Say so instead of nothing.
