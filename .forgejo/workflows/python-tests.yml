@@ -45,13 +45,27 @@ jobs:
         if: steps.pick.outputs.count != '0'
         env:
           HERMES_TEST_FILE_TIMEOUT: '300'
+          # tests/gateway/ files start real gateways, workers and websocket clients; run beside everything
+          # else at full width they starve each other into handshake and per-file timeouts on this runner.
+          # They run in their own pass with this many workers.
+          GATEWAY_TEST_JOBS: '8'
           OPENROUTER_API_KEY: ''
           OPENAI_API_KEY: ''
           NOUS_API_KEY: ''
         run: |
           set -eu
           mapfile -t targets < "$RUNNER_TEMP/targets.txt"
-          scripts/run_tests.sh "${targets[@]}"
+          gateway=(); other=()
+          for t in "${targets[@]}"; do
+            case "$t" in tests/gateway/*) gateway+=("$t") ;; *) other+=("$t") ;; esac
+          done
+          rc=0
+          if [ "${#other[@]}" -gt 0 ]; then scripts/run_tests.sh "${other[@]}" || rc=$?; fi
+          if [ "${#gateway[@]}" -gt 0 ]; then
+            echo "▶ ${#gateway[@]} gateway test file(s) with -j $GATEWAY_TEST_JOBS"
+            scripts/run_tests.sh -j "$GATEWAY_TEST_JOBS" "${gateway[@]}" || rc=$?
+          fi
+          exit "$rc"
       - name: Check the checkout is clean
         if: steps.pick.outputs.count != '0'
         run: |
