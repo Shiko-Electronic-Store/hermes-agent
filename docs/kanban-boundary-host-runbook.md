@@ -1,8 +1,8 @@
 # Kanban boundary: operator host runbook (PR 8)
 
-**Operator-only host procedure. Agents MUST NOT execute these host/infra steps.** A human operator runs them on `shiko-hermes-ops` or the selected Linux systemd host. Writing this runbook does not perform or authorize a cutover, merge, deployment, account change, or restart. The supplied stack remains subject to its draft-only/no-merge instructions.
+**Operator-only host procedure. Agents MUST NOT execute these host/infra steps.** A human operator runs them on `shiko-hermes-ops` or the selected Linux systemd host. Writing this runbook does not perform or authorize a cutover, merge, deployment, account change, or restart. The boundary stack remains subject to its draft-only/no-merge instructions.
 
-Implementation basis: `hermes_cli/kanban_board_server.py`, `hermes_cli/kanban_board_route.py`, `hermes_cli/kanban_board_dispatch.py`, `hermes_cli/kanban_board_gateway.py`, and `tools/verify/kanban_boundary_acceptance.py` supplied in `refs/`. The binding checklist in `prompt.md` supplies the dashboard/CLI integration requirements. `design.md` §8 and `spec-continue.md` supply decision context, not current configuration names. This document is an offline artifact; it does not attest to current Forgejo CI, guarded Memory connectivity, or live host state.
+Implementation basis: `hermes_cli/kanban_board_server.py`, `hermes_cli/kanban_board_route.py`, `hermes_cli/kanban_board_dispatch.py`, `hermes_cli/kanban_board_gateway.py`, `hermes_cli/web_server_dashboard.py`, `plugins/kanban/dashboard/plugin_api.py`, and `tools/verify/kanban_boundary_acceptance.py`.
 
 ## 1. Record decisions and host paths
 
@@ -19,7 +19,7 @@ Fill these decisions before host cutover; they do not block authoring this docum
 | Soft-tier acceptance | `<SOFT_TIER_ACCEPTED>`: accept the token + dumpability + Yama controls and the same-UID residual above. No YAML switch is implied by this record. |
 | Overrides | `<OVERRIDE_WORKFLOW_ACCEPTED>`: `/kanban` chat slash and agent-UID dashboard lose `--force`; use operator CLI or separate operator-UID dashboard with sign-in. |
 | Root operator | `allow_root: false` by default. Set `true` only if the operator chooses to allow sudo/root to act as operator. Root is never an agent. |
-| CI capacity | `MAX_TARGETS = 175`; the stack was split to stay under 175 rather than raising the cap. Check exact-head gates before any later release. |
+| CI capacity | `MAX_TARGETS = 175` in `.forgejo/scripts/changed_tests.py`; the Kanban boundary stack was split into small PRs to stay below 175. Check exact-head gates before any later release. |
 | Dashboard and model policy | `<DASHBOARD_POLICY_ACCEPTED>`: mandatory `auth_required` sign-in; agents retain `model_override` and `reasoning_effort` at `create_task` time. Changing existing cards through `set_model_override` / `set_reasoning_effort` is operator-only. |
 
 Replace every `<PLACEHOLDER>` before running a block. Shell examples use Bash on the host. YAML and systemd blocks are file contents, not shell commands. Use absolute paths without spaces in unit examples.
@@ -29,8 +29,10 @@ Replace every `<PLACEHOLDER>` before running a block. Shell examples use Bash on
 | `<OPERATOR_USER>` | Human login, distinct from agent and board accounts. |
 | `<PREVIOUS_SERVICE_USER>`, `<PREVIOUS_SERVICE_GROUP>` | Recorded pre-cutover board owner/group for rollback. |
 | `<KANBAN_HOME>` | Actual kanban root: contains default `kanban.db` and `kanban/boards/<slug>/kanban.db`. Use a neutral board-owned location outside any agent-owned ancestor. |
-| `<PREVIOUS_KANBAN_HOME>` | Original root, if relocation is necessary. Record source and destination in the rollback manifest. |
+| `<PREVIOUS_KANBAN_HOME>` | Original root for rollback; same as `<KANBAN_HOME>` when not relocated. Record source and destination in the rollback manifest. |
+| `<PREVIOUS_SERVICE_HERMES_HOME>` | Recorded absolute Hermes home of the original service account. |
 | `<AGENT_HERMES_HOME>` | Gateway's Hermes home, not its Unix login home; e.g. `/home/hermes-agent/.hermes`. |
+| `<AGENT_GROUP>` | Unprivileged primary group for `<AGENT_USER>`, verified with `id -gn '<AGENT_USER>'`. |
 | `<AGENT_LOGIN_HOME>` | Unix login-home ancestor, if the Hermes home is beneath it. |
 | `<OPERATOR_HERMES_HOME>` | Operator's distinct Hermes configuration home. |
 | `<GATEWAY_SOCKET_GROUP>` | Prefer dedicated `hermes-gateway-board`; alternative `hermes-board-clients`. |
@@ -40,7 +42,7 @@ Replace every `<PLACEHOLDER>` before running a block. Shell examples use Bash on
 | `<PROJECT_REPO>` | A task project repository requiring shared worktrees; never the privileged Hermes executable installation. |
 | `<BACKUP_DIR>` | New, operator/root-only backup directory outside the board root. |
 
-Before starting, record the approved guarded Shiko Memory route, Forgejo `ShikoGameStore/hermes-agent` reviewed revision/stack state, service configuration, active board inventory, and running implementation revision through approved read-only access. Do not infer current state from the dated continuation note. No Shiko store files or store deployment are changed by this procedure.
+Before starting, record the deployed Hermes git revision, service configuration, active board inventory, and pre-cutover pause/dispatcher state.
 
 ## 2. Create accounts, groups, and kernel controls
 
@@ -101,12 +103,40 @@ Expect `kernel.yama.ptrace_scope = 1`. Avoid `hidepid` on `/proc`; if host polic
 
 ## 3. Pause, drain, stop writers, and back up
 
-Run pre-cutover Hermes CLI commands in the existing service home/root context. Pause dispatch before changing ownership:
+Run pre-cutover Hermes CLI commands in the existing service home/root context. BEFORE running `hermes pause`, touching `ESTOP`, or editing dispatcher configuration, create the private backup directory and record the current state in `<BACKUP_DIR>/pre-cutover-state.txt`:
 
 ```bash
-hermes pause
-# Explicit board-root pause, retained through startup/acceptance:
-sudo touch '<KANBAN_HOME>/ESTOP'
+sudo install -d -o root -g root -m 0700 '<BACKUP_DIR>'
+sudo test -e '<KANBAN_HOME>/ESTOP'  # exit 0: exists; exit 1: absent; investigate other errors
+```
+
+Write the manifest as an operator/root-only file (mode `0600`); do not source it as shell code. Record the original service account and absolute Hermes home, the gateway's `<AGENT_HERMES_HOME>`, `/var/lib/hermes-board/.hermes`, and every affected served-profile home. For each, inspect and record its pause state using the installed Hermes pause/status mechanism; record a nonexistent home as absent. Stop if the state cannot be determined. For every affected `config.yaml`, save its path and the exact pre-cutover `kanban.dispatch_in_gateway` value, including whether the key or file was absent, before changing it. Preserve the original config files securely too.
+
+Include these control entries, replacing the initial state with the observed values. Start all mutation flags at `no`; change one to `yes` only after the corresponding cutover action succeeds:
+
+```text
+estop_preexisting=<yes-or-no>
+cutover_created_estop=no
+agent_home_prepaused=<yes-or-no-or-absent>
+cutover_paused_agent_home=no
+board_home_prepaused=<yes-or-no-or-absent>
+cutover_paused_board_home=no
+previous_service_home_prepaused=<yes-or-no>
+cutover_paused_previous_service_home=no
+rollback_paused_previous_service_home=no
+```
+
+Add equivalent pre-state and mutation entries for each affected profile home. Record precisely which account/home each successful `hermes pause` used. If the original service home is also the agent home, keep both sets of manifest entries consistent and resume it only once. Preserve pre-existing pauses; do not call `pause` on an already paused home. Pause only previously unpaused homes, in their own account/home context, and mark each successful action in the manifest. If the existing service home is the agent home, the invocation is:
+
+```bash
+sudo -u '<AGENT_USER>' env HERMES_HOME='<AGENT_HERMES_HOME>' \
+  HERMES_KANBAN_HOME='<KANBAN_HOME>' '<HERMES_CLI>' pause
+# After success, set cutover_paused_agent_home=yes in the manifest.
+# Create the board-root pause only when the manifest records it was absent:
+if sudo grep -Fxq 'estop_preexisting=no' '<BACKUP_DIR>/pre-cutover-state.txt'; then
+  sudo touch '<KANBAN_HOME>/ESTOP'
+  # After success, set cutover_created_estop=yes in the manifest.
+fi
 hermes kanban list
 hermes kanban stats
 # For an operator-selected stuck run only:
@@ -189,6 +219,7 @@ sudo install -d -o hermes-board -g hermes-work -m 2770 '<KANBAN_HOME>/kanban/wor
 sudo chgrp -R hermes-work '<KANBAN_HOME>/kanban/workspaces'
 sudo chmod -R g+rwX '<KANBAN_HOME>/kanban/workspaces'
 sudo find '<KANBAN_HOME>/kanban/workspaces' -type d -exec chmod 2770 {} +
+sudo setfacl -R -m g:hermes-work:rwX,d:g:hermes-work:rwX '<KANBAN_HOME>/kanban/workspaces'
 ```
 
 For each task project repo, including existing `<PROJECT_REPO>/.worktrees/<task_id>`:
@@ -197,11 +228,30 @@ For each task project repo, including existing `<PROJECT_REPO>/.worktrees/<task_
 sudo chgrp -R hermes-work '<PROJECT_REPO>'
 sudo chmod -R g+rwX '<PROJECT_REPO>'
 sudo find '<PROJECT_REPO>' -type d -exec chmod g+s {} +
+sudo setfacl -R -m g:hermes-work:rwX,d:g:hermes-work:rwX '<PROJECT_REPO>'
 git -C '<PROJECT_REPO>' config core.sharedRepository group
 sudo git config --system --add safe.directory '<PROJECT_REPO>'
 ```
 
 Run the local git-config command as the repository owner. Add individual worktree paths as safe directories if required, or use per-user protected git configuration for both `hermes-board` and `<AGENT_USER>` instead of the system setting. Never use `safe.directory '*'`. Trust only the selected task repos; do not make the board service's executable code group-writable by `hermes-work`.
+
+Without default ACLs, the board service's `UMask=0027` produces ordinary files/directories with modes `0640`/`0750`. Setgid inherits group `hermes-work`, not group write permission. The access ACLs above repair existing entries; default ACLs on directories preserve group write for ordinary new files and subdirectories across both UIDs. Explicit private creation modes can still restrict access. Apply these shared ACLs ONLY to `kanban/workspaces` and selected task repositories, NEVER to `<KANBAN_HOME>`, `<KANBAN_HOME>/kanban`, or board control paths.
+
+Verify inheritance under both shared roots, including a newly created subdirectory, and require both agent writes to succeed. Each probe uses a unique directory and removes only its own files:
+
+```bash
+for shared_root in '<KANBAN_HOME>/kanban/workspaces' '<PROJECT_REPO>'; do
+  (
+    set -eu
+    probe=$(sudo -u hermes-board mktemp -d "$shared_root/.hermes-acl-check.XXXXXXXX")
+    trap 'sudo -u hermes-board rm -f -- "$probe/child/file"; sudo -u hermes-board rmdir -- "$probe/child" "$probe"' EXIT
+    # mktemp deliberately uses 0700; widen only this probe directory.
+    sudo -u hermes-board chmod 2770 "$probe"
+    sudo -u hermes-board bash -c 'umask 0027; mkdir "$1/child"; printf "probe\n" > "$1/child/file"' bash "$probe"
+    sudo -u '<AGENT_USER>' bash -c 'printf "agent write\n" >> "$1/child/file"' bash "$probe"
+  ) || exit 1
+done
+```
 
 ## 5. Install root-controlled server configuration and unit
 
@@ -331,13 +381,15 @@ Update the existing gateway system unit/drop-in while preserving its reviewed `E
 ```ini
 [Service]
 User=<AGENT_USER>
+Group=<AGENT_GROUP>
 Environment=HERMES_HOME=<AGENT_HERMES_HOME>
 Environment=HERMES_HOME_MODE=0710
 Environment=HERMES_KANBAN_HOME=<KANBAN_HOME>
+SupplementaryGroups=
 SupplementaryGroups=hermes-board-read hermes-board-clients hermes-work <GATEWAY_SOCKET_GROUP>
 ```
 
-Verify its primary `Group=` is appropriate for the agent, not a retained privileged group. Every gateway process, managed worker, terminal child, and agent cron must run under the unprivileged agent identity. If moving accounts, transfer the agent's own profiles/secrets/sessions securely; never mix these into the board server home.
+The empty `SupplementaryGroups=` resets accumulated drop-in entries before adding the reviewed groups. Verify `<AGENT_GROUP>` and the account's own group memberships are unprivileged too; the reset does not remove groups granted through the account database. Every gateway process, managed worker, terminal child, and agent cron must run under the unprivileged agent identity. If moving accounts, transfer the agent's own profiles/secrets/sessions securely; never mix these into the board server home.
 
 Provide group search access on each ancestor of the gateway board socket. The board account must traverse the Unix login home, Hermes home, and any `profiles/` and profile directory. The Hermes home and profile socket parent must be owned by an agent UID, with no group/world write; `0710` permits traversal without listing:
 
@@ -435,11 +487,15 @@ sudo stat -c '%a %U:%G %n' /run/hermes-board /run/hermes-board/board.sock
 # Expect socket 660 hermes-board:hermes-board-clients.
 sudo systemctl start '<GATEWAY_SERVICE>'
 sudo systemctl is-active '<GATEWAY_SERVICE>'
+sudo systemctl show '<GATEWAY_SERVICE>' -p User -p Group -p SupplementaryGroups
+gateway_pid=$(sudo systemctl show '<GATEWAY_SERVICE>' -p MainPID --value)
+test "$gateway_pid" -gt 0 || exit 1
+sudo awk '/^(Uid|Gid|Groups):/ {print}' "/proc/${gateway_pid}/status"
 sudo stat -c '%a %U:%G %n' '<AGENT_HERMES_HOME>/gateway.board.sock'
 # Expect socket 660 <AGENT_USER>:<GATEWAY_SOCKET_GROUP>.
 ```
 
-Also check served-profile socket locations/multiplexer routing and actual process UIDs. Do not fix a startup refusal by making `/run/hermes-board` group-writable. Use `journalctl -u hermes-board-server.service` and the gateway unit's journal for failures, sharing only redacted diagnostics.
+Before acceptance, compare the effective unit identity and `/proc/<gateway_pid>/status` `Uid:`, `Gid:`, and `Groups:` against `id '<AGENT_USER>'` and the host group database (`getent group`). Require the expected agent UID/primary GID and zero retained privileged memberships, including `sudo`, `wheel`, `docker`, and `hermes-board`; stop if any are present. Also check served-profile socket locations/multiplexer routing and actual process UIDs. Do not fix a startup refusal by making `/run/hermes-board` group-writable. Use `journalctl -u hermes-board-server.service` and the gateway unit's journal for failures, sharing only redacted diagnostics.
 
 From `<HERMES_REPO>`, FIRST execute the PR 7 script as the non-root agent. Ensure its `HERMES_HOME` and `HERMES_KANBAN_HOME` select the same board root as the server (sudo may strip caller environment):
 
@@ -485,21 +541,30 @@ Single-UID CI/pre-flight sanity uses only:
 <HERMES_PYTHON> tools/verify/kanban_boundary_acceptance.py --simulate --json
 ```
 
-Run simulation in a POSIX environment; do not combine it with live target flags. It uses isolated temporary homes and a peer-UID seam. It does NOT prove kernel account separation, cross-UID home traversal, live gateway FD delivery, or host dashboard authentication. Root simulation skips its DAC checks. This snapshot directory lacks the full installed Hermes package; it is not a substitute host test environment.
+Run simulation in a POSIX environment; do not combine it with live target flags. It uses isolated temporary homes and a peer-UID seam. It does NOT prove kernel account separation, cross-UID home traversal, live gateway FD delivery, or host dashboard authentication. Root simulation skips its DAC checks.
 
-After acceptance, remove only the pause introduced for this cutover and resume dispatch deliberately:
+After both acceptance modes pass, use the manifest to remove only pauses introduced by this cutover. Preserve every pre-existing operator pause/ESTOP. If a home was already paused, leave it paused; dispatch remains blocked until its operator releases it separately. Resume the gateway agent home as well as the board private home when their mutation flags say this cutover paused them:
 
 ```bash
-sudo rm -- '<KANBAN_HOME>/ESTOP'
-# If the board server's private home was paused, resume that home too:
-sudo -u hermes-board env HERMES_HOME=/var/lib/hermes-board/.hermes \
-  HERMES_KANBAN_HOME='<KANBAN_HOME>' '<HERMES_CLI>' resume
+if sudo grep -Fxq 'cutover_paused_agent_home=yes' '<BACKUP_DIR>/pre-cutover-state.txt'; then
+  sudo -u '<AGENT_USER>' env HERMES_HOME='<AGENT_HERMES_HOME>' \
+    HERMES_KANBAN_HOME='<KANBAN_HOME>' '<HERMES_CLI>' resume
+fi
+if sudo grep -Fxq 'cutover_paused_board_home=yes' '<BACKUP_DIR>/pre-cutover-state.txt'; then
+  sudo -u hermes-board env HERMES_HOME=/var/lib/hermes-board/.hermes \
+    HERMES_KANBAN_HOME='<KANBAN_HOME>' '<HERMES_CLI>' resume
+fi
+# Repeat for any other home recorded as paused by this cutover.
+if sudo grep -Fxq 'estop_preexisting=no' '<BACKUP_DIR>/pre-cutover-state.txt' && \
+   sudo grep -Fxq 'cutover_created_estop=yes' '<BACKUP_DIR>/pre-cutover-state.txt'; then
+  sudo rm -- '<KANBAN_HOME>/ESTOP'
+fi
 hermes kanban stats  # from configured operator shell
 ```
 
 Observe a disposable dispatched task through claim, gateway receipt, worker start, and completion/review; check worker UID and dispatcher activity. Verify agent read-only access still sees subsequent WAL commits. Do not claim host success from socket existence alone.
 
-Final manual step AFTER host cutover: run Playwright against the actual dashboard in boundary mode. Check desktop and mobile, EN/AR where bilingual; inspect screenshots. Verify unsigned access does not receive `window.__HERMES_SESSION_TOKEN__`, sign-in is required, agent-dashboard force/operator routes yield `403` without changing a disposable card, and the separate signed-in operator dashboard can perform the intended override. Record PASS/FAIL/WARN counts and screenshot evidence; third-party tracker errors are WARN. Any FAIL leaves cutover incomplete. Preserve the required pre-cutover browser baseline for comparison. Reattach to the approved Memory/source/running-implementation anchors before closing the operator cutover record.
+Final manual step AFTER host cutover: run Playwright against the actual Hermes dashboard in boundary mode on desktop and mobile; inspect screenshots. Verify `GET /` withholds `window.__HERMES_SESSION_TOKEN__`, sign-in is required, agent-UID dashboard force/operator routes return HTTP `403` without mutating a disposable card, and a separate signed-in operator-UID dashboard can perform the intended override. Record PASS/FAIL counts and screenshot evidence. Any FAIL leaves cutover incomplete. Preserve the pre-cutover browser baseline for comparison.
 
 ## 9. Troubleshooting refusals
 
@@ -538,7 +603,7 @@ For missing WAL/SHM, verify that the server has opened the selected board and re
 
 Rollback returns to the previous trust model: the prior service user regains direct board writes. Keep services stopped while changing routing/ownership. Do not run old and boundary dispatchers together.
 
-1. Pause dispatch with `<KANBAN_HOME>/ESTOP`; drain/reclaim any newly started runs deliberately. Stop dashboards/CLI writers and detached workers as in Phase 3. Save a fresh consistent post-cutover backup before deciding whether to restore older data.
+1. Consult `<BACKUP_DIR>/pre-cutover-state.txt` before changing pause state. Pause dispatch with `<KANBAN_HOME>/ESTOP`; if rollback creates a missing ESTOP, record `rollback_created_estop=yes` in that manifest after success. Preserve an existing ESTOP. Record any additional rollback home pauses with their prior state and a separate mutation flag; never resume a home that was already paused. Drain/reclaim any newly started runs deliberately. Stop dashboards/CLI writers and detached workers as in Phase 3. Save a fresh consistent post-cutover backup before deciding whether to restore older data.
 2. Stop gateway and board server, then disable the board unit:
 
    ```bash
@@ -547,7 +612,7 @@ Rollback returns to the previous trust model: the prior service user regains dir
    sudo systemctl disable hermes-board-server.service
    ```
 
-3. In agent, operator, and served-profile `config.yaml` files, unset/remove the entire `kanban.board_server` mapping (`socket`, `account`, `gateway_socket_group`), and set `kanban.dispatch_in_gateway: true`. Remove boundary env values from shell profiles, units/drop-ins, and environment files as well:
+3. In agent, operator, and served-profile `config.yaml` files, unset/remove the entire `kanban.board_server` mapping (`socket`, `account`, `gateway_socket_group`), and restore each file's saved pre-cutover `kanban.dispatch_in_gateway` value from the manifest/config backup. If the key was absent, remove it instead of inserting a value; do not recreate an originally absent file solely for this setting. Remove boundary env values from shell profiles, units/drop-ins, and environment files as well:
 
    ```bash
    unset HERMES_KANBAN_SOCKET HERMES_KANBAN_BOARD_ACCOUNT HERMES_KANBAN_GATEWAY_SOCKET_GROUP
@@ -570,12 +635,21 @@ Rollback returns to the previous trust model: the prior service user regains dir
 
    If data restoration is necessary, select the verified pre-cutover database at `<BACKUP_DIR>/db/kanban.db`, or `<BACKUP_DIR>/db/kanban/boards/<slug>/kanban.db`, matching each original board. Restoring loses changes since that backup. With ALL writers/readers stopped, preserve the current DB and matching `-wal`/`-shm` together in a separate recovery location, copy the selected standalone SQLite backup into place, and ensure no stale sidecars remain beside it. Restore ownership/modes, attachments/metadata from their matching filesystem backup if needed, and run `PRAGMA integrity_check` before restart. Never mix an old main DB with new WAL/SHM files.
 
-6. Remove only the cutover's ESTOP and resume in the restored service home's context; then reload and start the gateway:
+6. Restore pause state from the manifest. Resume each home ONLY if a successful cutover/rollback pause was recorded for that home and it was unpaused before that action; use its recorded account and absolute home. This includes `<AGENT_HERMES_HOME>`, the board private home, and the original service/profile homes as applicable. Do not resume pre-existing operator pauses. For the restored service home, use this pattern only after that manifest check:
 
    ```bash
-   sudo rm -- '<KANBAN_HOME>/ESTOP'
-   # Run as the previous service account with its original HERMES_HOME/root:
-   hermes resume
+   if sudo grep -Fxq 'previous_service_home_prepaused=no' '<BACKUP_DIR>/pre-cutover-state.txt' && \
+      { sudo grep -Fxq 'cutover_paused_previous_service_home=yes' '<BACKUP_DIR>/pre-cutover-state.txt' || \
+        sudo grep -Fxq 'rollback_paused_previous_service_home=yes' '<BACKUP_DIR>/pre-cutover-state.txt'; }; then
+     sudo -u '<PREVIOUS_SERVICE_USER>' env HERMES_HOME='<PREVIOUS_SERVICE_HERMES_HOME>' \
+       HERMES_KANBAN_HOME='<PREVIOUS_KANBAN_HOME>' '<HERMES_CLI>' resume
+   fi
+   # Use the restored active root if relocation has been reversed.
+   if sudo grep -Fxq 'estop_preexisting=no' '<BACKUP_DIR>/pre-cutover-state.txt' && \
+      { sudo grep -Fxq 'cutover_created_estop=yes' '<BACKUP_DIR>/pre-cutover-state.txt' || \
+        sudo grep -Fxq 'rollback_created_estop=yes' '<BACKUP_DIR>/pre-cutover-state.txt'; }; then
+     sudo rm -- '<PREVIOUS_KANBAN_HOME>/ESTOP'
+   fi
    sudo systemctl daemon-reload
    sudo systemctl start '<GATEWAY_SERVICE>'
    hermes kanban stats
@@ -592,5 +666,5 @@ Rollback returns to the previous trust model: the prior service user regains dir
 - User bus and inherited-scope-FD test passed under `hermes-board`.
 - Both sockets have expected UID/group/mode; configured home/profile routing and service process identities verified.
 - Agent acceptance first, operator acceptance second: exact command, revision, exit code, pass/fail/skip counts, reports, and probe cleanup recorded.
-- Real dispatch/receipt/worker lifecycle observed after intentional resume; dashboard Playwright desktop/mobile and applicable language screenshots inspected, counts recorded, no FAIL outstanding.
-- Guarded Memory route, canonical Forgejo candidate state, and actual running implementation rechecked. This runbook file alone is not evidence that a host cutover occurred.
+- Real dispatch/receipt/worker lifecycle observed after manifest-controlled resume; pre-existing operator pauses preserved.
+- Deployed Hermes revision confirmed; acceptance outputs archived; dashboard browser check passed with screenshots inspected, counts recorded, and no FAIL outstanding. This runbook file alone is not evidence that a host cutover occurred.
