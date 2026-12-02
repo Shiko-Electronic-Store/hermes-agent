@@ -104,11 +104,12 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
         logger.warning("invalid HERMES_KANBAN_RUN_ID=%r", raw_run_id)
 
     from hermes_cli import kanban_db as _kb
-    from hermes_cli import kanban_db_connect as _kbc
+    from hermes_cli import kanban_board_route as _route
+    from agent import kanban_run_token as _run_token
     from hermes_cli.goals import run_kanban_goal_loop as _run_loop, DEFAULT_MAX_TURNS as _DEF_TURNS
 
     # Goal text = title + body (the acceptance criteria the judge evaluates against).
-    with _kbc.connect_closing() as conn:
+    with _route.connect_closing() as conn:
         task = _kb.get_task(conn, task_id)
         if worker_run_id is None:
             worker_run_id = goal_loop_run_id(conn, task_id)
@@ -134,20 +135,21 @@ def _run_kanban_goal_loop_q(cli: HermesCLI, first_response: str, run_turn=None, 
         }
 
     def _task_status() -> str | None:
-        with _kbc.connect_closing() as c:
+        with _route.connect_closing() as c:
             return (_kb.goal_run_status(c, task_id, worker_run_id)
                     if worker_run_id is not None else "superseded")
 
     def _block(reason: str) -> None:
-        with _kbc.connect_closing() as c:
+        with _route.connect_closing() as c:
             run_id = worker_run_id  # bound once; never adopt a successor during the loop
-            if run_id is None:
+            token = _run_token.for_task(task_id)
+            in_boundary = _route.boundary() is not None
+            if (in_boundary and not token) or (not in_boundary and run_id is None):
                 # Cannot prove this process owns the card's run: block_task would refuse
                 # (live claim) or, worse, close a successor's run. Say so instead of nothing.
-                logger.error("kanban goal loop: cannot block %s: no HERMES_KANBAN_RUN_ID and no "
-                             "matching HERMES_KANBAN_CLAIM_LOCK", task_id)
+                logger.error("kanban goal loop: cannot block %s: no owned boundary token or valid local run id", task_id)
                 return
-            _kb.block_task(c, task_id, reason=reason, expected_run_id=run_id)
+            _route.write(c, "block_task", task_id, reason=reason, run_token=token, expected_run_id=run_id)
 
     _run_loop(
         task_id=task_id, goal_text=goal_text, run_turn=run_turn or _quiet_turn,
@@ -425,10 +427,10 @@ def _collect_kanban_task_images(single_query_images):
         return single_query_image_urls
     try:
         from hermes_cli import kanban_db as _kb
-        from hermes_cli import kanban_db_connect as _kbc
+        from hermes_cli import kanban_board_route as _route
         from agent.image_routing import extract_image_refs as _extract_refs
 
-        with _kbc.connect_closing() as _conn:
+        with _route.connect_closing() as _conn:
             _task = _kb.get_task(_conn, _kanban_task_id)
         _body = getattr(_task, "body", "") if _task is not None else ""
         if _body:

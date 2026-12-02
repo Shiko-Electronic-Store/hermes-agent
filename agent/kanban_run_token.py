@@ -30,8 +30,9 @@ _MAX_REMEMBERED = 1024
 def remember(board: str, task_id: str, run_id: int, token: Optional[str]) -> None:
     """Keep ``token`` for this attempt. A card's earlier runs are dropped (a token only proves its own
     run), and the oldest entries go past ``_MAX_REMEMBERED`` so a long-lived owner holds few secrets."""
-    if not token:
+    if not isinstance(token, str) or not token:
         return
+    _not_dumpable()
     key = (str(board), str(task_id), int(run_id))
     with _LOCK:
         for old in [k for k in _BY_ATTEMPT if k[:2] == key[:2] and k != key]:
@@ -56,9 +57,10 @@ def bind(task_id: str, run_id: int, token: Optional[str]) -> None:
     """This worker process runs ``task_id``'s run ``run_id``; keep its token (if any) in memory."""
     global _OWN
     with _LOCK:
+        _OWN = None
+        if token:
+            _not_dumpable()
         _OWN = (str(task_id), int(run_id), str(token)) if token else None
-    if token:
-        _not_dumpable()
 
 
 def for_task(task_id: Optional[str]) -> Optional[str]:
@@ -74,13 +76,41 @@ def protect_process_if_boundary() -> None:
     """Called first thing in a managed worker: with a board server configured, make this process
     undumpable before any frame (and so any token) arrives, not only once the token is bound.
 
-    Reads only the environment: the worker must not load config before its bootstrap names its home.
-    A board server configured in config.yaml alone is covered by :func:`bind` once the token arrives
-    (the token travels on a socketpair the agent's processes cannot reopen)."""
+    The owner also marks token-bearing launches, since the bootstrap may name a different home.
+    Otherwise inspect config.yaml as well as environment pins before decoding the bootstrap.
+    Keep this check independent of runtime config imports: worker policy has not bound yet.
+    An unreadable or malformed config requires memory protection, not a failed bootstrap."""
     import os
-    if not (os.environ.get("HERMES_KANBAN_SOCKET") or "").strip():
+    from pathlib import Path
+
+    pinned = any(os.environ.get(name, "").strip() for name in (
+        "HERMES_KANBAN_SOCKET", "HERMES_KANBAN_BOARD_ACCOUNT", "HERMES_KANBAN_BOUNDARY"))
+    if pinned:
+        _not_dumpable()
         return
-    _not_dumpable()
+    try:
+        cfg_path = Path(os.environ.get("HERMES_HOME") or (Path.home() / ".hermes")) / "config.yaml"
+        try:
+            text = cfg_path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return
+        import hermes_yaml
+
+        cfg = hermes_yaml.safe_load(text)
+        if not isinstance(cfg, dict):
+            raise ValueError("config must be a mapping")
+        for key in ("kanban", "board_server"):
+            cfg = cfg.get(key, {})
+            if not isinstance(cfg, dict):
+                raise ValueError("kanban board server config must be a mapping")
+        socket = str(cfg.get("socket") or "").strip()
+        account = cfg.get("account")
+        configured = bool(socket or (account is not None and str(account).strip()))
+    except Exception:
+        # Even ignore_user_config troubleshooting workers must protect any possible token.
+        configured = True
+    if configured:
+        _not_dumpable()
 
 
 def clear() -> None:
@@ -99,6 +129,10 @@ def _not_dumpable() -> None:
     try:
         import ctypes
         PR_SET_DUMPABLE = 4
-        ctypes.CDLL(None, use_errno=True).prctl(PR_SET_DUMPABLE, 0, 0, 0, 0)
-    except Exception:  # best effort: the token is still never exported
-        pass
+        PR_GET_DUMPABLE = 3
+        libc = ctypes.CDLL(None, use_errno=True)
+        if (libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0
+                or libc.prctl(PR_GET_DUMPABLE, 0, 0, 0, 0) != 0):
+            raise RuntimeError
+    except Exception:
+        raise RuntimeError("Cannot protect kanban run token memory") from None

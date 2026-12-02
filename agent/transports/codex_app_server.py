@@ -134,7 +134,7 @@ class CodexAppServerClient:
                 kanban_db = spawn_env.get("HERMES_KANBAN_DB")
                 default_root = os.path.join(spawn_env.get("HERMES_HOME", os.path.expanduser("~/.hermes")), "kanban")
                 kanban_root = os.path.dirname(kanban_db) if kanban_db else spawn_env.get("HERMES_KANBAN_ROOT", default_root)
-                cmd += ["-c", f'sandbox_workspace_write.writable_roots=["{kanban_root}"]']
+                cmd += ["-c", f"sandbox_workspace_write.writable_roots={json.dumps([kanban_root])}"]
             cmd += ["-c", "sandbox_workspace_write.network_access=false"]
         # Codex emits tracing to stderr; default WARN keeps it quiet for users.
         spawn_env.setdefault("RUST_LOG", "warn")

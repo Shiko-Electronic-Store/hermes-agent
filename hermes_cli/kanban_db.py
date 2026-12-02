@@ -4621,6 +4621,8 @@ def gc_events(conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3
     """
     cutoff = int(time.time()) - _retention_seconds(older_than_seconds)
     with write_txn(conn):
+        from hermes_cli.kanban_board_server import purge_reporting_tokens
+        purge_reporting_tokens(conn)
         cur = conn.execute(
             # ``archived`` events stay: the newest one says whether the card was archived
             # before its review (``unreviewed``), which still gates its children.

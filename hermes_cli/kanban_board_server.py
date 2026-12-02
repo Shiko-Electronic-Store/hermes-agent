@@ -67,6 +67,7 @@ AGENT_FRAME_OVERHEAD_BYTES = 256 * 1024
 DEFAULT_MAX_ATTACHMENT_BYTES = 25 * 1024 * 1024
 DEFAULT_IO_TIMEOUT_S = 30.0
 DEFAULT_MAX_CONNECTIONS = 64
+REPORTING_TOKEN_GRACE_SECONDS = 300
 OPERATOR = "operator"
 AGENT = "agent"
 # Path pins a worker gets; the server resolves boards itself and must not inherit any of them.
@@ -78,8 +79,13 @@ _TABLES_SQL = (
     " run_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, token_hash TEXT NOT NULL,"
     " created_at INTEGER NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_board_run_tokens_hash ON board_run_tokens(token_hash)",
+    "CREATE TABLE IF NOT EXISTS board_reporting_tokens ("
+    " run_id INTEGER PRIMARY KEY, task_id TEXT NOT NULL, token_hash TEXT NOT NULL,"
+    " expires_at INTEGER NOT NULL)",
+    "CREATE INDEX IF NOT EXISTS idx_board_reporting_tokens_hash ON board_reporting_tokens(token_hash)",
     "CREATE TABLE IF NOT EXISTS board_event_actors ("
     " event_id INTEGER PRIMARY KEY, actor TEXT NOT NULL)",
+    "CREATE TABLE IF NOT EXISTS board_server_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 )
 _ACTOR_SQL = (
     "CREATE TEMP TABLE IF NOT EXISTS board_actor_ctx (actor TEXT NOT NULL)",
@@ -394,21 +400,76 @@ def load_config(path: Path) -> BoardServerConfig:
 # --- run tokens and actors ---------------------------------------------------------------------------
 
 def ensure_tables(conn) -> None:
-    for sql in _TABLES_SQL:
-        conn.execute(sql)
-    for sql in (
-        "CREATE TRIGGER IF NOT EXISTS board_tokens_run_deleted AFTER DELETE ON task_runs BEGIN "
-        "DELETE FROM board_run_tokens WHERE run_id = OLD.id; END",
-        "CREATE TRIGGER IF NOT EXISTS board_tokens_run_ended AFTER UPDATE OF ended_at ON task_runs "
-        "WHEN NEW.ended_at IS NOT NULL BEGIN DELETE FROM board_run_tokens WHERE run_id = NEW.id; END",
-        "CREATE TRIGGER IF NOT EXISTS board_actors_event_deleted AFTER DELETE ON task_events BEGIN "
-        "DELETE FROM board_event_actors WHERE event_id = OLD.id; END",
-    ):
-        conn.execute(sql)
+    from hermes_cli.kanban_db_connect import write_txn
+
+    run_ended_sql = (
+        "CREATE TRIGGER board_tokens_run_ended AFTER UPDATE OF ended_at ON task_runs "
+        "WHEN OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL BEGIN "
+        "INSERT INTO board_reporting_tokens (run_id, task_id, token_hash, expires_at) "
+        f"SELECT run_id, task_id, token_hash, NEW.ended_at + {REPORTING_TOKEN_GRACE_SECONDS} "
+        "FROM board_run_tokens WHERE run_id = NEW.id; "
+        "DELETE FROM board_run_tokens WHERE run_id = NEW.id; END"
+    )
+    required = {
+        ('table', 'board_run_tokens'), ('index', 'idx_board_run_tokens_hash'),
+        ('table', 'board_reporting_tokens'), ('index', 'idx_board_reporting_tokens_hash'),
+        ('table', 'board_event_actors'), ('trigger', 'board_tokens_run_deleted'),
+        ('trigger', 'board_reporting_run_deleted'), ('trigger', 'board_tokens_run_ended'),
+        ('trigger', 'board_actors_event_deleted'), ('table', 'board_server_meta'),
+    }
+
+    def current():
+        schema = {(row[0], row[1]): row[2] for row in conn.execute(
+            "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger')")}
+        return (required <= schema.keys()
+                and schema[('trigger', 'board_tokens_run_ended')] == run_ended_sql
+                and conn.execute("SELECT 1 FROM board_server_meta "
+                                 "WHERE key='reporting_tokens_rev' AND value='2'").fetchone() is not None)
+
+    if current():
+        return
+    with write_txn(conn, allow_nested=True):
+        # A concurrent initializer may have finished while we waited for the writer lock.
+        if current():
+            return
+        for sql in _TABLES_SQL:
+            conn.execute(sql)
+        for sql in (
+            "CREATE TRIGGER IF NOT EXISTS board_tokens_run_deleted AFTER DELETE ON task_runs BEGIN "
+            "DELETE FROM board_run_tokens WHERE run_id = OLD.id; END",
+            "CREATE TRIGGER IF NOT EXISTS board_reporting_run_deleted AFTER DELETE ON task_runs BEGIN "
+            "DELETE FROM board_reporting_tokens WHERE run_id = OLD.id; END",
+            "CREATE TRIGGER IF NOT EXISTS board_actors_event_deleted AFTER DELETE ON task_events BEGIN "
+            "DELETE FROM board_event_actors WHERE event_id = OLD.id; END",
+        ):
+            conn.execute(sql)
+        trigger = conn.execute("SELECT sql FROM sqlite_master WHERE type='trigger' "
+                               "AND name='board_tokens_run_ended'").fetchone()
+        if trigger is None or trigger[0] != run_ended_sql:
+            conn.execute("DROP TRIGGER IF EXISTS board_tokens_run_ended")
+            conn.execute(run_ended_sql)
+        conn.execute("DELETE FROM board_run_tokens WHERE run_id IN "
+                     "(SELECT id FROM task_runs WHERE ended_at IS NOT NULL)")
+        # The revision certifies that historical orphans were reconciled in this transaction.
+        conn.execute("INSERT OR REPLACE INTO board_server_meta (key, value) "
+                     "VALUES ('reporting_tokens_rev', '2')")
 
 
 def _hash_token(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
+
+
+def purge_reporting_tokens(conn) -> None:
+    """GC also runs on local boards that have never enabled run tokens."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='board_reporting_tokens'").fetchone():
+        conn.execute("DELETE FROM board_reporting_tokens WHERE expires_at < ?", (int(time.time()),))
+
+
+def retire_reporting_token(conn, run_id: int) -> None:
+    """A terminal result consumes only an ended run's reporting capability, in its transaction."""
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='board_reporting_tokens'").fetchone():
+        conn.execute("DELETE FROM board_reporting_tokens WHERE run_id = ? AND EXISTS "
+                     "(SELECT 1 FROM task_runs WHERE id = ? AND ended_at IS NOT NULL)", (run_id, run_id))
 
 
 def issue_run_token(conn, task_id: str, run_id: int) -> str:
@@ -418,6 +479,7 @@ def issue_run_token(conn, task_id: str, run_id: int) -> str:
     ensure_tables(conn)
     token = secrets.token_hex(32)
     with write_txn(conn):
+        purge_reporting_tokens(conn)
         conn.execute(
             "INSERT OR REPLACE INTO board_run_tokens (run_id, task_id, token_hash, created_at) "
             "VALUES (?, ?, ?, ?)", (int(run_id), task_id, _hash_token(token), int(time.time())),
@@ -450,8 +512,15 @@ def verify_token_run(conn, task_id: str, token: str) -> tuple[int, Optional[str]
     """The run (current or ended) ``token`` was minted for, with its claim lock, when that run is
     ``task_id``'s. For the attempt's own after-the-fact events (its result after its verdict)."""
     ensure_tables(conn)
-    row = conn.execute("SELECT run_id, task_id FROM board_run_tokens WHERE token_hash = ?",
-                       (_hash_token(str(token)),)).fetchone()
+    purge_reporting_tokens(conn)
+    token_hash = _hash_token(str(token))
+    row = conn.execute(
+        "SELECT t.run_id, t.task_id FROM board_run_tokens t JOIN task_runs r ON r.id = t.run_id "
+        "WHERE t.token_hash = ? AND r.ended_at IS NULL "
+        "UNION ALL SELECT run_id, task_id FROM board_reporting_tokens "
+        "WHERE token_hash = ? AND expires_at >= ?",
+        (token_hash, token_hash, int(time.time())),
+    ).fetchone()
     if row is None or row[1] != task_id:
         raise RunTokenError(f"run token refused: it does not belong to a run of {task_id}")
     run = conn.execute("SELECT claim_lock FROM task_runs WHERE id = ? AND task_id = ?", (row[0], task_id)).fetchone()
@@ -771,8 +840,9 @@ class BoardServer:
         from hermes_cli import kanban_db as kb
         tids = [bound.arguments[p] for p in verb.task_params if p in bound.arguments]
         tid = bound.arguments.get(verb.token_task_param or (verb.task_params[0] if tids else ""))
-        original_run = (bound.arguments.get("expected_run_id") if verb.run_param == "claimer"
-                        else bound.arguments.get(verb.run_param)) if run_token is not None else None
+        run_param = ("run_id" if "run_id" in verb.server_params else
+                     "expected_run_id" if verb.run_param == "claimer" else verb.run_param)
+        original_run = bound.arguments.get(run_param) if run_token is not None else None
         consumed_state = None
 
         def snapshot():
@@ -796,11 +866,15 @@ class BoardServer:
                 if run_token is None:
                     if kb.in_review_phase(conn, tid):
                         raise RunTokenError(f"{verb.name}: task is in its review phase")
-                elif verify_run_token(conn, tid, run_token)[0] != original_run:
-                    raise RunTokenError(f"{verb.name}: token run changed")
+                else:
+                    verify = verify_token_run if verb.token_any_run else verify_run_token
+                    if verify(conn, tid, run_token)[0] != original_run:
+                        raise RunTokenError(f"{verb.name}: token run changed")
 
         def after():
             nonlocal consumed_state
+            # An after-verdict event may start with an ended run. Keep any subsequent
+            # housekeeping fenced to this request's exact state, just as for a verdict.
             if consumed_state is not None or (original_run is not None and
                                               _current_run(conn, tid)[0] != original_run):
                 consumed_state = snapshot()
@@ -870,7 +944,7 @@ class BoardServer:
             if isinstance(peer_pid, bool) or not isinstance(peer_pid, int) or peer_pid <= 0:
                 raise PolicyRefused(f"{verb.name}: pid must match the authenticated peer process")
             if named is not None and (isinstance(named, bool) or not isinstance(named, int) or named != peer_pid):
-                raise PolicyRefused(f"{verb.name}: pid must match the authenticated peer process ({peer_pid})")
+                raise PolicyRefused(f"{verb.name}: pid {named!r} is not the calling process (authenticated peer process {peer_pid})")
             bound.arguments[verb.peer_pid_param] = peer_pid
             for param, kind in verb.peer_identity:
                 bound.arguments[param] = _peer_identity(kind, peer_pid)

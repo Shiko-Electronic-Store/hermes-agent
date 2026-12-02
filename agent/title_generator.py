@@ -884,9 +884,9 @@ def _kanban_task_title() -> Optional[str]:
     if not task_id or not is_dispatcher_owned_worker_context():
         return None
     try:
-        from hermes_cli import kanban_db, kanban_db_connect
+        from hermes_cli import kanban_db, kanban_board_route
         from persistence.conversation.sessions import MAX_TITLE_LENGTH
-        with kanban_db_connect.connect_closing() as conn:
+        with kanban_board_route.connect_closing() as conn:
             task = kanban_db.get_task(conn, task_id)
         title = " ".join((task.title or "").split()) if task is not None else ""
         # Cards have no length cap; the title store rejects past MAX_TITLE_LENGTH (and the ``#N``

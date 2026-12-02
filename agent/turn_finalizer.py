@@ -65,6 +65,10 @@ def _record_kanban_budget_exhausted(
         from hermes_cli import kanban_board_route as _route
         from agent import kanban_run_token as _run_token
         _in_boundary = _route.boundary() is not None
+        token = _run_token.for_task(kanban_task)
+        if _in_boundary and token is None:
+            logger.warning("Cannot record budget-exhausted failure for task %s: no owned run token", kanban_task)
+            return
         owned_run_id = None
         if not _in_boundary:
             try:
@@ -82,7 +86,7 @@ def _record_kanban_budget_exhausted(
                 _conn,
                 'record_task_failure',
                 kanban_task,
-                run_token=_run_token.for_task(kanban_task),
+                run_token=token,
                 error=(
                     f"Iteration budget exhausted ({api_call_count}/{max_iterations}) — "
                     "task could not complete within the allowed iterations"

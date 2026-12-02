@@ -39,7 +39,7 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
     monkeypatch.setattr(Path, "home", lambda: tmp_path)
     for var in ("HERMES_KANBAN_TASK", "HERMES_KANBAN_RUN_ID", "HERMES_SESSION_ID", "HERMES_KANBAN_SOCKET",
-                "HERMES_KANBAN_BOARD_ACCOUNT", "HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_CLAIM_LOCK",
+                "HERMES_KANBAN_BOARD_ACCOUNT", "HERMES_KANBAN_BOUNDARY", "HERMES_DELEGATED_CHILD_CONTEXT", "HERMES_KANBAN_CLAIM_LOCK",
                 *bs.REFUSED_ENV_PINS):
         monkeypatch.delenv(var, raising=False)
     route._PRINCIPAL_CACHE.clear()
@@ -337,6 +337,23 @@ def test_the_bootstrap_frame_carries_the_token_beside_the_policy():
         kanban_run_token.clear()
 
 
+@pytest.mark.parametrize("kanban_json", [
+    None, "", "{", "null", "[]", '["legacy"]', '"legacy"', "1", "true", {},
+    '{"task_id": "t1", "run_id": 7}',
+    '{"board": "default", "run_id": 7}',
+    '{"board": "default", "task_id": "t1"}',
+    '{"board": "", "task_id": "t1", "run_id": 7}',
+    '{"board": "default", "task_id": "t1", "run_id": null}',
+    '{"board": "default", "task_id": "t1", "run_id": []}',
+    '{"board": "default", "task_id": "t1", "run_id": "bad"}',
+])
+def test_bootstrap_token_field_ignores_legacy_or_malformed_context(kanban_json):
+    from types import SimpleNamespace
+    from gateway.session_managed_worker import _kanban_run_token_field
+
+    assert _kanban_run_token_field(SimpleNamespace(kanban_json=kanban_json)) == {}
+
+
 def test_the_worker_accepts_and_keeps_the_token_in_memory(monkeypatch):
     from agent import kanban_run_token
     from agent.managed_worker import BOOTSTRAP_FIELDS
@@ -545,3 +562,657 @@ def test_a_boundary_worker_is_not_readable_by_its_own_uid(tmp_path):
     finally:
         child.kill()
         child.wait(10)
+
+
+# --- fail-closed memory protection -------------------------------------------------------------------
+
+@pytest.mark.parametrize("failure", ["set_denied", "set_nonzero", "get_dumpable", "get_denied", "load", "call"])
+def test_bind_fails_closed_without_disclosing_the_token(monkeypatch, failure):
+    import ctypes
+    import sys
+    from types import SimpleNamespace
+    from agent import kanban_run_token as tokens
+    secret = "private-run-capability"
+    tokens.clear()
+    monkeypatch.setattr(sys, "platform", "linux")
+    calls = []
+
+    def prctl(*args):
+        calls.append(args)
+        assert tokens._OWN is None  # bind holds the lock while hardening.
+        if failure == "call":
+            raise OSError(secret)
+        return {4: -1 if failure == "set_denied" else 1 if failure == "set_nonzero" else 0,
+                3: -1 if failure == "get_denied" else 1}[args[0]]
+
+    def load(*args, **kwargs):
+        if failure == "load":
+            raise OSError(secret)
+        return SimpleNamespace(prctl=prctl)
+
+    monkeypatch.setattr(ctypes, "CDLL", load)
+    try:
+        with pytest.raises(RuntimeError) as caught:
+            tokens.bind("t1", 7, secret)
+        assert secret not in str(caught.value)
+        assert caught.value.__suppress_context__
+        assert tokens.for_task("t1") is None
+        if failure in ("get_dumpable", "get_denied"):
+            assert calls == [(4, 0, 0, 0, 0), (3, 0, 0, 0, 0)]
+    finally:
+        tokens.clear()
+
+
+def test_bind_verifies_hardening_before_replacing_an_existing_token(monkeypatch):
+    from agent import kanban_run_token as tokens
+    tokens.clear()
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: None)
+    tokens.bind("t1", 1, "previous")
+
+    def refused():
+        assert tokens._OWN is None
+        raise RuntimeError("protection refused")
+
+    monkeypatch.setattr(tokens, "_not_dumpable", refused)
+    try:
+        with pytest.raises(RuntimeError):
+            tokens.bind("t1", 2, "new")
+        assert tokens.for_task("t1") is None
+    finally:
+        tokens.clear()
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_remember_hardens_before_storing_a_token(monkeypatch, refused):
+    from agent import kanban_run_token as tokens
+    tokens.clear()
+    calls = []
+
+    def harden():
+        assert tokens.recall("default", "t1", 1) is None
+        calls.append("protected")
+        if refused:
+            raise RuntimeError("protection refused")
+
+    monkeypatch.setattr(tokens, "_not_dumpable", harden)
+    try:
+        if refused:
+            with pytest.raises(RuntimeError):
+                tokens.remember("default", "t1", 1, "secret")
+            assert tokens.recall("default", "t1", 1) is None
+        else:
+            tokens.remember("default", "t1", 1, "secret")
+            assert tokens.recall("default", "t1", 1) == "secret"
+        assert calls == ["protected"]
+        tokens.remember("default", "t2", 2, None)
+        tokens.remember("default", "t2", 2, "")
+        assert calls == ["protected"]
+    finally:
+        tokens.clear()
+
+
+def test_successful_linux_hardening_checks_both_prctl_operations(monkeypatch):
+    import ctypes
+    import sys
+    from types import SimpleNamespace
+    from agent import kanban_run_token as tokens
+    calls = []
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(ctypes, "CDLL", lambda *a, **kw: SimpleNamespace(
+        prctl=lambda *args: calls.append(args) or 0))
+    tokens._not_dumpable()
+    assert calls == [(4, 0, 0, 0, 0), (3, 0, 0, 0, 0)]
+
+
+@pytest.mark.parametrize("pin", ["HERMES_KANBAN_SOCKET", "HERMES_KANBAN_BOARD_ACCOUNT", "HERMES_KANBAN_BOUNDARY"])
+def test_any_boundary_pin_hardens_before_config_is_available(home, monkeypatch, pin):
+    from agent import kanban_run_token as tokens
+    protected = []
+    monkeypatch.setenv(pin, "1")
+    monkeypatch.setattr(Path, "read_text", lambda *a, **kw: pytest.fail("explicit pin must protect without config"))
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: protected.append(True))
+    tokens.protect_process_if_boundary()
+    assert protected == [True]
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_yaml_only_worker_is_protected_before_bootstrap_decoding(home, monkeypatch, refused):
+    from types import SimpleNamespace
+    from agent import managed_worker as mw, kanban_run_token as tokens
+    (home / "config.yaml").write_text(
+        f"kanban:\n  board_server:\n    socket: /run/board.sock\n    account: {os.getuid()}\n", encoding="utf-8")
+    assert "HERMES_KANBAN_SOCKET" not in os.environ
+    order = []
+
+    def harden():
+        order.append("protect")
+        if refused:
+            raise RuntimeError("protection refused")
+
+    monkeypatch.setattr(tokens, "_not_dumpable", harden)
+    stream = SimpleNamespace(close=lambda: None)
+    monkeypatch.setattr(mw, "os", SimpleNamespace(dup=lambda fd: fd, dup2=lambda *a: None,
+                                                 fdopen=lambda *a, **kw: stream))
+    monkeypatch.setattr(mw, "sys", SimpleNamespace(
+        stdout=SimpleNamespace(fileno=lambda: 1), stderr=SimpleNamespace(fileno=lambda: 2),
+        stdin=SimpleNamespace(buffer=object())))
+    monkeypatch.setattr(mw, "WorkerChannel", lambda s: SimpleNamespace(stream=s, send=lambda *a, **kw: None))
+    monkeypatch.setattr(mw, "hello", lambda: {})
+
+    def decode(_stream):
+        assert order == ["protect"]
+        order.append("decode")
+        return {}
+
+    monkeypatch.setattr(mw, "read_frame", decode)
+    monkeypatch.setattr(mw, "validate_bootstrap", lambda frame: frame)
+    monkeypatch.setattr(mw, "execute", lambda *a: None)
+    if refused:
+        with pytest.raises(RuntimeError):
+            mw.main()
+        assert order == ["protect"]
+    else:
+        assert mw.main() == 0
+        assert order == ["protect", "decode"]
+
+
+@pytest.mark.parametrize("error", [PermissionError, OSError, UnicodeDecodeError])
+def test_boundary_config_read_errors_harden_without_failing_bootstrap(home, monkeypatch, error):
+    from agent import kanban_run_token as tokens
+    protected = []
+
+    def unreadable(*args, **kwargs):
+        if error is UnicodeDecodeError:
+            raise error("utf-8", b"\xff", 0, 1, "invalid byte")
+        raise error("unreadable config")
+
+    monkeypatch.setattr(Path, "read_text", unreadable)
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: protected.append(True))
+    tokens.protect_process_if_boundary()
+    assert protected == [True]
+
+
+@pytest.mark.parametrize("text,configured", [
+    (None, False),  # Missing config is the only read failure that means no boundary.
+    ("{}\n", False),
+    ("kanban: {}\n", False),
+    ("kanban:\n  board_server: {}\n", False),
+    ("kanban:\n  board_server:\n    socket: '  '\n    account: null\n", False),
+    ("kanban:\n  board_server:\n    socket: /run/board.sock\n", True),
+    ("kanban:\n  board_server:\n    account: hermes-board\n", True),
+    ("kanban:\n  board_server:\n    account: 0\n", True),
+    ("kanban: [\n", True),  # YAML parse failure.
+    ("", True),
+    ("[]\n", True),
+    ("kanban: null\n", True),
+    ("kanban:\n  board_server: []\n", True),
+    ("kanban:\n  board_server: null\n", True),
+])
+def test_worker_protection_reads_yaml_directly(home, monkeypatch, text, configured):
+    from agent import kanban_run_token as tokens
+    if text is not None:
+        (home / "config.yaml").write_text(text, encoding="utf-8")
+    protected = []
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: protected.append(True))
+    tokens.protect_process_if_boundary()
+    assert protected == ([True] if configured else [])
+
+
+def test_worker_protection_uses_default_home(home, monkeypatch):
+    from agent import kanban_run_token as tokens
+    monkeypatch.delenv("HERMES_HOME")
+    (home / "config.yaml").write_text("kanban:\n  board_server:\n    account: hermes-board\n", encoding="utf-8")
+    protected = []
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: protected.append(True))
+    tokens.protect_process_if_boundary()
+    assert protected == [True]
+
+
+def test_malformed_config_does_not_mask_memory_protection_failure(home, monkeypatch):
+    from agent import kanban_run_token as tokens
+    (home / "config.yaml").write_text("kanban: [\n", encoding="utf-8")
+
+    def refused():
+        raise RuntimeError("protection refused")
+
+    monkeypatch.setattr(tokens, "_not_dumpable", refused)
+    with pytest.raises(RuntimeError, match="protection refused"):
+        tokens.protect_process_if_boundary()
+
+
+@pytest.mark.parametrize("config_text", [
+    None,
+    "{}\n",
+    "kanban:\n  board_server:\n    socket: /run/board.sock\n    account: hermes-board\n",
+    "kanban: [\n",
+])
+@pytest.mark.parametrize("ignore_user_config", [False, True])
+def test_boundary_protection_preserves_worker_policy_import_order(home, config_text, ignore_user_config):
+    """A fresh interpreter must harden before policy binding without importing the runtime."""
+    import subprocess
+    import sys
+    import textwrap
+
+    if config_text is not None:
+        (home / "config.yaml").write_text(config_text, encoding="utf-8")
+    script = textwrap.dedent("""\
+        import sys
+        from agent.safe_worker_policy import _RUNTIME_IMPORTS
+
+        def assert_clean():
+            assert not _RUNTIME_IMPORTS.intersection(sys.modules), sorted(
+                _RUNTIME_IMPORTS.intersection(sys.modules))
+            assert 'hermes_cli.kanban_board_route' not in sys.modules
+
+        assert_clean()
+        from agent.kanban_run_token import protect_process_if_boundary
+        protect_process_if_boundary()
+        assert_clean()
+        from agent.managed_worker import bind_worker_policy
+        assert_clean()
+        bind_worker_policy({
+            'policy': {'config_json': '{}'},
+            'safe_mode': False,
+            'ignore_user_config': sys.argv[1] == 'True',
+        })
+        print('bound')
+        """)
+    result = subprocess.run(
+        [sys.executable, "-c", script, str(ignore_user_config)],
+        cwd=str(Path(__file__).resolve().parents[2]), env=os.environ.copy(),
+        capture_output=True, text=True, timeout=30,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "bound"
+
+
+@pytest.mark.parametrize("raw_run_id", [None, "invalid", "0"])
+def test_budget_finalizer_never_sends_an_unauthenticated_boundary_write(
+        board_server, conn, monkeypatch, raw_run_id):
+    import logging
+    from agent.turn_finalizer import _record_kanban_budget_exhausted
+    tid, run_id, _ = _worker(conn, monkeypatch, with_token=False)
+    if raw_run_id is None:
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", raw_run_id)
+    monkeypatch.setattr(route, "open_writer", lambda: pytest.fail("no token: must not attempt a write"))
+    _record_kanban_budget_exhausted(tid, 5, 5, logging.getLogger("test"))
+    assert conn.execute("SELECT ended_at FROM task_runs WHERE id=?", (run_id,)).fetchone()[0] is None
+
+
+@pytest.mark.parametrize("raw_run_id", [None, "invalid"])
+def test_budget_finalizer_uses_its_token_without_a_parseable_run_id(board_server, conn, monkeypatch, raw_run_id):
+    import logging
+    from agent.turn_finalizer import _record_kanban_budget_exhausted
+    tid, run_id, _ = _worker(conn, monkeypatch)
+    if raw_run_id is None:
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    else:
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", raw_run_id)
+    _record_kanban_budget_exhausted(tid, 5, 5, logging.getLogger("test"))
+    assert conn.execute("SELECT outcome FROM task_runs WHERE id=?", (run_id,)).fetchone()[0] == "timed_out"
+
+
+# --- remaining read-only agent entry points ----------------------------------------------------------
+
+@pytest.mark.parametrize("raw_run_id", ["valid", None, "invalid"])
+def test_single_query_goal_loop_reads_readonly_and_routes_its_block(
+        board_server, conn, monkeypatch, only_server_writes, raw_run_id):
+    import sqlite3
+    from types import SimpleNamespace
+    from hermes_cli import cli_single_query as csq, goals
+    tid, run_id, token = _worker(conn, monkeypatch)
+    if raw_run_id is None:
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    elif raw_run_id == "invalid":
+        monkeypatch.setenv("HERMES_KANBAN_RUN_ID", raw_run_id)
+    path = kb.kanban_db_path()
+    path.chmod(0o444)
+    real_connect, real_write = route.connect_closing, route.write
+    reads, writes = [], []
+
+    @contextlib.contextmanager
+    def readonly(*args, **kwargs):
+        with real_connect(*args, **kwargs) as reader:
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                reader.execute("UPDATE tasks SET title='forged'")
+            reads.append(True)
+            yield reader
+
+    def write(c, verb, *args, **kwargs):
+        assert verb == "block_task" and kwargs["run_token"] == token
+        writes.append(kwargs)
+        # CI's server shares this uid: restore owner writability only for the
+        # server request. Every agent connection is still SQLite mode=ro.
+        path.chmod(0o640)
+        try:
+            return real_write(c, verb, *args, **kwargs)
+        finally:
+            path.chmod(0o444)
+
+    def loop(**kwargs):
+        assert kwargs["task_id"] == tid and kwargs["goal_text"] == "work"
+        assert kwargs["task_status_fn"]() == ("running" if raw_run_id == "valid" else "superseded")
+        kwargs["block_fn"]("judge cannot finish")
+
+    monkeypatch.setattr(route, "connect_closing", readonly)
+    monkeypatch.setattr(route, "write", write)
+    monkeypatch.setattr(kbc, "connect_closing", lambda *a, **kw: pytest.fail("direct DB connection"))
+    monkeypatch.setattr(goals, "run_kanban_goal_loop", loop)
+    try:
+        with only_server_writes():
+            csq._run_kanban_goal_loop_q(SimpleNamespace(), "first")
+        assert len(reads) == 3 and len(writes) == 1
+        assert _row(conn, tid)["status"] == "blocked"
+        assert conn.execute("SELECT ended_at FROM task_runs WHERE id=?", (run_id,)).fetchone()[0] is not None
+    finally:
+        path.chmod(0o640)
+
+
+def test_title_and_image_refs_use_readonly_route_connections(board_server, conn, monkeypatch):
+    from agent import title_generator, image_routing
+    from hermes_cli import cli_single_query as csq
+    tid, _, _ = _worker(conn, monkeypatch)
+    conn.execute("UPDATE tasks SET title=?, body=? WHERE id=?", ("  My   card  ", "body with image", tid))
+    monkeypatch.setattr(title_generator, "is_dispatcher_owned_worker_context", lambda: True)
+    monkeypatch.setattr(image_routing, "extract_image_refs", lambda body: (["/tmp/picture.png"], ["https://x.test/a.png"]))
+    monkeypatch.setattr(kbc, "connect_closing", lambda *a, **kw: pytest.fail("direct DB connection"))
+    real_connect, reads = route.connect_closing, []
+
+    @contextlib.contextmanager
+    def readonly(*args, **kwargs):
+        with real_connect(*args, **kwargs) as reader:
+            reads.append(reader.execute("SELECT title FROM tasks WHERE id=?", (tid,)).fetchone()[0])
+            yield reader
+
+    monkeypatch.setattr(route, "connect_closing", readonly)
+    path = kb.kanban_db_path()
+    path.chmod(0o444)
+    try:
+        assert title_generator._kanban_task_title() == "My card"
+        images = [Path("/tmp/picture.png")]
+        assert csq._collect_kanban_task_images(images) == ["https://x.test/a.png"]
+        assert images == [Path("/tmp/picture.png")]
+        assert len(reads) == 2
+    finally:
+        path.chmod(0o640)
+
+
+@pytest.mark.parametrize("in_boundary,raw_run_id", [(True, "valid"), (True, None), (False, None)])
+def test_goal_loop_refuses_to_block_without_the_required_ownership_proof(
+        conn, monkeypatch, caplog, in_boundary, raw_run_id):
+    from types import SimpleNamespace
+    from hermes_cli import cli_single_query as csq, goals
+    tid, run_id, _ = _worker(conn, monkeypatch, with_token=False)
+    if raw_run_id is None:
+        monkeypatch.delenv("HERMES_KANBAN_RUN_ID", raising=False)
+    monkeypatch.setattr(route, "boundary", lambda: route.Boundary("/run/board.sock", os.getuid()) if in_boundary else None)
+    monkeypatch.setattr(route, "write", lambda *a, **kw: pytest.fail("unproven block must not be sent"))
+    monkeypatch.setattr(csq, "goal_loop_run_id", lambda *a: None)
+
+    def loop(**kwargs):
+        kwargs["block_fn"]("cannot finish")
+
+    monkeypatch.setattr(goals, "run_kanban_goal_loop", loop)
+    csq._run_kanban_goal_loop_q(SimpleNamespace(), "first")
+    assert "cannot block" in caplog.text
+    assert _row(conn, tid)["status"] == "running" and _row(conn, tid)["current_run_id"] == run_id
+
+
+@pytest.mark.parametrize("error", ["BoardUnavailable", "BoardCallError"])
+def test_list_tool_keeps_readonly_results_when_readiness_refresh_fails(board_server, conn, monkeypatch, error):
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_board_client as client
+    tid = kb.create_task(conn, title="still readable")
+    monkeypatch.setattr(kt, "_require_orchestrator_tool", lambda name: None)
+    real_write = route.write
+
+    def offline(c, verb, *args, **kwargs):
+        if verb == "recompute_ready":
+            if error == "BoardUnavailable":
+                raise client.BoardUnavailable("socket offline")
+            raise client.BoardCallError("BoardServerError", "temporarily unavailable")
+        return real_write(c, verb, *args, **kwargs)
+
+    monkeypatch.setattr(route, "write", offline)
+    out = json.loads(kt._handle_list({}))
+    assert out["count"] == 1 and out["tasks"][0]["id"] == tid
+    assert out["promoted"] == []
+
+
+# --- gateway admission, launch and teardown ----------------------------------------------------------
+
+@pytest.mark.parametrize("outcome", ["admitted", "refused", "submit_failed"])
+def test_gateway_run_hardens_and_forgets_refused_or_failed_admissions(home, monkeypatch, tmp_path, outcome):
+    import asyncio
+    from types import SimpleNamespace as NS
+    from agent import kanban_run_token as tokens
+    from gateway import session_kanban as sk, session_local, session_runtime_workers, session_persistence
+    from gateway import run as gateway_run
+    from persistence.authority import bindings
+    import persistence_assembly
+    context = {"board": "default", "task_id": "t1", "run_id": 7, "claim_lock": "lock"}
+    policy = NS(kanban_json=json.dumps(context))
+    ref = NS(session_id="s1")
+    store = NS(scope=NS(profile_dir=tmp_path), sessions=NS(get=lambda sid: None))
+    order = []
+
+    def protect():
+        order.append("boundary")
+
+    def harden():
+        assert tokens.recall("default", "t1", 7) is None
+        order.append("harden")
+
+    def event(verb, received, token, **fields):
+        assert verb == "admit_owner" and received == context and token == "secret"
+        assert order[:2] == ["boundary", "harden"]
+        assert tokens.recall("default", "t1", 7) == "secret"
+        return events.STALE if outcome == "refused" else events.ADMITTED
+
+    async def tracked(authority, fn):
+        return fn()
+
+    async def resume(*args):
+        return None
+
+    async def submit(*args, **kwargs):
+        if outcome == "submit_failed":
+            raise OSError("launch failed")
+        from dataclasses import dataclass
+
+        @dataclass
+        class Receipt:
+            admission_id: str = "a1"
+        return Receipt()
+
+    actor = NS(capabilities={"session:create"}, subject="operator")
+    authority = NS(profile_id=str(tmp_path), submit=submit)
+    connection = NS(native_owner=True, actor=actor, authority=authority, resume=resume)
+    monkeypatch.setattr(tokens, "protect_process_if_boundary", protect)
+    monkeypatch.setattr(tokens, "_not_dumpable", harden)
+    monkeypatch.setattr(sk, "build_kanban_policy", lambda *args: (policy, {}))
+    monkeypatch.setattr(sk, "_attempt_event", event)
+    monkeypatch.setattr(gateway_run, "_load_gateway_config", lambda: {})
+    monkeypatch.setattr(session_persistence, "authority_persistence", lambda authority: store)
+    monkeypatch.setattr(persistence_assembly, "store_location", lambda scope: tmp_path)
+    monkeypatch.setattr(bindings, "local_session_id", lambda *args: "s1")
+    monkeypatch.setattr(session_local, "create_local_session", lambda *args, **kwargs: ref)
+    monkeypatch.setattr(session_runtime_workers, "tracked_write", tracked)
+    try:
+        if outcome == "admitted":
+            assert asyncio.run(sk.run_task(connection, {**context, "run_token": "secret"}))["session_id"] == "s1"
+            assert tokens.recall("default", "t1", 7) == "secret", "retain until worker teardown"
+        else:
+            expected = sk.AuthorityRefusal if outcome == "refused" else OSError
+            with pytest.raises(expected):
+                asyncio.run(sk.run_task(connection, {**context, "run_token": "secret"}))
+            assert tokens.recall("default", "t1", 7) is None
+        assert order == ["boundary", "harden", "harden"]
+    finally:
+        tokens.clear()
+
+
+@pytest.mark.parametrize("mode", ["yaml", "token", "broken_config", "no_boundary", "legacy"])
+@pytest.mark.parametrize("explicit_env", [False, True])
+def test_managed_launch_marks_yaml_boundary_or_token_bearing_workers(home, monkeypatch, mode, explicit_env):
+    import asyncio
+    from types import SimpleNamespace as NS
+    from agent import kanban_run_token as tokens
+    from gateway import session_managed_worker as smw, session_worker_spawn, session_managed_worker_log
+    context = {"board": "default", "task_id": "t1", "run_id": 7}
+    if mode == "legacy":
+        context.pop("board")
+    policy = NS(kanban_json=json.dumps(context)) if mode in ("token", "legacy") else None
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: None)
+    if mode == "token":
+        tokens.remember("default", "t1", 7, "secret")
+
+    def boundary():
+        if mode == "broken_config":
+            raise route.BoundaryConfigError("unreadable config")
+        return route.Boundary("/run/yaml.sock", os.getuid()) if mode == "yaml" else None
+
+    monkeypatch.setattr(route, "boundary", boundary)
+    worker_env = {"HERMES_HOME": str(home)} if explicit_env else None
+    monkeypatch.setattr(smw, "_worker_env", lambda authority: worker_env)
+    monkeypatch.setattr(session_managed_worker_log, "worker_log_path", lambda profile: None)
+    monkeypatch.setattr(smw, "ManagedWorker", lambda process: NS())
+    captured = {}
+
+    async def acquire(fn, *args, **kwargs):
+        captured.update(kwargs)
+        return object()
+
+    monkeypatch.setattr(session_worker_spawn, "acquire_process", acquire)
+    authority = NS(profile_id=str(home))
+    try:
+        assert asyncio.run(smw._spawn_registered_worker(authority, NS(session_id="s1"), {"generation": 1}, policy))
+        if mode in ("no_boundary", "legacy"):
+            assert captured["env"] is worker_env
+            assert "HERMES_KANBAN_BOUNDARY" not in (captured["env"] or {})
+        else:
+            assert captured["env"]["HERMES_KANBAN_BOUNDARY"] == "1"
+            assert "secret" not in captured["env"].values()
+        assert "HERMES_KANBAN_BOUNDARY" not in (worker_env or {})
+    finally:
+        tokens.clear()
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_gateway_loss_reporting_forgets_the_token_after_the_write(home, monkeypatch, failed):
+    from types import SimpleNamespace as NS
+    from agent import kanban_run_token as tokens
+    from gateway import session_kanban as sk
+    context = {"board": "default", "task_id": "t1", "run_id": 7, "claim_lock": "lock"}
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: None)
+    tokens.remember("default", "t1", 7, "secret")
+
+    def report(verb, received, token, **fields):
+        assert verb == "record_worker_lost" and token == "secret"
+        assert tokens.recall("default", "t1", 7) == "secret"
+        if failed:
+            raise OSError("offline")
+        return True
+
+    monkeypatch.setattr(sk, "_attempt_event", report)
+    sk.record_worker_loss(NS(kanban_json=json.dumps(context)), "lost")
+    assert tokens.recall("default", "t1", 7) is None
+
+
+@pytest.mark.parametrize("stage", ["prepare", "spawn", "finished"])
+def test_managed_attempt_forgets_tokens_on_success_and_pre_worker_failures(home, monkeypatch, stage):
+    import asyncio
+    from types import SimpleNamespace as NS
+    from agent import kanban_run_token as tokens
+    from gateway import session_managed_worker as smw, session_context_refs, session_runtime_workers, run_turn_progress
+    context = {"board": "default", "task_id": "t1", "run_id": 7}
+    policy = NS(kanban_json=json.dumps(context))
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: None)
+    tokens.remember("default", "t1", 7, "secret")
+    frames = iter([{}, {"type": "result", "result": {}}, {"type": "finished"}])
+    closed = []
+
+    async def prepare(*args):
+        if stage == "prepare":
+            raise OSError("prepare failed")
+        return "work", None
+
+    async def next_frame(*args, **kwargs):
+        return next(frames)
+
+    def close():
+        assert tokens.recall("default", "t1", 7) == "secret"
+        closed.append(True)
+
+    worker = NS(next_frame=next_frame, stop=threading.Event(), secrets=[], writer=NS(start=lambda: None),
+                send=lambda frame: None, close=close, stop_cause=None)
+    authority = NS(pending_results={}, executing={"s1": 1}, _managed_workers={"s1": worker},
+                   adopt_agent=lambda *args: None, sessions={"s1": NS(
+                       event_stream=NS(lock=threading.RLock()), controls=NS(snapshot=lambda *args: None))})
+    scope = {"pid": os.getpid(), "birth": 1, "session_id": "s1", "execution_id": "e1", "secret": "scope"}
+
+    async def spawn(*args):
+        if stage == "spawn":
+            raise OSError("spawn failed")
+        return worker, NS(wait=lambda timeout: None)
+
+    async def tracked(authority, fn):
+        return scope
+
+    monkeypatch.setattr(session_context_refs, "managed_turn_text", prepare)
+    monkeypatch.setattr(smw, "_stopped_before_spawn", lambda *args: False)
+    monkeypatch.setattr(smw, "_spawn_registered_worker", spawn)
+    monkeypatch.setattr(smw, "_bootstrap", lambda *args: {"api_key": "", "kanban_run_token": "secret"})
+    monkeypatch.setattr(smw, "_prompt_frame", lambda *args: False)
+    monkeypatch.setattr(run_turn_progress, "publish_worker_tool_event", lambda *args: False)
+    monkeypatch.setattr(smw, "accept_result", lambda result: ({"final_response": "done"}, {}))
+    monkeypatch.setattr(smw, "_settled_session_usage", lambda *args: {})
+    monkeypatch.setattr(session_runtime_workers, "tracked_write", tracked)
+    row = {"generation": 1, "admission_id": "a1", "principal_id": "owner", "payload": {"text": "work"}}
+    if stage == "finished":
+        assert asyncio.run(smw.execute_managed(authority, NS(session_id="s1"), row, policy)) == "done"
+        assert closed == [True]
+    else:
+        with pytest.raises(OSError, match=f"{stage} failed"):
+            asyncio.run(smw.execute_managed(authority, NS(session_id="s1"), row, policy))
+    assert tokens.recall("default", "t1", 7) is None
+
+
+def test_a_delayed_loss_write_keeps_the_token_until_reporting_finishes(home, monkeypatch):
+    import asyncio
+    from types import SimpleNamespace as NS
+    from agent import kanban_run_token as tokens
+    from gateway import session_managed_worker as smw, session_context_refs
+    policy = NS(kanban_json=json.dumps({"board": "default", "task_id": "t1", "run_id": 7}))
+    monkeypatch.setattr(tokens, "_not_dumpable", lambda: None)
+    tokens.remember("default", "t1", 7, "secret")
+
+    async def exercise():
+        recording = asyncio.get_running_loop().create_future()
+        frames = []
+
+        async def prepare(*args):
+            return "work", None
+
+        async def next_frame(*args, **kwargs):
+            raise OSError("worker lost")
+
+        async def spawn(*args):
+            worker = NS(next_frame=next_frame, close=lambda: frames.append("closed"))
+            return worker, object()
+
+        monkeypatch.setattr(session_context_refs, "managed_turn_text", prepare)
+        monkeypatch.setattr(smw, "_stopped_before_spawn", lambda *args: False)
+        monkeypatch.setattr(smw, "_spawn_registered_worker", spawn)
+        monkeypatch.setattr(smw, "_record_lost_attempt", lambda *args: recording)
+        authority = NS(_managed_workers={"s1": object()}, adopt_agent=lambda *args: None)
+        with pytest.raises(OSError, match="worker lost"):
+            await smw.execute_managed(authority, NS(session_id="s1"), {"generation": 1}, policy)
+        assert frames == ["closed"] and tokens.recall("default", "t1", 7) == "secret"
+        recording.set_result(None)
+        await asyncio.sleep(0)  # deliver completion cleanup, without waiting on a wall-clock timer
+        assert tokens.recall("default", "t1", 7) is None
+
+    asyncio.run(exercise())

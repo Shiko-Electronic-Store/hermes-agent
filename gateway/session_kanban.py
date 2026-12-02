@@ -118,6 +118,10 @@ async def run_task(connection, params):
     run_token = params.pop('run_token', None)
     if run_token is not None and (not isinstance(run_token, str) or not run_token):
         raise AuthorityRefusal('invalid_params')
+    from agent import kanban_run_token
+    kanban_run_token.protect_process_if_boundary()
+    if run_token:
+        kanban_run_token._not_dumpable()
     from gateway.run import _load_gateway_config
     from gateway.session_local import create_local_session
     from gateway.session_contract import Submission
@@ -152,42 +156,46 @@ async def run_task(connection, params):
     import psutil
     from hermes_cli.process_identity import worker_birth
     from hermes_cli import kanban_worker_events as events
-    from agent import kanban_run_token
     context = json.loads(policy.kanban_json)
     kanban_run_token.remember(context['board'], context['task_id'], context['run_id'], run_token)
 
-    def admit_claim():
-        # The Kanban DB is the cross-profile dispatch bus (busy_timeout up to 120 s): the claim
-        # check and its marker share one write transaction, off the owner loop. Either this exact
-        # attempt was already admitted to this session (retry after a crash between session
-        # creation and admission), or the claim is still current now; a reclaimed/closed task
-        # never reaches resume/submit.
-        status = _attempt_event('admit_owner', context, run_token, session_id=ref.session_id,
-                                request_id=request_id, owner_db=owner_db, pid=os.getpid(),
-                                birth=worker_birth(psutil.Process()))
-        if status not in (events.ADMITTED, events.ALREADY_ADMITTED):
-            raise AuthorityRefusal('stale_kanban_claim')
-    from gateway.session_runtime_workers import tracked_write
-    await tracked_write(authority, admit_claim)
-    await connection.resume(ref, {})
-    # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
-    # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.
-    # A retry of an attempt admitted before cards were finite resubmits its committed payload,
-    # so the store returns the original receipt instead of admission_conflict.
-    committed = None if saved is None else await asyncio.to_thread(store.admissions.find,
-        principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id)
-    payload: dict = {'text': f'work kanban task {params["task_id"]}'}
-    if committed is None or 'finite' in committed.payload:
-        payload['finite'] = True
-    # The dispatcher's trusted producer marker (#134889 KB-8): nobody waits on a card attempt, so one
-    # lost across an owner restart settles interrupted instead of pausing the card session. An
-    # attempt main committed without it resubmits unmarked (same digest, original receipt).
-    card = None
-    if committed is None or 'kanban_card_v1' in committed.payload:
-        card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id']}
-    receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
-                                     _kanban_card=card)
-    return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
+    try:
+        def admit_claim():
+            # The Kanban DB is the cross-profile dispatch bus (busy_timeout up to 120 s): the claim
+            # check and its marker share one write transaction, off the owner loop. Either this exact
+            # attempt was already admitted to this session (retry after a crash between session
+            # creation and admission), or the claim is still current now; a reclaimed/closed task
+            # never reaches resume/submit.
+            status = _attempt_event('admit_owner', context, run_token, session_id=ref.session_id,
+                                    request_id=request_id, owner_db=owner_db, pid=os.getpid(),
+                                    birth=worker_birth(psutil.Process()))
+            if status not in (events.ADMITTED, events.ALREADY_ADMITTED):
+                raise AuthorityRefusal('stale_kanban_claim')
+        from gateway.session_runtime_workers import tracked_write
+        await tracked_write(authority, admit_claim)
+        await connection.resume(ref, {})
+        # Finite like the `chat -q` worker it replaced: nobody can answer an approval or clarify in a
+        # card (approvals.single_query_mode applies). Never unattended: that is `-z`'s auto-approval.
+        # A retry of an attempt admitted before cards were finite resubmits its committed payload,
+        # so the store returns the original receipt instead of admission_conflict.
+        committed = None if saved is None else await asyncio.to_thread(store.admissions.find,
+            principal_id=connection.actor.subject, session_id=ref.session_id, request_id=request_id)
+        payload: dict = {'text': f'work kanban task {params["task_id"]}'}
+        if committed is None or 'finite' in committed.payload:
+            payload['finite'] = True
+        # The dispatcher's trusted producer marker (#134889 KB-8): nobody waits on a card attempt, so one
+        # lost across an owner restart settles interrupted instead of pausing the card session. An
+        # attempt main committed without it resubmits unmarked (same digest, original receipt).
+        card = None
+        if committed is None or 'kanban_card_v1' in committed.payload:
+            card = {'board': context.get('board'), 'task_id': params['task_id'], 'run_id': params['run_id']}
+        receipt = await authority.submit(connection.actor, Submission(request_id, ref, payload, 'queue'),
+                                         _kanban_card=card)
+        return {'session_id': ref.session_id, 'receipt': asdict(receipt)}
+    except BaseException:
+        with contextlib.suppress(TypeError, ValueError, KeyError):
+            kanban_run_token.forget(context['board'], context['task_id'], context['run_id'])
+        raise
 
 
 def bind_worker_context(frame):
@@ -353,6 +361,9 @@ def _record_worker_result(context, code, last_output):
         # own outcome with a transport error; without the event the run reads as exit 1.
         import logging
         logging.getLogger(__name__).exception('kanban worker_result record failed')
+    finally:
+        with contextlib.suppress(TypeError, ValueError, KeyError):
+            kanban_run_token.forget(context['board'], context['task_id'], context['run_id'])
 
 
 def record_worker_loss(policy, reason, *, pid=None, bound=False):
@@ -361,6 +372,7 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False):
     Dropped when the card has moved past the run (it says nothing about the current attempt).
     Never raises: the caller's own loss handling must not depend on the board write.
     """
+    context = None
     try:
         context = json.loads(policy.kanban_json or 'null')
         if not context:
@@ -371,6 +383,11 @@ def record_worker_loss(policy, reason, *, pid=None, bound=False):
     except Exception:
         import logging
         logging.getLogger(__name__).exception('kanban worker_lost record failed')
+    finally:
+        if context:
+            with contextlib.suppress(TypeError, ValueError, KeyError):
+                from agent import kanban_run_token
+                kanban_run_token.forget(context['board'], context['task_id'], context['run_id'])
 
 
 def _bound_worker_matches(conn, context):

@@ -1016,6 +1016,238 @@ def test_run_token_is_deleted_on_end_and_run_delete(conn):
     assert conn.execute("SELECT COUNT(*) FROM board_run_tokens").fetchone()[0] == 0
 
 
+@pytest.mark.parametrize("age", [0, 300, 301])
+def test_ended_run_reporting_token_has_bounded_one_shot_grace(server, conn, monkeypatch, age):
+    tid, run_id, token = _implementer_run(conn)
+    now = int(time.time())
+    monkeypatch.setattr(bs.time, "time", lambda: now)
+    pid = os.getpid()
+    _ok(_call(server, AGENT_UID, "bind_worker", tid, run_token=token, peer_pid=pid))
+    # Freeze an old verdict, including the exact inclusive expiry boundary.
+    conn.execute("UPDATE tasks SET status='done', current_run_id=NULL, claim_lock=NULL WHERE id=?", (tid,))
+    conn.execute("UPDATE task_runs SET ended_at=? WHERE id=?", (now - age, run_id))
+    assert conn.execute("SELECT 1 FROM board_run_tokens WHERE run_id=?", (run_id,)).fetchone() is None
+    row = conn.execute("SELECT expires_at FROM board_reporting_tokens WHERE run_id=?", (run_id,)).fetchone()
+    assert row[0] == now - age + bs.REPORTING_TOKEN_GRACE_SECONDS
+    # A reporting capability never authorizes another lifecycle write.
+    _refused(_call(server, AGENT_UID, "block_task", tid, reason="late", run_token=token), "RunTokenError")
+    lost = _call(server, AGENT_UID, "record_worker_lost", tid, reason="late", run_token=token)
+    if age <= bs.REPORTING_TOKEN_GRACE_SECONDS:
+        assert _ok(lost) is False  # authenticated ended-run note, without a current running claim
+    else:
+        _refused(lost, "RunTokenError")
+    reply = _call(server, AGENT_UID, "record_worker_result", tid, run_token=token,
+                  peer_pid=pid, exit_code=0, last_output="done")
+    if age <= bs.REPORTING_TOKEN_GRACE_SECONDS:
+        assert _ok(reply) is True
+        _refused(_call(server, AGENT_UID, "record_worker_result", tid, run_token=token,
+                       peer_pid=pid, exit_code=1, last_output="conflicting"), "RunTokenError")
+        _refused(_call(server, AGENT_UID, "record_worker_result", tid, run_token=token,
+                       peer_pid=pid, exit_code=0, last_output="done"), "RunTokenError")
+        assert conn.execute("SELECT COUNT(*) FROM task_events WHERE run_id=? AND kind='worker_result'",
+                            (run_id,)).fetchone()[0] == 1
+    else:
+        _refused(reply, "RunTokenError")
+        assert conn.execute("SELECT COUNT(*) FROM task_events WHERE run_id=? AND kind='worker_result'",
+                            (run_id,)).fetchone()[0] == 0
+    assert conn.execute("SELECT 1 FROM board_reporting_tokens WHERE run_id=?", (run_id,)).fetchone() is None
+
+
+@pytest.mark.parametrize("field,value", [("exit_code", 1), ("last_output", "conflicting"),
+                                       ("pid", 999999), ("claim_lock", "different")])
+def test_worker_results_are_idempotent_and_conflicts_never_append(conn, field, value):
+    from hermes_cli import kanban_worker_events as events
+    tid, run_id, token = _implementer_run(conn)
+    args = dict(run_id=run_id, claim_lock=_row(conn, tid)["claim_lock"], pid=os.getpid(),
+                exit_code=0, last_output="done")
+    assert events.bind_worker(conn, tid, **{k: args[k] for k in ("run_id", "claim_lock", "pid")})["status"] == "bound"
+    assert events.record_worker_result(conn, tid, **args) is True
+    assert events.record_worker_result(conn, tid, **args) is True
+    assert events.record_worker_result(conn, tid, **(args | {field: value})) is False
+    assert conn.execute("SELECT COUNT(*) FROM task_events WHERE run_id=? AND kind='worker_result'",
+                        (run_id,)).fetchone()[0] == 1
+    assert bs.verify_run_token(conn, tid, token)[0] == run_id, "active-run tokens must remain usable"
+    assert kb.complete_task(conn, tid, summary="done", result="done", expected_run_id=run_id)
+    assert events.record_worker_result(conn, tid, **args) is True  # direct retry after the verdict
+    assert conn.execute("SELECT 1 FROM board_reporting_tokens WHERE run_id=?", (run_id,)).fetchone() is None
+
+
+def test_result_guard_rechecks_reporting_token_after_begin(server, conn, monkeypatch):
+    tid, run_id, token = _implementer_run(conn)
+    pid = os.getpid()
+    _ok(_call(server, AGENT_UID, "bind_worker", tid, run_token=token, peer_pid=pid))
+    assert kb.complete_task(conn, tid, summary="done", result="done", expected_run_id=run_id)
+
+    def retire():
+        conn.execute("DELETE FROM board_reporting_tokens WHERE run_id=?", (run_id,))
+
+    _interleave_before_begin(monkeypatch, retire)
+    _refused(_call(server, AGENT_UID, "record_worker_result", tid, run_token=token,
+                   peer_pid=pid, exit_code=0), "RunTokenError")
+    assert conn.execute("SELECT COUNT(*) FROM task_events WHERE run_id=? AND kind='worker_result'",
+                        (run_id,)).fetchone()[0] == 0
+
+
+def test_late_result_reports_only_its_ended_run_with_a_successor_present(server, conn):
+    tid, run_id, token = _implementer_run(conn)
+    pid = os.getpid()
+    _ok(_call(server, AGENT_UID, "bind_worker", tid, run_token=token, peer_pid=pid))
+    assert kb.reclaim_task(conn, tid, force=True)
+    assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    successor = _row(conn, tid)["current_run_id"]
+    successor_token = bs.issue_run_token(conn, tid, successor)
+    assert _ok(_call(server, AGENT_UID, "record_worker_result", tid, run_token=token,
+                     peer_pid=pid, exit_code=1)) is True
+    assert _row(conn, tid)["current_run_id"] == successor and _run_open(conn, successor)
+    assert bs.verify_run_token(conn, tid, successor_token)[0] == successor
+    assert conn.execute("SELECT run_id FROM task_events WHERE task_id=? AND kind='worker_result'",
+                        (tid,)).fetchone()[0] == run_id
+
+
+@pytest.mark.parametrize("operation", ["verify", "issue", "gc"])
+def test_expired_reporting_tokens_are_purged(conn, monkeypatch, operation):
+    tid, run_id, _ = _implementer_run(conn)
+    now = int(time.time())
+    monkeypatch.setattr(bs.time, "time", lambda: now)
+    conn.execute("UPDATE task_runs SET ended_at=? WHERE id=?",
+                 (now - bs.REPORTING_TOKEN_GRACE_SECONDS - 1, run_id))
+    if operation == "gc":
+        kb.gc_events(conn)
+    else:
+        other = kb.create_task(conn, title="another", assignee="dev")
+        kb.claim_task(conn, other)
+        other_run = _row(conn, other)["current_run_id"]
+        if operation == "issue":
+            bs.issue_run_token(conn, other, other_run)
+        else:
+            with pytest.raises(bs.RunTokenError):
+                bs.verify_token_run(conn, other, "unknown")
+    assert conn.execute("SELECT COUNT(*) FROM board_reporting_tokens").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_ensure_tables_steady_state_performs_no_writes(conn, nested):
+    with kbc.write_txn(conn) if nested else contextlib.nullcontext():
+        bs.ensure_tables(conn)
+        statements = []
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        changes = conn.total_changes
+        conn.set_trace_callback(statements.append)
+        try:
+            bs.ensure_tables(conn)
+        finally:
+            conn.set_trace_callback(None)
+        assert statements and all(sql.lstrip().upper().startswith("SELECT ") for sql in statements)
+        assert conn.execute("PRAGMA schema_version").fetchone()[0] == version
+        assert conn.total_changes == changes
+        assert conn.in_transaction is nested
+
+
+@pytest.mark.parametrize("nested", [False, True])
+@pytest.mark.parametrize("trigger_current", [False, True])
+@pytest.mark.parametrize("revision_table_exists", [False, True])
+@pytest.mark.parametrize("fail_reconciliation, failure_stage", [
+    (False, None), (True, "cleanup"), (True, "revision"),
+])
+def test_ensure_tables_upgrade_reconciles_orphans_atomically(
+        conn, nested, trigger_current, revision_table_exists, fail_reconciliation, failure_stage):
+    import sqlite3
+
+    tid, run_id, token = _implementer_run(conn)
+    if not trigger_current:
+        conn.execute("DROP TRIGGER board_tokens_run_ended")
+        conn.execute("CREATE TRIGGER board_tokens_run_ended AFTER UPDATE OF ended_at ON task_runs "
+                     "WHEN NEW.ended_at IS NOT NULL BEGIN DELETE FROM board_run_tokens WHERE run_id=NEW.id; END")
+    if revision_table_exists:
+        conn.execute("DELETE FROM board_server_meta WHERE key='reporting_tokens_rev'")
+    else:
+        conn.execute("DROP TABLE board_server_meta")
+    conn.execute("UPDATE task_runs SET ended_at=? WHERE id=?", (int(time.time()), run_id))
+    # Reproduce an orphan left by a run ending during the former autocommit DDL gap.
+    conn.execute("INSERT INTO board_run_tokens VALUES (?, ?, ?, ?)",
+                 (run_id, tid, bs._hash_token(token), int(time.time())))
+    old_sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='board_tokens_run_ended'").fetchone()[0]
+    version = conn.execute("PRAGMA schema_version").fetchone()[0]
+    writes = []
+
+    def authorize(action, table, *args):
+        if action in (sqlite3.SQLITE_CREATE_TABLE, sqlite3.SQLITE_CREATE_INDEX,
+                      sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_DROP_TRIGGER,
+                      sqlite3.SQLITE_DELETE, sqlite3.SQLITE_INSERT, sqlite3.SQLITE_UPDATE):
+            writes.append((action, table, conn.in_transaction))
+        if ((failure_stage == "cleanup" and action == sqlite3.SQLITE_DELETE and table == "board_run_tokens")
+                or (failure_stage == "revision" and action == sqlite3.SQLITE_INSERT
+                    and table == "board_server_meta")):
+            return sqlite3.SQLITE_DENY
+        return sqlite3.SQLITE_OK
+
+    with kbc.write_txn(conn) if nested else contextlib.nullcontext():
+        conn.set_authorizer(authorize)
+        try:
+            if fail_reconciliation:
+                with pytest.raises(sqlite3.DatabaseError):
+                    bs.ensure_tables(conn)
+            else:
+                bs.ensure_tables(conn)
+        finally:
+            conn.set_authorizer(None)
+        assert writes and all(in_txn for _, _, in_txn in writes), (
+            "all DDL and reconciliation must hold the transaction")
+        if trigger_current:
+            assert not any(action in (sqlite3.SQLITE_CREATE_TRIGGER, sqlite3.SQLITE_DROP_TRIGGER)
+                           and table == "board_tokens_run_ended" for action, table, _ in writes)
+        assert conn.in_transaction is nested
+        sql = conn.execute("SELECT sql FROM sqlite_master WHERE name='board_tokens_run_ended'").fetchone()[0]
+        remaining = conn.execute("SELECT COUNT(*) FROM board_run_tokens WHERE run_id=?", (run_id,)).fetchone()[0]
+        if fail_reconciliation:
+            assert sql == old_sql and remaining == 1
+            assert conn.execute("PRAGMA schema_version").fetchone()[0] == version
+            assert bool(conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                     "AND name='board_server_meta'").fetchone()) is revision_table_exists
+            if revision_table_exists:
+                assert conn.execute("SELECT value FROM board_server_meta "
+                                    "WHERE key='reporting_tokens_rev'").fetchone() is None
+            # A failed reconciliation must remain retryable, including inside a caller's transaction.
+            bs.ensure_tables(conn)
+        else:
+            assert "board_reporting_tokens" in sql and remaining == 0
+        assert conn.execute("SELECT COUNT(*) FROM board_run_tokens WHERE run_id=?", (run_id,)).fetchone()[0] == 0
+        assert conn.execute("SELECT value FROM board_server_meta "
+                            "WHERE key='reporting_tokens_rev'").fetchone()[0] == '2'
+        # Once reconciled and stamped, every subsequent call must be SELECT-only.
+        statements = []
+        version = conn.execute("PRAGMA schema_version").fetchone()[0]
+        changes = conn.total_changes
+        conn.set_trace_callback(statements.append)
+        try:
+            bs.ensure_tables(conn)
+            bs.ensure_tables(conn)
+        finally:
+            conn.set_trace_callback(None)
+        assert statements and all(sql.lstrip().upper().startswith("SELECT ") for sql in statements)
+        assert conn.execute("PRAGMA schema_version").fetchone()[0] == version
+        assert conn.total_changes == changes
+        assert conn.in_transaction is nested
+
+
+def test_reporting_trigger_upgrades_old_cleanup_and_does_not_extend_grace(conn):
+    tid, run_id, token = _implementer_run(conn)
+    conn.execute("DROP TRIGGER board_tokens_run_ended")
+    conn.execute("CREATE TRIGGER board_tokens_run_ended AFTER UPDATE OF ended_at ON task_runs "
+                 "WHEN NEW.ended_at IS NOT NULL BEGIN DELETE FROM board_run_tokens WHERE run_id=NEW.id; END")
+    bs.ensure_tables(conn)
+    now = int(time.time())
+    conn.execute("UPDATE task_runs SET ended_at=? WHERE id=?", (now, run_id))
+    row = conn.execute("SELECT task_id, token_hash, expires_at FROM board_reporting_tokens WHERE run_id=?",
+                       (run_id,)).fetchone()
+    assert tuple(row) == (tid, bs._hash_token(token), now + bs.REPORTING_TOKEN_GRACE_SECONDS)
+    conn.execute("UPDATE task_runs SET ended_at=? WHERE id=?", (now + 200, run_id))
+    assert conn.execute("SELECT expires_at FROM board_reporting_tokens WHERE run_id=?",
+                        (run_id,)).fetchone()[0] == now + bs.REPORTING_TOKEN_GRACE_SECONDS
+    conn.execute("DELETE FROM task_runs WHERE id=?", (run_id,))
+    assert conn.execute("SELECT COUNT(*) FROM board_reporting_tokens").fetchone()[0] == 0
+
+
 @pytest.mark.parametrize("operation", ["delete_archived_task", "gc_events"])
 def test_event_actor_cleanup_tracks_deleted_events(server, conn, operation):
     tid = _ok(_call(server, AGENT_UID, "create_task", title="old task"))

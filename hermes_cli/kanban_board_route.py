@@ -173,10 +173,12 @@ def board_for(board: Optional[str]) -> str:
 
 # --- reads -------------------------------------------------------------------------------------------
 
-def _connect_readonly(board: Optional[str], b: Boundary) -> sqlite3.Connection:
+def _connect_readonly(board: Optional[str], b: Optional[Boundary]) -> sqlite3.Connection:
     from hermes_cli import kanban_db as kb
     path, slug = _read_target(board)
     if not path.exists():
+        if b is None:
+            raise BoardNotReady(f"kanban board DB {path} does not exist")
         # Authenticated server-side first use creates the schema, WAL and keeper under the
         # board account. Never fall back to a write-capable client connection.
         client(b).call("recompute_ready", board=slug)
@@ -191,7 +193,7 @@ def _connect_readonly(board: Optional[str], b: Boundary) -> sqlite3.Connection:
 
 def connect_readonly(board: Optional[str] = None) -> sqlite3.Connection:
     """A read-only connection to the board's DB (the caller closes it); no write, no init."""
-    return _connect_readonly(board)
+    return _connect_readonly(board, boundary())
 
 
 @contextlib.contextmanager

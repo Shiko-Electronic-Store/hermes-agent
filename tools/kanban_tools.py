@@ -812,7 +812,11 @@ def _handle_list(args: dict, **kw) -> str:
     with _board(args.get("board")) as (kb, conn):
         # Match CLI list: dependencies cleared since the last dispatcher tick
         # should be visible to orchestrators immediately.
-        promoted = kb.recompute_ready(conn)
+        from hermes_cli.kanban_board_client import BoardUnavailable, BoardCallError
+        try:
+            promoted = kb.recompute_ready(conn)
+        except (BoardUnavailable, BoardCallError):
+            promoted = []  # Listing remains available from the read-only DB while the server is down.
         # One extra row lets the output report truncation without dumping the board.
         rows = kb.list_tasks(
             conn, assignee=args.get("assignee"), status=args.get("status"),

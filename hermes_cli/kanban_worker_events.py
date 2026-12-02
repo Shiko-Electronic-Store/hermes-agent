@@ -94,12 +94,21 @@ def record_worker_result(conn, task_id: str, *, exit_code: int, last_output: str
     """``worker_result`` from the interpreter ``worker_bound`` recorded for this attempt (no other)."""
     _need(run_id=run_id, claim_lock=claim_lock, pid=pid)
     from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_board_server import retire_reporting_token
     with kb.write_txn(conn):
+        payload = {"pid": int(pid), "claim_lock": claim_lock, "exit_code": int(exit_code),
+                   "last_output": _short(last_output, _MAX_TEXT)}
+        previous = _latest_payload(conn, task_id, run_id, "worker_result")
+        if previous is not None:
+            if any(previous.get(key) != value for key, value in payload.items()):
+                return False
+            retire_reporting_token(conn, run_id)
+            return True
         if not bound_worker_matches(conn, task_id, run_id, claim_lock, pid):
             return False
         kb._append_event(conn, task_id, "worker_result",
-                         {"pid": int(pid), "claim_lock": claim_lock, "exit_code": int(exit_code),
-                          "last_output": _short(last_output, _MAX_TEXT)}, run_id=run_id)
+                         payload, run_id=run_id)
+        retire_reporting_token(conn, run_id)
         return True
 
 

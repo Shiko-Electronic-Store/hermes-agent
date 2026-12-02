@@ -257,14 +257,20 @@ class TestSpawnEnvIsolation:
         # And HOME still passes through unchanged
         assert captured["env"].get("HOME") == "/users/alice"
 
-    def test_kanban_worker_adds_only_kanban_writable_root(self, monkeypatch):
+    def test_kanban_worker_adds_only_kanban_writable_root(self, monkeypatch, tmp_path):
         """Codex-runtime Kanban workers need to write board state outside
         their scratch/worktree workspace, but should not fall back to
         danger-full-access. Hermes passes a narrow app-server config override
         for the Kanban root only.
         """
+        import json
         import subprocess
         from agent.transports import codex_app_server as cas
+
+        home = tmp_path / "home"
+        profile_home = home / ".hermes" / "profiles" / "backend-worker"
+        profile_home.mkdir(parents=True)
+        kanban_root = home / ".hermes" / "kanban" / "boards" / "smoke"
 
         captured = {}
 
@@ -291,12 +297,14 @@ class TestSpawnEnvIsolation:
                 pass
 
         monkeypatch.setattr(subprocess, "Popen", FakePopen)
-        monkeypatch.setenv("HOME", "/users/alice")
-        monkeypatch.setenv("HERMES_HOME", "/users/alice/.hermes/profiles/backend-worker")
+        monkeypatch.setenv("HOME", str(home))
+        monkeypatch.setenv("HERMES_HOME", str(profile_home))
         monkeypatch.setenv("HERMES_KANBAN_TASK", "t_smoke")
+        monkeypatch.delenv("HERMES_KANBAN_SOCKET", raising=False)
+        monkeypatch.delenv("HERMES_KANBAN_BOARD_ACCOUNT", raising=False)
         monkeypatch.setenv(
             "HERMES_KANBAN_DB",
-            "/users/alice/.hermes/kanban/boards/smoke/kanban.db",
+            str(kanban_root / "kanban.db"),
         )
 
         client = cas.CodexAppServerClient(codex_bin="codex")
@@ -306,7 +314,7 @@ class TestSpawnEnvIsolation:
         assert cmd[:2] == ["codex", "app-server"]
         assert 'sandbox_mode="workspace-write"' in cmd
         assert (
-            'sandbox_workspace_write.writable_roots=["/users/alice/.hermes/kanban/boards/smoke"]'
+            f"sandbox_workspace_write.writable_roots={json.dumps([str(kanban_root)])}"
             in cmd
         )
         assert "sandbox_workspace_write.network_access=false" in cmd
@@ -387,4 +395,3 @@ class TestSpawnEnvSecretStripping:
         monkeypatch.setenv("OPENAI_API_KEY", "sk-codex-needs-this")
         env = self._capture_spawn_env(monkeypatch)
         assert env.get("OPENAI_API_KEY") == "sk-codex-needs-this"
-

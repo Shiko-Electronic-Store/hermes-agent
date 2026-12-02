@@ -99,12 +99,28 @@ def _bootstrap(authority, ref, row, policy, scope, text=None):
 def _kanban_run_token_field(policy):
     """A card attempt's run token, beside the policy (never inside ``kanban_json``, which persists):
     the worker keeps it in memory to prove its run to the board server."""
-    context = json.loads(policy.kanban_json or 'null') if getattr(policy, 'kanban_json', None) else None
-    if not context:
+    try:
+        context = json.loads(getattr(policy, 'kanban_json', None) or 'null')
+    except (TypeError, ValueError):
+        return {}
+    if (not isinstance(context, dict) or not context.get('board')
+            or 'task_id' not in context or 'run_id' not in context):
         return {}
     from agent import kanban_run_token
-    token = kanban_run_token.recall(context['board'], context['task_id'], context['run_id'])
+    try:
+        token = kanban_run_token.recall(context['board'], context['task_id'], context['run_id'])
+    except (TypeError, ValueError, OverflowError):
+        return {}
     return {'kanban_run_token': token} if token else {}
+
+
+def _forget_kanban_attempt(policy):
+    # Cleanup must not replace a launch failure when the policy itself was malformed.
+    with suppress(TypeError, ValueError, KeyError):
+        context = json.loads(policy.kanban_json or 'null') if getattr(policy, 'kanban_json', None) else None
+        if context:
+            from agent import kanban_run_token
+            kanban_run_token.forget(context['board'], context['task_id'], context['run_id'])
 
 
 def _worker_config(authority, policy):
@@ -644,13 +660,22 @@ def _popen_worker(*args, **kwargs):
     return process
 
 
-async def _spawn_registered_worker(authority, ref, row):
+async def _spawn_registered_worker(authority, ref, row, policy=None):
     """Spawn the turn's child and register it for Stops: ``(worker, process)``, or None when the spawn was cancelled (the
     interrupted result is already recorded). The generation stays marked spawning until registration."""
     spawning = _mark_spawning(authority, ref, row)
     generation = row.get('generation')
     try:
         env = await asyncio.to_thread(_worker_env, authority)
+        from hermes_cli import kanban_board_route
+        try:
+            boundary_configured = kanban_board_route.boundary() is not None
+        except kanban_board_route.BoundaryConfigError:
+            # A troubleshooting launch may ignore broken user config; still harden the child.
+            boundary_configured = True
+        if boundary_configured or (policy and _kanban_run_token_field(policy)):
+            env = dict(os.environ if env is None else env)
+            env['HERMES_KANBAN_BOUNDARY'] = '1'
         cwd = (await asyncio.to_thread(Path(__file__).resolve)).parents[1]
         from gateway.session_worker_spawn import acquire_process
         from gateway.session_managed_worker_log import worker_log_path
@@ -686,10 +711,12 @@ async def admit_managed(authority, ref, row, policy):
     if not workspace_ready(policy):
         result = workspace_unavailable_result(policy)
         authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
+        _forget_kanban_attempt(policy)
         return result['final_response']
     result = _unsupported_command_result(row)
     if result is not None:
         authority.pending_results[row['admission_id']] = {'result': result, 'usage': {}}
+        _forget_kanban_attempt(policy)
         return result['final_response']
     return await execute_managed(authority, ref, row, policy)
 
@@ -734,116 +761,126 @@ async def _finalize_managed_refusal(authority, session_id, accepted):
 
 
 async def execute_managed(authority, ref, row, policy):
-    from gateway.run_turn_progress import publish_worker_tool_event
-    # This route never passes the inbound prepare step, so the worker would read ``@`` tokens as typed.
-    from gateway.session_context_refs import managed_turn_text, refused_turn_result
-    _mark_spawning(authority, ref, row)
+    recording = None
     try:
-        text, refusal = await managed_turn_text(authority, row, policy)
-    except BaseException:
-        authority._managed_spawning.pop(ref.session_id, None)
-        raise
-    if refusal is not None:
-        authority._managed_spawning.pop(ref.session_id, None)
-        authority.pending_results[row['admission_id']] = {'result': refused_turn_result(row, refusal), 'usage': {}}
-        return refusal
-    if _stopped_before_spawn(authority, ref, row):
-        return ''
-    spawned = await _spawn_registered_worker(authority, ref, row)
-    if spawned is None:
-        return ''
-    worker, process = spawned
-    workers = authority._managed_workers
-    # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
-    # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
-    authority.adopt_agent(ref.session_id, row['generation'], worker)
-    accepted = usage = None
-    scope = None
-    try:
-        # The interpreter behind the handle introduces itself first; the owner verifies that
-        # identity (alive, same birth, descends from the handle) before reserving for it.
-        hello = await worker.next_frame(HELLO_SECONDS, ack=0)
-        if worker.stop.is_set():
-            # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
-            raise AuthorityRefusal('managed_worker_stopped')
-        # psutil + BEGIN IMMEDIATE: off-loop and retirement-tracked, like admission and claim.
-        from gateway.session_runtime_workers import tracked_write
-        scope = await tracked_write(authority, partial(reserve_admission_worker, authority,
-                    admission_id=row['admission_id'], process=process, principal_id=row['principal_id'], hello=hello,
-                    worker_subject=owner_worker_subject()))
-        worker.worker = (scope['pid'], scope['birth'])
-        # The child reads nothing else until the exact reservation has committed.
-        frame = await asyncio.to_thread(_bootstrap, authority, ref, row, policy, scope, text)
-        worker.secrets.extend(v for v in (frame['api_key'], scope['secret'], frame.get('kanban_run_token'))
-                              if isinstance(v, str) and v)
-        await asyncio.to_thread(worker.send, frame)
-        worker.writer.start()
-        while True:
-            frame = await worker.next_frame(None, ack=STOP_ACK_SECONDS)
-            # The claim's execution stamp, not a ledger read per frame (publish_execution fences the same way).
-            if authority.executing.get(ref.session_id) != row['generation']:
-                raise AuthorityRefusal('stale_generation')
-            with authority.sessions[ref.session_id].event_stream.lock:
-                if _prompt_frame(authority, ref, row, worker, frame):
-                    continue
-            if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
-                raise AuthorityRefusal('managed_worker_failed')
-            kind = frame.get('type')
-            if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
-                continue
-            if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
-                authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
-                continue
-            if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):
-                continue
-            if kind == 'result' and set(frame) == {'type', 'result'} and accepted is None:
-                try:
-                    accepted, usage = accept_result(frame['result'])
-                except ValueError as exc:
-                    raise AuthorityRefusal('invalid_worker_result') from exc
-                authority.sessions[ref.session_id].controls.snapshot(ref.session_id, None)
-                await asyncio.to_thread(worker.send, {'type': 'finish'})
-                continue
-            if frame == {'type': 'finished'} and accepted is not None:
-                # 'finished' follows the worker's durable execution.finish: the turn is complete.
-                # A slow or non-zero interpreter exit after it is close()'s cleanup, not a loss.
-                with suppress(subprocess.TimeoutExpired):
-                    await asyncio.to_thread(process.wait, 10)
-                accepted = _with_stop_cause(accepted, worker)
-                await _finalize_managed_refusal(authority, scope['session_id'], accepted)
-                # Like in-process execution, settlement belongs to the drain's stream lock.
-                authority.pending_results[row['admission_id']] = {
-                    'result': {**accepted, 'local_viewer': True}, 'usage': usage,
-                    **await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'])}
-                return accepted['final_response']
-            raise AuthorityRefusal('invalid_worker_frame')
-    except (Exception, asyncio.CancelledError) as exc:
-        import logging
-        from storage_user_copy import error_type_name
-        reason = exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)
-        logging.getLogger(__name__).warning('Managed worker lost: %s', reason)
-        if scope is None:
-            if isinstance(exc, asyncio.CancelledError) or (
-                    isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_stopped'):
-                # Stopped before the child ever received its bootstrap: nothing executed, so
-                # this settles like an ordinary interrupted turn (the finally kills the child).
-                return _interrupted_before_bootstrap(authority, row, worker.stop_cause)
-            _record_lost_attempt(authority, policy, exc, reason, scope)  # nothing bound: a late note is dropped, never misbooked
+        from gateway.run_turn_progress import publish_worker_tool_event
+        # This route never passes the inbound prepare step, so the worker would read ``@`` tokens as typed.
+        from gateway.session_context_refs import managed_turn_text, refused_turn_result
+        _mark_spawning(authority, ref, row)
+        try:
+            text, refusal = await managed_turn_text(authority, row, policy)
+        except BaseException:
+            authority._managed_spawning.pop(ref.session_id, None)
             raise
-        await _settle_lost(authority, row, scope, _record_lost_attempt(authority, policy, exc, reason, scope))
-        live = authority.sessions[ref.session_id]
-        with live.event_stream.lock:
-            live.controls.snapshot(ref.session_id, None)
-            authority._publish_pending(ref)
-            live.event_stream.publish(ref.session_id, {'text': 'Worker execution is unknown.',
-                'content': 'Worker execution is unknown.', 'admission_id': row['admission_id'], 'outcome': 'unknown',
-                'status': 'error'})  # the message.complete TurnStatus: never painted as a normal finish
-        waiter = authority.waiters.pop(row['admission_id'], None)
-        if waiter is not None and not waiter.done():
-            waiter.set_result('Worker execution is unknown.')
-        # Stop this drain without its ordinary Exception→failed settlement. The
-        # committed unknown row deliberately pauses every accepted follower.
-        raise ManagedExecutionUnknown('managed_worker_unknown') from exc
+        if refusal is not None:
+            authority._managed_spawning.pop(ref.session_id, None)
+            authority.pending_results[row['admission_id']] = {'result': refused_turn_result(row, refusal), 'usage': {}}
+            return refusal
+        if _stopped_before_spawn(authority, ref, row):
+            return ''
+        spawned = await _spawn_registered_worker(authority, ref, row, policy)
+        if spawned is None:
+            return ''
+        worker, process = spawned
+        workers = authority._managed_workers
+        # A Stop acknowledged during the env/spawn awaits found no worker and was latched for this
+        # generation; consume it in the same step that makes the worker reachable to interrupt_managed.
+        authority.adopt_agent(ref.session_id, row['generation'], worker)
+        accepted = usage = None
+        scope = None
+        try:
+            # The interpreter behind the handle introduces itself first; the owner verifies that
+            # identity (alive, same birth, descends from the handle) before reserving for it.
+            hello = await worker.next_frame(HELLO_SECONDS, ack=0)
+            if worker.stop.is_set():
+                # Stopped before the child could receive controls: hello raced the latch; never bootstrap.
+                raise AuthorityRefusal('managed_worker_stopped')
+            # psutil + BEGIN IMMEDIATE: off-loop and retirement-tracked, like admission and claim.
+            from gateway.session_runtime_workers import tracked_write
+            scope = await tracked_write(authority, partial(reserve_admission_worker, authority,
+                        admission_id=row['admission_id'], process=process, principal_id=row['principal_id'], hello=hello,
+                        worker_subject=owner_worker_subject()))
+            worker.worker = (scope['pid'], scope['birth'])
+            # The child reads nothing else until the exact reservation has committed.
+            frame = await asyncio.to_thread(_bootstrap, authority, ref, row, policy, scope, text)
+            worker.secrets.extend(v for v in (frame['api_key'], scope['secret'], frame.get('kanban_run_token'))
+                                  if isinstance(v, str) and v)
+            await asyncio.to_thread(worker.send, frame)
+            worker.writer.start()
+            while True:
+                frame = await worker.next_frame(None, ack=STOP_ACK_SECONDS)
+                # The claim's execution stamp, not a ledger read per frame (publish_execution fences the same way).
+                if authority.executing.get(ref.session_id) != row['generation']:
+                    raise AuthorityRefusal('stale_generation')
+                with authority.sessions[ref.session_id].event_stream.lock:
+                    if _prompt_frame(authority, ref, row, worker, frame):
+                        continue
+                if frame == {'type': 'error', 'reason': 'managed_worker_failed'}:
+                    raise AuthorityRefusal('managed_worker_failed')
+                kind = frame.get('type')
+                if kind == 'ready' and set(frame) == {'type', 'pid'} and frame['pid'] == scope['pid']:
+                    continue
+                if kind == 'delta' and set(frame) == {'type', 'text'} and isinstance(frame['text'], str):
+                    authority.publish_execution(ref.session_id, row['generation'], 'message.delta', {'text': frame['text']})
+                    continue
+                if publish_worker_tool_event(authority, ref.session_id, row['generation'], frame):
+                    continue
+                if kind == 'result' and set(frame) == {'type', 'result'} and accepted is None:
+                    try:
+                        accepted, usage = accept_result(frame['result'])
+                    except ValueError as exc:
+                        raise AuthorityRefusal('invalid_worker_result') from exc
+                    authority.sessions[ref.session_id].controls.snapshot(ref.session_id, None)
+                    await asyncio.to_thread(worker.send, {'type': 'finish'})
+                    continue
+                if frame == {'type': 'finished'} and accepted is not None:
+                    # 'finished' follows the worker's durable execution.finish: the turn is complete.
+                    # A slow or non-zero interpreter exit after it is close()'s cleanup, not a loss.
+                    with suppress(subprocess.TimeoutExpired):
+                        await asyncio.to_thread(process.wait, 10)
+                    accepted = _with_stop_cause(accepted, worker)
+                    await _finalize_managed_refusal(authority, scope['session_id'], accepted)
+                    # Like in-process execution, settlement belongs to the drain's stream lock.
+                    authority.pending_results[row['admission_id']] = {
+                        'result': {**accepted, 'local_viewer': True}, 'usage': usage,
+                        **await asyncio.to_thread(_settled_session_usage, authority, scope['session_id'], accepted, scope['execution_id'])}
+                    return accepted['final_response']
+                raise AuthorityRefusal('invalid_worker_frame')
+        except (Exception, asyncio.CancelledError) as exc:
+            import logging
+            from storage_user_copy import error_type_name
+            reason = exc.reason if isinstance(exc, AuthorityRefusal) else error_type_name(exc)
+            logging.getLogger(__name__).warning('Managed worker lost: %s', reason)
+            if scope is None:
+                if isinstance(exc, asyncio.CancelledError) or (
+                        isinstance(exc, AuthorityRefusal) and exc.reason == 'managed_worker_stopped'):
+                    # Stopped before the child ever received its bootstrap: nothing executed, so
+                    # this settles like an ordinary interrupted turn (the finally kills the child).
+                    return _interrupted_before_bootstrap(authority, row, worker.stop_cause)
+                recording = _record_lost_attempt(authority, policy, exc, reason, scope)  # nothing bound
+                raise
+            recording = _record_lost_attempt(authority, policy, exc, reason, scope)
+            await _settle_lost(authority, row, scope, recording)
+            live = authority.sessions[ref.session_id]
+            with live.event_stream.lock:
+                live.controls.snapshot(ref.session_id, None)
+                authority._publish_pending(ref)
+                live.event_stream.publish(ref.session_id, {'text': 'Worker execution is unknown.',
+                    'content': 'Worker execution is unknown.', 'admission_id': row['admission_id'], 'outcome': 'unknown',
+                    'status': 'error'})  # the message.complete TurnStatus: never painted as a normal finish
+            waiter = authority.waiters.pop(row['admission_id'], None)
+            if waiter is not None and not waiter.done():
+                waiter.set_result('Worker execution is unknown.')
+            # Stop this drain without its ordinary Exception→failed settlement. The
+            # committed unknown row deliberately pauses every accepted follower.
+            raise ManagedExecutionUnknown('managed_worker_unknown') from exc
+        finally:
+            workers.pop(ref.session_id, None)
+            await asyncio.to_thread(worker.close)
     finally:
-        workers.pop(ref.session_id, None)
-        await asyncio.to_thread(worker.close)
+        # A loss write can outlive settlement's bounded wait. Retain its token until
+        # that tracked write finishes; all other exits (including pre-spawn) forget now.
+        if recording is not None and not recording.done():
+            recording.add_done_callback(lambda _done: _forget_kanban_attempt(policy))
+        else:
+            _forget_kanban_attempt(policy)
