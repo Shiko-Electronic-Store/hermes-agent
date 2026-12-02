@@ -11,6 +11,8 @@ import json
 import os
 import shutil
 import sqlite3
+import subprocess
+import sys
 import tempfile
 import threading
 from pathlib import Path
@@ -26,7 +28,12 @@ from hermes_cli import kanban_db_connect as kbc
 AGENT_UID = 42001
 OTHER_OPERATOR_UID = 41001
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="boundary mode is POSIX only")
+
+@pytest.fixture(autouse=True)
+def boundary_platform(request):
+    # Keep the import regression runnable on Windows; socket tests still require POSIX.
+    if os.name != "posix" and request.node.name != "test_imports_without_unix_stream_server":
+        pytest.skip("boundary mode is POSIX only")
 
 
 @pytest.fixture
@@ -63,7 +70,7 @@ def board_server(conn, monkeypatch):
                                           agent_uids=frozenset({AGENT_UID}))
             monkeypatch.setattr(bs, "peer_uid", lambda sock: AGENT_UID)
         else:
-            config = bs.BoardServerConfig(operator_uids=frozenset({me}), agent_uids=frozenset({AGENT_UID}))
+            config = bs.BoardServerConfig(operator_uids=frozenset({me}), agent_uids=frozenset({AGENT_UID}), allow_root=(me == 0))
         ready, box = threading.Event(), []
         thread = threading.Thread(target=bs.serve, args=(config, path),
                                   kwargs={"ready": ready, "server_box": box}, daemon=True)
@@ -119,6 +126,63 @@ def _actors(conn, tid):
 # --- configuration -----------------------------------------------------------------------------------
 
 def test_no_board_server_means_no_boundary(conn):
+    assert route.boundary() is None
+
+
+def test_imports_without_unix_stream_server():
+    # A fresh interpreter avoids changing exception/dataclass identities in other tests.
+    script = """
+import socketserver
+from pathlib import Path
+if hasattr(socketserver, 'UnixStreamServer'):
+    del socketserver.UnixStreamServer
+from hermes_cli import kanban_board_server as bs
+from hermes_cli import kanban_board_route, kanban, kanban_board_client
+try:
+    config = bs.BoardServerConfig(operator_uids=frozenset({41001}), agent_uids=frozenset())
+    bs.serve(config, Path('unused.sock'))
+except bs.ConfigError as exc:
+    assert 'POSIX only' in str(exc)
+else:
+    raise AssertionError('serve must refuse platforms without UnixStreamServer')
+"""
+    result = subprocess.run([sys.executable, "-c", script], capture_output=True, text=True,
+                            cwd=Path(__file__).resolve().parents[2], timeout=30)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("kind", ["permission", "missing", "os", "yaml", "failed_read", "invalid", "invalid_section"])
+def test_config_read_failures_never_disable_the_boundary(conn, monkeypatch, capsys, kind):
+    import hermes_yaml as yaml
+    from hermes_cli import config
+
+    def load():
+        if kind == "permission":
+            raise PermissionError("cannot read config")
+        if kind == "missing":
+            raise FileNotFoundError("cannot read config")
+        if kind == "os":
+            raise OSError("cannot read config")
+        if kind == "yaml":
+            raise yaml.YAMLError("invalid config YAML")
+        if kind == "failed_read":
+            return config.FailedConfigRead(error=PermissionError("cannot read config"))
+        return [] if kind == "invalid" else {"kanban": {"board_server": []}}
+
+    monkeypatch.setattr(config, "load_config_readonly", load)
+    monkeypatch.setattr(kb, "init_db", _no_init_db)
+    with pytest.raises(route.BoundaryConfigError):
+        route.boundary()
+    rc, _out, err = _cli(capsys, "create", "must not be local")
+    assert rc == 2 and "config" in err and "Traceback" not in err
+
+
+@pytest.mark.parametrize("cfg", [None, {"kanban": None}, {"kanban": [1, 2]},
+                                 {"kanban": {"board_server": None}}])
+def test_absent_board_server_is_not_a_boundary_error(conn, monkeypatch, cfg):
+    from hermes_cli import config
+
+    monkeypatch.setattr(config, "load_config_readonly", lambda: cfg)
     assert route.boundary() is None
 
 
@@ -189,6 +253,59 @@ def test_outside_review_an_agent_still_works_the_board(board_server, conn, capsy
     assert _cli(capsys, "block", tid, "waiting on a person")[0] == 0
     assert _status(conn, tid) == "blocked"
     assert _actors(conn, tid) == {f"agent:{AGENT_UID}"}
+
+
+@pytest.mark.parametrize("action", ["reclaim", "reassign", "reassign_reclaim", "archive_rm"])
+def test_agent_operator_verbs_work_outside_review(board_server, conn, capsys, action):
+    tid = kb.create_task(conn, title="ordinary card", assignee="dev")
+    if action in {"reclaim", "reassign_reclaim"}:
+        assert kb.claim_task(conn, tid, claimer=kb._claimer_id()) is not None
+    if action == "archive_rm":
+        assert kb.archive_task(conn, tid)
+    argv = {
+        "reclaim": ("reclaim", tid),
+        "reassign": ("reassign", tid, "other"),
+        "reassign_reclaim": ("reassign", tid, "other", "--reclaim"),
+        "archive_rm": ("archive", "--rm", tid),
+    }[action]
+    board_server(as_agent=True)
+
+    rc, _out, err = _cli(capsys, *argv)
+
+    assert rc == 0, err
+    task = kb.get_task(conn, tid)
+    if action == "archive_rm":
+        assert task is None
+    else:
+        assert task.status == "ready"
+        if action.startswith("reassign"):
+            assert task.assignee == "other"
+        assert _actors(conn, tid) == {f"agent:{AGENT_UID}"}
+
+
+@pytest.mark.parametrize("action", ["reclaim", "reassign", "reassign_reclaim", "archive_rm"])
+@pytest.mark.parametrize("bypass_preflight", [False, True])
+def test_agent_operator_verbs_still_refuse_review(board_server, conn, monkeypatch, capsys,
+                                                  action, bypass_preflight):
+    tid, _run_id = _review_run(conn)
+    if action == "archive_rm":
+        kb.create_task(conn, title="gated child", assignee="dev", parents=[tid])
+        assert kb.archive_task(conn, tid, force=True)
+    before = tuple(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
+    argv = {
+        "reclaim": ("reclaim", tid),
+        "reassign": ("reassign", tid, "other"),
+        "reassign_reclaim": ("reassign", tid, "other", "--reclaim"),
+        "archive_rm": ("archive", "--rm", tid),
+    }[action]
+    board_server(as_agent=True)
+    if bypass_preflight:
+        monkeypatch.setattr(kc, "_review_phase_refusal", lambda *_a: None)
+
+    rc, _out, err = _cli(capsys, *argv)
+
+    assert rc != 0 and "review" in err, err
+    assert tuple(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone()) == before
 
 
 # --- the operator account ------------------------------------------------------------------------------
@@ -387,17 +504,75 @@ def test_routed_writes_do_not_initialize_the_db(board_server, conn, monkeypatch,
     assert [c.body for c in kb.list_comments(conn, tid)] == ["through the server"]
 
 
-def test_a_board_without_a_db_is_a_message(board_server, conn, capsys):
+@pytest.mark.parametrize("board", ["default", "fresh"])
+@pytest.mark.parametrize("first_action", ["create", "list"])
+def test_first_use_prepares_the_board_only_on_the_server(board_server, conn, monkeypatch, capsys,
+                                                        tmp_path, board, first_action):
     from hermes_cli import kanban_db_boards as kbb
-    kbb.create_board("fresh")
-    db = kb.kanban_db_path(board="fresh")
-    if db.exists():
-        db.unlink()
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "fresh-home"))
+    if board != "default":
+        kbb.write_board_metadata(board)
+    db = kb.kanban_db_path(board=board)
+    assert not db.exists()
     board_server(as_agent=True)
+    original_connect = kbc._sqlite_connect
+    writer_threads = []
 
-    rc, _out, err = _cli(capsys, "--board", "fresh", "stats")
+    def server_connect(*args, **kwargs):
+        thread = threading.current_thread()
+        assert thread is not threading.main_thread(), "client tried to open a writable DB"
+        writer_threads.append(thread)
+        return original_connect(*args, **kwargs)
 
-    assert rc != 0 and "does not exist yet" in err and "Traceback" not in err
+    monkeypatch.setattr(kbc, "_sqlite_connect", server_connect)
+    monkeypatch.setattr(kb, "init_db", _no_init_db)
+    first = ("create", "first card", "--assignee", "dev") if first_action == "create" else ("list",)
+    rc, _out, err = _cli(capsys, "--board", board, *first)
+    assert rc == 0, err
+    assert db.exists() and writer_threads
+    assert Path(str(db) + "-wal").exists() and Path(str(db) + "-shm").exists()
+    rc, out, err = _cli(capsys, "--board", board, "list")
+    assert rc == 0, err
+    if first_action == "create":
+        assert "first card" in out
+    with route.connect_closing(board=board) as ro:
+        with pytest.raises(sqlite3.OperationalError, match="readonly"):
+            ro.execute("CREATE TABLE forbidden (id INTEGER)")
+
+
+@pytest.mark.parametrize("board", ["default", "fresh"])
+@pytest.mark.parametrize("action", ["create", "list"])
+def test_first_use_with_server_down_never_creates_a_local_db(conn, monkeypatch, capsys, tmp_path,
+                                                            board, action):
+    from hermes_cli import kanban_db_boards as kbb
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "fresh-home"))
+    if board != "default":
+        kbb.write_board_metadata(board)
+    db = kb.kanban_db_path(board=board)
+    monkeypatch.setenv("HERMES_KANBAN_SOCKET", str(tmp_path / "down.sock"))
+    monkeypatch.setenv("HERMES_KANBAN_BOARD_ACCOUNT", str(os.getuid()))
+    monkeypatch.setattr(kb, "init_db", _no_init_db)
+    monkeypatch.setattr(kbc, "_sqlite_connect", _no_init_db)
+
+    argv = ("create", "first card") if action == "create" else ("list",)
+    rc, _out, err = _cli(capsys, "--board", board, *argv)
+
+    assert rc != 0 and "not reachable" in err and "Traceback" not in err
+    assert not db.exists()
+    assert not Path(str(db) + ".init.lock").exists()
+
+
+def test_first_use_with_an_unauthorized_peer_never_creates_a_db(board_server, conn, monkeypatch,
+                                                              capsys, tmp_path):
+    monkeypatch.setenv("HERMES_KANBAN_HOME", str(tmp_path / "fresh-home"))
+    db = kb.kanban_db_path(board="default")
+    board_server(as_agent=True)
+    monkeypatch.setattr(bs, "peer_uid", lambda sock: 43001)
+
+    rc, _out, err = _cli(capsys, "create", "refused")
+
+    assert rc != 0 and "not an operator or agent" in err and "Traceback" not in err
+    assert not db.exists()
 
 
 def test_the_write_goes_to_the_board_the_cli_read(board_server, conn, capsys):
@@ -414,7 +589,86 @@ def test_the_write_goes_to_the_board_the_cli_read(board_server, conn, capsys):
         assert [c.body for c in kb.list_comments(side, tid)] == ["hello side"]
 
 
+def test_a_db_pin_without_a_board_name_reads_and_writes_side(board_server, conn, monkeypatch, capsys):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board("side")
+    side_db = kb.kanban_db_path(board="side")
+    with kbc.connect(board="side") as side:
+        tid = kb.create_task(side, title="pinned side card", assignee="dev")
+    board_server(as_agent=False)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(side_db))
+    monkeypatch.delenv("HERMES_KANBAN_BOARD", raising=False)
+
+    rc, out, err = _cli(capsys, "list")
+    assert rc == 0 and "pinned side card" in out, err
+    rc, _out, err = _cli(capsys, "comment", tid, "only side")
+    assert rc == 0, err
+    with route.connect_closing() as side:
+        assert [c.body for c in kb.list_comments(side, tid)] == ["only side"]
+    assert kb.get_task(conn, tid) is None
+
+
+@pytest.mark.parametrize("pin_kind", ["conflict", "outside", "unknown"])
+def test_invalid_db_pins_fail_closed(board_server, conn, monkeypatch, capsys, tmp_path, pin_kind):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board("side")
+    pin = kb.kanban_db_path(board="side")
+    if pin_kind == "outside":
+        pin = tmp_path / "unmanaged.db"
+    elif pin_kind == "unknown":
+        pin = kb.boards_root() / "unknown" / "kanban.db"
+    board_server(as_agent=False)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(pin))
+    if pin_kind == "conflict":
+        monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
+    with pytest.raises(route.BoundaryConfigError):
+        with route.connect_closing():
+            pytest.fail("invalid pin opened a connection")
+
+    rc, _out, err = _cli(capsys, "create", "must not land anywhere")
+    assert rc != 0 and "Traceback" not in err
+    assert kb.list_tasks(conn) == []
+    if pin_kind != "conflict":
+        assert not pin.exists()
+
+
+def test_switching_the_pointer_does_not_retarget_an_open_connection(board_server, conn):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board("side")
+    kb.set_current_board("side")
+    board_server(as_agent=False)
+
+    with route.connect_closing() as side:
+        kb.set_current_board("default")
+        tid = route.write(side, "create_task", title="bound to side", assignee="dev")
+        assert kb.get_task(side, tid).title == "bound to side"
+    assert kb.get_task(conn, tid) is None
+
+
+def test_unbound_connections_are_derived_or_refused(board_server, conn):
+    board_server(as_agent=False)
+    # Existing kernel callers can supply an ordinary file-backed SQLite connection.
+    tid = route.write(conn, "create_task", title="derived default", assignee="dev")
+    assert kb.get_task(conn, tid).title == "derived default"
+    with sqlite3.connect(":memory:") as unknown:
+        with pytest.raises(route.BoundaryConfigError, match="not bound"):
+            route.write(unknown, "create_task", title="must not land on current")
+
+
+def test_explicit_write_board_overrides_the_connection(board_server, conn):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board("side")
+    board_server(as_agent=False)
+    with route.connect_closing() as default:
+        tid = route.write(default, "create_task", title="explicit side", board="side")
+        assert kb.get_task(default, tid) is None
+    with route.connect_closing(board="side") as side:
+        assert kb.get_task(side, tid).title == "explicit side"
+
+
 def test_a_pinned_worker_writes_to_its_pinned_board(conn, monkeypatch):
+    from hermes_cli import kanban_db_boards as kbb
+    kbb.create_board("side")
     monkeypatch.setenv("HERMES_KANBAN_DB", str(kb.kanban_db_path(board="default")))
     monkeypatch.setenv("HERMES_KANBAN_BOARD", "default")
     monkeypatch.setenv("HERMES_KANBAN_TASK", "t_worker")

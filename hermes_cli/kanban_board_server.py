@@ -882,68 +882,69 @@ class _Handler(socketserver.BaseRequestHandler):
             return False
 
 
-class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
-    daemon_threads = True
-    allow_reuse_address = False
+if hasattr(socketserver, "UnixStreamServer"):
+    class _UnixServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
+        daemon_threads = True
+        allow_reuse_address = False
 
-    def __init__(self, *args, **kwargs):
-        self.lifecycle_lock = threading.Lock()
-        self.active_sockets = set()
-        self.active_threads = set()
-        self.shutting_down = False
-        super().__init__(*args, **kwargs)
+        def __init__(self, *args, **kwargs):
+            self.lifecycle_lock = threading.Lock()
+            self.active_sockets = set()
+            self.active_threads = set()
+            self.shutting_down = False
+            super().__init__(*args, **kwargs)
 
-    def process_request(self, request, client_address):
-        with self.lifecycle_lock:
-            if self.shutting_down:
-                self.shutdown_request(request)
-                return
-            thread = threading.Thread(target=self.process_request_thread,
-                                      args=(request, client_address), daemon=True)
-            self.active_sockets.add(request)
-            self.active_threads.add(thread)
-            try:
-                thread.start()
-            except BaseException:
-                self.active_sockets.discard(request)
-                self.active_threads.discard(thread)
-                self.shutdown_request(request)
-                raise
-
-    def process_request_thread(self, request, client_address):
-        try:
-            super().process_request_thread(request, client_address)
-        finally:
+        def process_request(self, request, client_address):
             with self.lifecycle_lock:
-                self.active_sockets.discard(request)
-                self.active_threads.discard(threading.current_thread())
+                if self.shutting_down:
+                    self.shutdown_request(request)
+                    return
+                thread = threading.Thread(target=self.process_request_thread,
+                                          args=(request, client_address), daemon=True)
+                self.active_sockets.add(request)
+                self.active_threads.add(thread)
+                try:
+                    thread.start()
+                except BaseException:
+                    self.active_sockets.discard(request)
+                    self.active_threads.discard(thread)
+                    self.shutdown_request(request)
+                    raise
 
-    def shutdown(self):
-        with self.lifecycle_lock:
-            self.shutting_down = True
-        self.board_server.begin_shutdown()
-        super().shutdown()
+        def process_request_thread(self, request, client_address):
+            try:
+                super().process_request_thread(request, client_address)
+            finally:
+                with self.lifecycle_lock:
+                    self.active_sockets.discard(request)
+                    self.active_threads.discard(threading.current_thread())
 
-    def drain(self, timeout_s):
-        with self.lifecycle_lock:
-            self.shutting_down = True
-            sockets = list(self.active_sockets)
-            threads = list(self.active_threads)
-        self.board_server.begin_shutdown()
-        for sock in sockets:
-            with contextlib.suppress(OSError):
-                sock.shutdown(socket.SHUT_RDWR)
-            sock.close()
-        deadline = time.monotonic() + timeout_s
-        for thread in threads:
-            thread.join(max(0, deadline - time.monotonic()))
-        # close() also takes the execution lock: even a long kernel operation
-        # that outlives the bounded join must finish before its keeper closes.
-        self.board_server.close()
+        def shutdown(self):
+            with self.lifecycle_lock:
+                self.shutting_down = True
+            self.board_server.begin_shutdown()
+            super().shutdown()
+
+        def drain(self, timeout_s):
+            with self.lifecycle_lock:
+                self.shutting_down = True
+                sockets = list(self.active_sockets)
+                threads = list(self.active_threads)
+            self.board_server.begin_shutdown()
+            for sock in sockets:
+                with contextlib.suppress(OSError):
+                    sock.shutdown(socket.SHUT_RDWR)
+                sock.close()
+            deadline = time.monotonic() + timeout_s
+            for thread in threads:
+                thread.join(max(0, deadline - time.monotonic()))
+            # close() also takes the execution lock: even a long kernel operation
+            # that outlives the bounded join must finish before its keeper closes.
+            self.board_server.close()
 
 
 def _check_environment() -> None:
-    if os.name != "posix":
+    if os.name != "posix" or not hasattr(socketserver, "UnixStreamServer"):
         raise ConfigError("the kanban board server needs Unix sockets with peer credentials (POSIX only)")
     pinned = [name for name in REFUSED_ENV_PINS if os.environ.get(name)]
     if pinned:

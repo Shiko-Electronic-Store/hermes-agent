@@ -19,6 +19,7 @@ import contextlib
 import dataclasses
 import os
 import sqlite3
+from pathlib import Path
 from typing import Any, Iterator, Optional
 
 from hermes_cli import kanban_board_server as bs
@@ -30,7 +31,7 @@ _RUN_PARAMS = ("expected_run_id", "expected_child_run_id")
 
 
 class BoundaryConfigError(RuntimeError):
-    """Boundary mode is half-configured: a socket without the board account, or the reverse."""
+    """The board boundary configuration is unreadable, incomplete, or inconsistent."""
 
 
 @dataclasses.dataclass(frozen=True)
@@ -60,12 +61,26 @@ def boundary() -> Optional[Boundary]:
     account: Any = os.environ.get("HERMES_KANBAN_BOARD_ACCOUNT", "").strip()
     if not socket_path and not account:
         try:
-            from hermes_cli.config import cfg_get, load_config_readonly
+            from hermes_cli.config import FailedConfigRead, load_config_readonly
             cfg = load_config_readonly()
-        except Exception:
+            # The loader may return defaults or last-known-good settings tagged with the
+            # read failure. Neither is safe evidence that boundary mode is disabled.
+            if isinstance(cfg, FailedConfigRead):
+                raise cfg.read_error
+            if cfg is None:
+                cfg = {}
+            if not isinstance(cfg, dict):
+                raise ValueError("config must be a mapping")
+        except Exception as exc:
+            raise BoundaryConfigError(f"kanban board server: could not load config: {exc}") from exc
+        kanban = cfg.get("kanban")
+        cfg = kanban.get("board_server") if isinstance(kanban, dict) else None
+        if cfg is not None and not isinstance(cfg, dict):
+            raise BoundaryConfigError("kanban board server: board_server config must be a mapping")
+        if cfg is None:
             cfg = {}
-        socket_path = str(cfg_get(cfg, "kanban", "board_server", "socket", default="") or "").strip()
-        account = cfg_get(cfg, "kanban", "board_server", "account", default="")
+        socket_path = str(cfg.get("socket") or "").strip()
+        account = cfg.get("account", "")
         account = account if isinstance(account, int) and not isinstance(account, bool) else \
             str(account or "").strip()
     if not socket_path and account in ("", None):
@@ -107,26 +122,60 @@ class BoardNotReady(RuntimeError):
 
 
 def current_board() -> str:
-    """The board a routed write targets: the same one the read-only connection opened. A worker whose
-    ``HERMES_KANBAN_DB`` pin outranks ``--board`` (the kernel's fence) stays on its pinned board."""
-    from pathlib import Path
+    """Resolve the board for a new connection, respecting the kernel's path-pin fence."""
+    return _read_target(None)[1]
+
+
+def _board_for_path(path: Path) -> str:
+    """Map a canonical DB path to a known board, independent of env pins and the pointer."""
     from hermes_cli import kanban_db as kb
-    pinned_db = os.environ.get("HERMES_KANBAN_DB", "").strip()
-    if pinned_db and kb.kanban_db_path(board=None).resolve() == Path(pinned_db).resolve():
-        # The read follows the pin (the kernel's fence decided that), so the write does too.
-        return kb._normalize_board_slug(os.environ.get("HERMES_KANBAN_BOARD")) or kb.DEFAULT_BOARD
-    # The read resolved the explicit --board (or board=) when there was one; never fall back past it.
-    return kb._explicit_board_slug(None) or kb.get_current_board()
+    path = path.expanduser().resolve()
+    if path == (kb.kanban_home() / "kanban.db").resolve():
+        return kb.DEFAULT_BOARD
+    try:
+        relative = path.relative_to(kb.boards_root().resolve())
+        if len(relative.parts) == 2 and relative.name == "kanban.db":
+            slug = kb._normalize_board_slug(relative.parts[0])
+            if slug == relative.parts[0] and slug != kb.DEFAULT_BOARD and kb.board_exists(slug):
+                return slug
+    except ValueError:
+        pass
+    raise BoundaryConfigError(f"kanban board DB {path} does not belong to a known board")
+
+
+def _read_target(board: Optional[str]) -> tuple[Path, str]:
+    from hermes_cli import kanban_db as kb
+    pin = os.environ.get("HERMES_KANBAN_DB", "").strip()
+    if pin:
+        pinned_board = _board_for_path(Path(pin))
+        try:
+            named_board = kb._normalize_board_slug(os.environ.get("HERMES_KANBAN_BOARD"))
+        except ValueError as exc:
+            raise BoundaryConfigError(str(exc)) from exc
+        if named_board and named_board != pinned_board:
+            raise BoundaryConfigError("HERMES_KANBAN_DB and HERMES_KANBAN_BOARD name different boards")
+    path = kb.kanban_db_path(board=board).expanduser().resolve()
+    return path, _board_for_path(path)
+
+
+class _ReadOnlyConnection(sqlite3.Connection):
+    # Lifetime is the connection's: no global identity map or stale entries after close.
+    board_slug: str
 
 
 # --- reads -------------------------------------------------------------------------------------------
 
-def _connect_readonly(board: Optional[str] = None) -> sqlite3.Connection:
+def _connect_readonly(board: Optional[str], b: Boundary) -> sqlite3.Connection:
     from hermes_cli import kanban_db as kb
-    path = kb.kanban_db_path(board=board)
+    path, slug = _read_target(board)
     if not path.exists():
-        raise BoardNotReady(f"kanban board DB {path} does not exist yet; the board server creates it")
-    conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        # Authenticated server-side first use creates the schema, WAL and keeper under the
+        # board account. Never fall back to a write-capable client connection.
+        client(b).call("recompute_ready", board=slug)
+        if not path.exists():
+            raise BoardNotReady(f"kanban board DB {path} was not created by the board server")
+    conn = sqlite3.connect(path.as_uri() + "?mode=ro", uri=True, factory=_ReadOnlyConnection)
+    conn.board_slug = slug
     conn.row_factory = sqlite3.Row
     conn.text_factory = kb._lossy_text
     return conn
@@ -135,13 +184,14 @@ def _connect_readonly(board: Optional[str] = None) -> sqlite3.Connection:
 @contextlib.contextmanager
 def connect_closing(board: Optional[str] = None) -> Iterator[sqlite3.Connection]:
     """The CLI's board connection: read-only in boundary mode, the kernel's own otherwise."""
-    if boundary() is None:
+    b = boundary()
+    if b is None:
         from hermes_cli import kanban_db_connect as kbc
         # Exactly the call the CLI made before boundary mode existed.
         with (kbc.connect_closing() if board is None else kbc.connect_closing(board=board)) as conn:
             yield conn
         return
-    conn = _connect_readonly(board)
+    conn = _connect_readonly(board, b)
     try:
         yield conn
     finally:
@@ -196,13 +246,24 @@ def own_run_hint(task_id: str) -> Optional[str]:
             "kanban tools (they hold the run token); the CLI cannot act as the run.")
 
 
-def write(conn: sqlite3.Connection, verb: str, *args: Any, **kwargs: Any) -> Any:
+def write(conn: sqlite3.Connection, verb: str, *args: Any, board: Optional[str] = None,
+          **kwargs: Any) -> Any:
     """Run one registered kanban write. Outside boundary mode: the kernel function, in-process, on
     ``conn``. In boundary mode: a request to the board server for the board the reads use."""
     spec = bs.VERBS[verb]
     b = boundary()
     if b is None:
+        if board is not None:
+            kwargs["board"] = board
         return spec.resolve()(conn, *args, **kwargs)
+    if board is None:
+        board = getattr(conn, "board_slug", None)
+        if board is None:
+            from hermes_cli import kanban_db_connect as kbc
+            path = kbc._main_db_file(conn)
+            if not path:
+                raise BoundaryConfigError("kanban connection is not bound to a known board DB")
+            board = _board_for_path(Path(path))
     from hermes_cli.kanban_board_client import BoardCallError, BoardPolicyError
     if not kwargs.get("force"):
         kwargs.pop("force", None)
@@ -212,7 +273,7 @@ def write(conn: sqlite3.Connection, verb: str, *args: Any, **kwargs: Any) -> Any
         if verb == "promote_task":
             kwargs.pop("actor", None)  # the server records the agent account as the actor
     try:
-        return rebuild_result(client(b).call(verb, *args, board=current_board(), **kwargs))
+        return rebuild_result(client(b).call(verb, *args, board=board, **kwargs))
     except BoardPolicyError:
         raise
     except BoardCallError as exc:
