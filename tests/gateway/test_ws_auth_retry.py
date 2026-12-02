@@ -9,6 +9,8 @@ tests/gateway/test_matrix.py::TestMatrixSyncLoop.
 
 
 import asyncio
+
+import pytest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 
@@ -19,6 +21,10 @@ from unittest.mock import AsyncMock, MagicMock, patch
 
 class TestMattermostWSAuthRetry:
     """gateway/platforms/mattermost.py — _ws_loop()"""
+
+    @pytest.fixture(autouse=True)
+    def _needs_aiohttp(self):
+        pytest.importorskip("aiohttp")  # the Mattermost extra; the CI runner has the core test environment only
 
     def test_401_handshake_stops_reconnect(self):
         """A WSServerHandshakeError with status 401 should stop the loop —
