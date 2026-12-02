@@ -55,11 +55,22 @@ def _check_dir(path: Path, owner_uids: frozenset[int]) -> None:
         raise DiscoveryError("unsafe_control_path", f"{path} is not a directory only the owner account can write")
 
 
-def owner_socket(owner_home: Path, owner_uids: frozenset[int]) -> Path:
-    """The owner's control socket, or ``FileNotFoundError`` when none is listening there."""
+def owner_sockets(owner_home: Path, owner_uids: frozenset[int]) -> list[Path]:
+    """The owner's board sockets that pass the checks, in order (its own, then the multiplexer
+    root's); empty when none exists. The home is resolved first (a symlinked Hermes root is a supported
+    spelling); the listener's uid is what authenticates it, checked on connect."""
     from hermes_cli.gateway_runtime_discovery import DiscoveryError
     if not owner_uids:
         raise DiscoveryError("unsafe_control_peer", "no owner account configured")
+    try:
+        owner_home = Path(owner_home).resolve(strict=True)
+    except FileNotFoundError:
+        return []
+    except OSError as exc:
+        raise DiscoveryError("unsafe_control_path",
+                             f"cannot reach {owner_home} ({exc.strerror}): give the board account search access "
+                             f"to the owner's home (HERMES_HOME_MODE=0710 with the board group)") from None
+    found = []
     for path in _candidate_sockets(owner_home):
         try:
             node = path.lstat()
@@ -73,8 +84,16 @@ def owner_socket(owner_home: Path, owner_uids: frozenset[int]) -> Path:
         if (not stat.S_ISSOCK(node.st_mode) or node.st_uid not in owner_uids
                 or stat.S_IMODE(node.st_mode) & 0o007):
             raise DiscoveryError("unsafe_control_path", f"{path} is not the owner account's private socket")
-        return path
-    raise FileNotFoundError(f"no gateway socket for {owner_home}")
+        found.append(path)
+    return found
+
+
+def owner_socket(owner_home: Path, owner_uids: frozenset[int]) -> Path:
+    """The first of :func:`owner_sockets`, or ``FileNotFoundError`` when none exists."""
+    found = owner_sockets(owner_home, owner_uids)
+    if not found:
+        raise FileNotFoundError(f"no gateway socket for {owner_home}")
+    return found[0]
 
 
 def _query(path: Path, owner_uids: frozenset[int], request: dict, timeout: float) -> dict:
@@ -108,27 +127,26 @@ def discover_owner(owner_home: Path, owner_uids: frozenset[int], *, timeout: flo
     from hermes_cli.gateway_runtime import GatewayDiscovery, _endpoint
     from hermes_cli.gateway_runtime_discovery import DiscoveryError
     try:
-        path = owner_socket(owner_home, owner_uids)
-    except FileNotFoundError:
-        return GatewayDiscovery("absent", reason_code="no_owner"), None
+        paths = owner_sockets(owner_home, owner_uids)
     except DiscoveryError as exc:
         return GatewayDiscovery("inaccessible", reason_code=exc.reason, detail=exc.bounded_detail(500)), None
-    try:
-        payload = _query(path, owner_uids, {"protocol": 1, "verb": "identify", "id": 1}, timeout)
-    except (FileNotFoundError, ConnectionRefusedError):
-        return GatewayDiscovery("absent", reason_code="no_owner"), None
-    except TimeoutError:
-        return GatewayDiscovery("inaccessible", reason_code="control_timeout"), None
-    except DiscoveryError as exc:
-        return GatewayDiscovery("inaccessible", reason_code=exc.reason, detail=exc.bounded_detail(500)), None
-    except (OSError, ValueError, TypeError):
-        return GatewayDiscovery("inaccessible", reason_code="invalid_control_peer"), None
-    result = _endpoint(payload, Path(owner_home), path.parent)
-    if (result.state == "inaccessible" and result.reason_code == "profile_mismatch"
-            and path.parent != Path(owner_home)):
-        # The multiplexer root does not serve this profile: its own gateway is not up (yet).
-        return GatewayDiscovery("absent", reason_code="no_owner"), None
-    return result, path
+    home = Path(owner_home).resolve() if paths else Path(owner_home)
+    for path in paths:  # a stale socket left by a dead gateway refuses; the next candidate may be live
+        try:
+            payload = _query(path, owner_uids, {"protocol": 1, "verb": "identify", "id": 1}, timeout)
+        except (FileNotFoundError, ConnectionRefusedError):
+            continue
+        except TimeoutError:
+            return GatewayDiscovery("inaccessible", reason_code="control_timeout"), None
+        except DiscoveryError as exc:
+            return GatewayDiscovery("inaccessible", reason_code=exc.reason, detail=exc.bounded_detail(500)), None
+        except (OSError, ValueError, TypeError):
+            return GatewayDiscovery("inaccessible", reason_code="invalid_control_peer"), None
+        result = _endpoint(payload, home, path.parent)
+        if result.state == "inaccessible" and result.reason_code == "profile_mismatch" and path.parent != home:
+            continue  # the multiplexer root does not serve this profile: its own gateway is not up (yet)
+        return result, path
+    return GatewayDiscovery("absent", reason_code="no_owner"), None
 
 
 def mint_ticket(path: Path, owner_uids: frozenset[int], endpoint, *, timeout: float = 5.0) -> str:

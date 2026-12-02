@@ -24,10 +24,16 @@ def _owner_receipt(conn, task_id):
     return receipt if isinstance(receipt, dict) else {}
 
 
+# The owner's ledger exists but this account may not read it: the kanban board server (boundary mode)
+# runs as another OS user than the gateway whose private state.db the receipt names.
+LEDGER_UNREADABLE = ('unreadable', None)
+
+
 def _admission_row(receipt):
     """``(status, outcome)`` from the owner ledger ``receipt`` names, or None when unreadable.
 
     None is "the owner said nothing we can read" — never "the owner said the attempt ended".
+    :data:`LEDGER_UNREADABLE` when the ledger is another account's (permission denied).
     """
     if not receipt:
         return None
@@ -40,6 +46,8 @@ def _admission_row(receipt):
             return None  # a NULL identity names no row, while match() drops a None filter
         with open_persistence_reader(Path(receipt['db'])) as owner:
             rows = owner.admissions.match(session_id=session_id, request_id=request_id)
+    except PermissionError:
+        return LEDGER_UNREADABLE
     except (OSError, KeyError, TypeError, ValueError, *STORE_FAILURES):
         return None
     return (rows[0].status, rows[0].outcome) if rows else None
@@ -52,6 +60,10 @@ def owner_reclaim_paused(conn, task_id):
         return False
     try:
         row = _admission_row(receipt)
+        if row == LEDGER_UNREADABLE:
+            # Another account's ledger: judge the owner by its process alone, as for a started turn.
+            from hermes_cli.process_identity import worker_birth
+            return worker_birth(psutil.Process(receipt['pid'])) != receipt['birth']
         if row is not None and row[0] == 'terminal':
             # Interrupted still pauses the generic reclaim paths; owner_attempt_provably_over decides
             # when nothing can still be running it.

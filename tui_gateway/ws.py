@@ -668,7 +668,10 @@ async def handle_ws(ws: Any, *, auth_identity: dict | None = None, subprotocol: 
                 **({"session_authority": True} if authority_connection is not None else {}),
             }},
         })
-        if ready_ok:
+        # The kanban board account's dispatch socket (boundary mode) admits a claim and reads its receipt:
+        # it never joins the session-less global broadcasts (other sessions' events, displays, skins).
+        machine_poller = (auth_identity or {}).get('purpose') == 'kanban-dispatch'
+        if ready_ok and not machine_poller:
             # Live-apply skins Hermes activates mid-conversation, and track this peer for session-less
             # global broadcasts write_json can't route.
             server._ensure_skin_watcher()

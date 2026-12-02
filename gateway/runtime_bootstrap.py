@@ -28,6 +28,9 @@ _SCOPES = frozenset({'profile', 'host'})
 class TicketStore:
     TTL_SECONDS = 30
     MAX_ENTRIES = 1024
+    # The kanban board account (another OS user) may hold only this many unredeemed dispatch tickets,
+    # so it can never use up the capacity the gateway account's own clients mint from.
+    MAX_DISPATCH_OUTSTANDING = 64
 
     def __init__(self, instance_id: str, profile_ids: frozenset[str]):
         if not instance_id or not profile_ids:
@@ -50,6 +53,10 @@ class TicketStore:
             self._entries = {k: v for k, v in self._entries.items() if v[0] > now}
             if len(self._entries) >= self.MAX_ENTRIES:
                 raise PermissionError('bootstrap capacity exhausted')
+            if purpose == 'kanban-dispatch' and sum(
+                    1 for _exp, grant in self._entries.values()
+                    if grant['purpose'] == 'kanban-dispatch') >= self.MAX_DISPATCH_OUTSTANDING:
+                raise PermissionError('kanban dispatch ticket capacity exhausted')
             ticket = secrets.token_urlsafe(32)
             self._entries[hashlib.sha256(ticket.encode()).hexdigest()] = (
                 now + self.TTL_SECONDS,

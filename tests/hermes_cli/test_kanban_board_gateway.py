@@ -351,3 +351,76 @@ def test_a_root_multiplexer_that_does_not_serve_the_profile_reads_as_absent(owne
         assert result.state == "absent" and path is None
     finally:
         listener.close()
+
+
+# --- re-review follow-ups -----------------------------------------------------------------------------
+
+def test_the_board_account_cannot_exhaust_the_gateways_tickets():
+    from gateway.runtime_bootstrap import TicketStore
+    store = TicketStore("instance-1", frozenset({"/home"}))
+    for _ in range(TicketStore.MAX_DISPATCH_OUTSTANDING):
+        store.mint(profile_id="/home", subject=f"kanban-board:{BOARD_UID}", purpose="kanban-dispatch")
+    with pytest.raises(PermissionError, match="kanban dispatch"):
+        store.mint(profile_id="/home", subject=f"kanban-board:{BOARD_UID}", purpose="kanban-dispatch")
+    assert store.mint(profile_id="/home", subject=f"uid:{os.getuid()}", purpose="interactive")
+    assert store.mint(profile_id="/home", subject=f"uid:{os.getuid()}", purpose="worker-adoption")
+
+
+def test_a_dispatch_socket_never_joins_the_global_broadcasts():
+    source = (Path(__file__).resolve().parents[2] / "tui_gateway" / "ws.py").read_text(encoding="utf-8")
+    assert "machine_poller = (auth_identity or {}).get('purpose') == 'kanban-dispatch'" in source
+    assert "if ready_ok and not machine_poller:" in source
+
+
+def test_a_symlinked_owner_root_is_followed_to_its_socket(owner_home):
+    real_root = owner_home.parent.parent
+    alias = real_root.parent / (real_root.name + "-alias")
+    alias.symlink_to(real_root)
+    sock_path = owner_home / door.BOARD_SOCKET_NAME
+    listener = _listen(sock_path, [], [])
+    try:
+        sock_path.chmod(0o660)
+        aliased_home = alias / "profiles" / owner_home.name
+        assert door.owner_socket(aliased_home, frozenset({os.getuid()})) == sock_path.resolve()
+    finally:
+        listener.close()
+        alias.unlink()
+
+
+def test_a_stale_profile_socket_falls_through_to_the_live_root(owner_home):
+    stale = owner_home / door.BOARD_SOCKET_NAME
+    dead = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    dead.bind(str(stale))
+    dead.close()  # the file stays; connecting is refused
+    stale.chmod(0o660)
+    root_sock = owner_home.parent.parent / door.BOARD_SOCKET_NAME
+    identify = {"ok": True, "protocol": 1, "id": 1,
+                "result": {"runtime_protocol": 1, "state": "ready",
+                           "served_profiles": [{"home": str(owner_home.resolve()), "profile_id": "pid-1"}]}}
+    seen: list = []
+    listener = _listen(root_sock, [identify], seen)
+    try:
+        root_sock.chmod(0o660)
+        result, path = door.discover_owner(owner_home, frozenset({os.getuid()}))
+        assert path == root_sock.resolve() and seen, (result, path)
+    finally:
+        listener.close()
+
+
+def test_an_unreadable_owner_ledger_falls_back_to_the_owner_process(monkeypatch):
+    import psutil
+    import persistence_assembly
+    from hermes_cli import kanban_owner_recovery as rec
+    from hermes_cli.process_identity import worker_birth
+
+    def unreadable(_path):
+        raise PermissionError("another account's state.db")
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", unreadable)
+    me = worker_birth(psutil.Process(os.getpid()))
+    alive = {"session_id": "s", "request_id": "r", "db": "/x", "pid": os.getpid(), "birth": me}
+    monkeypatch.setattr(rec, "_owner_receipt", lambda conn, tid: alive)
+    assert rec._admission_row(alive) == rec.LEDGER_UNREADABLE
+    assert rec.owner_reclaim_paused(None, "t1") is False, "a live owner: the generic reclaim may proceed"
+    gone = dict(alive, birth=me + 12345)
+    monkeypatch.setattr(rec, "_owner_receipt", lambda conn, tid: gone)
+    assert rec.owner_reclaim_paused(None, "t1") is True
