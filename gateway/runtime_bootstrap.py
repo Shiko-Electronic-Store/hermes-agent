@@ -17,6 +17,9 @@ _PURPOSE_CAPABILITIES = {
     'native-profile-registry': frozenset({'profiles:registry'}),
     'exposure': frozenset({'transport:delegate'}),
     'worker-adoption': frozenset({'worker:adopt'}),
+    # The kanban board account's worker client (boundary mode): admit a dispatcher claim and read its
+    # receipt. The connection is further limited to kanban.run and prompt.receipt (session_controls).
+    'kanban-dispatch': frozenset({'session:create', 'session:read', 'session:submit'}),
 }
 # A grant's profile reach: its own home, or (interactive only) every served sibling.
 _SCOPES = frozenset({'profile', 'host'})

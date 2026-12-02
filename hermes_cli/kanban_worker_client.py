@@ -24,7 +24,10 @@ from typing import Any, Optional
 OWNER_WAIT_S = 180.0
 # Resolved once in main() (before the env is stripped): whether this client may start its owner.
 _START_GATEWAY = True
+# Set by the kanban board server's dispatcher (boundary mode): the card owner's home and account uids;
+# the client then reaches that owner through hermes_cli.kanban_board_gateway, never its own discovery.
 _OWNER_HOME: Optional[str] = None
+_OWNER_UIDS: frozenset[int] = frozenset()
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
 
@@ -51,7 +54,7 @@ class _Claim:
 
 async def run(params, board_db):
     from agent.retry_utils import jittered_backoff
-    from hermes_cli.gateway_client import connect_gateway, GatewayClientError, outside_restart_wait
+    from hermes_cli.gateway_client import GatewayClientError, outside_restart_wait
     from hermes_cli.gateway_owner_restart import restartable
     from websockets.exceptions import WebSocketException
     if os.environ.get('HERMES_TUI_GATEWAY_URL'):
@@ -69,11 +72,7 @@ async def run(params, board_db):
             # waits for the NEXT owner, and a worker polling its receipt inside the wait keeps the
             # turn it waits on alive, holding `hermes update` until restart_after_turn_timeout.
             with outside_restart_wait():
-                # Exactly the old call unless this client must not start its owner (boundary mode).
-                options: dict[str, Any] = {} if _START_GATEWAY else {'start': False}
-                if _OWNER_HOME is not None:
-                    options['home'] = _OWNER_HOME
-                async with connect_gateway(**options) as client:
+                async with _owner_connection() as client:
                     # kanban.run subscribes this socket to the card's session, but only receipts
                     # matter here: discard the turn's events, or they fill the client's bounded
                     # queue and its reader stops, with the next receipt behind it.
@@ -181,6 +180,16 @@ def _read_run_token():
     return token or None
 
 
+def _owner_connection():
+    """The card owner's gateway: through the board path when the kanban board server dispatched this
+    client (boundary mode), else exactly the old call (without a start where one is not allowed)."""
+    if _OWNER_HOME:
+        from hermes_cli.kanban_board_gateway import connect_owner
+        return connect_owner(_OWNER_HOME, _OWNER_UIDS)
+    from hermes_cli.gateway_client import connect_gateway
+    return connect_gateway(**({} if _START_GATEWAY else {'start': False}))
+
+
 def _owner_may_still_come(exc):
     """A client that may not start its owner (boundary mode) waits for an absent or starting one
     within ``OWNER_WAIT_S`` instead of failing the attempt at once: the gateway is the agent
@@ -209,9 +218,11 @@ def _submit():
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
-        global _START_GATEWAY, _OWNER_HOME
-        _OWNER_HOME = os.environ.get('HERMES_KANBAN_OWNER_HOME') or None
+        global _START_GATEWAY, _OWNER_HOME, _OWNER_UIDS
         _START_GATEWAY = _may_start_gateway()  # before the env is stripped below
+        from hermes_cli.kanban_board_gateway import owner_uids_from_env
+        _OWNER_HOME = os.environ.get('HERMES_KANBAN_OWNER_HOME') or None
+        _OWNER_UIDS = owner_uids_from_env(os.environ.get('HERMES_KANBAN_OWNER_UIDS'))
         token = _read_run_token()
         if token:
             params['run_token'] = token  # proves this run to the board server; never in env or argv

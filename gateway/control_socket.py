@@ -298,6 +298,8 @@ class GatewayControlServer:
             os.umask(old_umask)
         with contextlib.suppress(OSError):
             os.chmod(bind_path, 0o600)
+        if pointer_file is None:
+            _open_to_board_group(bind_path)
         return bind_path
 
     async def _start_windows(self) -> bool:
@@ -346,13 +348,14 @@ class GatewayControlServer:
             request_id, verb = request.get("id"), request.get("verb")
             handler = self._handlers.get(verb) if isinstance(verb, str) else None
             if isinstance(verb, str) and verb in self.private_handlers:
-                if (not peer_subject or request.get("protocol") != 1
+                # Private verbs are the gateway account's own; a kanban board peer never reaches them.
+                if (not peer_subject or _board_subject(peer_subject) or request.get("protocol") != 1
                         or set(request) - {"protocol", "verb", "id", "params"}
                         or not isinstance(request.get("params"), dict)):
                     raise PermissionError("authenticated private request required")
                 response = {"ok": True, "protocol": CONTROL_PROTOCOL_VERSION,
                             "result": self.private_handlers[verb](request["params"], peer_subject)}
-            elif verb == "resolve-profile" and self.resolve_handler is not None:
+            elif verb == "resolve-profile" and self.resolve_handler is not None and not _board_subject(peer_subject):
                 response = {"ok": True, "protocol": CONTROL_PROTOCOL_VERSION, "result": self.resolve_handler(request, self._home)}
             elif verb == "session-ticket":
                 response = {"ok": True, "protocol": CONTROL_PROTOCOL_VERSION,
@@ -391,6 +394,11 @@ class GatewayControlServer:
         if set(request) - {"protocol", "verb", "id", "params"} or request.get("protocol") != 1:
             raise PermissionError("invalid bootstrap envelope")
         params = request.get("params")
+        if _board_subject(peer_subject):
+            # The kanban board account (boundary mode) may only mint the dispatch grant, for itself.
+            if (not isinstance(params, dict) or params.get("purpose") != KANBAN_DISPATCH_PURPOSE
+                    or "subject" in params or params.get("scope", "profile") != "profile"):
+                raise PermissionError("the kanban board account may only request a kanban-dispatch ticket")
         if (not isinstance(params, dict) or not {"profile_id", "instance_id", "purpose"} <= set(params)
                 or set(params) - {"profile_id", "instance_id", "purpose", "scope", "subject", "restart_wait"}
                 or params.get("restart_wait", "refuse") != "refuse"):
@@ -427,7 +435,11 @@ class GatewayControlServer:
                     or info.st_uid != os.getuid() or home_mode_unsafe(info, home)):  # windows-footgun: ok — POSIX-only helper
                 return None
             uid = socket_peer_uid(writer.get_extra_info("socket"))
-            return f"uid:{uid}" if uid == os.getuid() else None  # windows-footgun: ok — POSIX-only helper
+            if uid == os.getuid():  # windows-footgun: ok — POSIX-only helper
+                return f"uid:{uid}"
+            if uid is not None and uid in _board_peer_uids():
+                return f"{_BOARD_SUBJECT_PREFIX}{uid}"
+            return None
         except OSError:
             return None
 
@@ -601,3 +613,43 @@ def reload_gateway_plugins(home: Path, *, profile_home: Optional[Path] = None,
     session; only handlers go live."""
     params = {"home": str(profile_home or home)}
     return query_gateway_control(home, "reload-plugins", params=params, timeout=timeout)
+
+
+# --- the kanban board account (boundary mode) ------------------------------------------------------------
+
+KANBAN_DISPATCH_PURPOSE = "kanban-dispatch"
+_BOARD_SUBJECT_PREFIX = "kanban-board:"
+
+
+def _board_subject(peer_subject: Optional[str]) -> bool:
+    return isinstance(peer_subject, str) and peer_subject.startswith(_BOARD_SUBJECT_PREFIX)
+
+
+def _board_peer_uids() -> frozenset[int]:
+    """The kanban board account's uid when this gateway is configured for a board server; empty
+    otherwise (and when that config is unusable: fail closed)."""
+    try:
+        from hermes_cli import kanban_board_route
+        boundary = kanban_board_route.boundary()
+    except Exception:
+        return frozenset()
+    return frozenset() if boundary is None else frozenset({boundary.server_uid})
+
+
+def _open_to_board_group(bind_path: Path) -> None:
+    """With a board server and a configured socket group, the board account (a member) can connect:
+    group read/write on the socket. Peers are still authenticated by uid on every request."""
+    if not _board_peer_uids():
+        return
+    from hermes_cli.kanban_board_gateway import board_socket_group
+    group = board_socket_group()
+    if not group:
+        logger.warning("kanban board server configured but no gateway_socket_group: the board account "
+                       "cannot reach this gateway's control socket")
+        return
+    try:
+        import grp
+        os.chown(bind_path, -1, grp.getgrnam(group).gr_gid)
+        os.chmod(bind_path, 0o660)
+    except (KeyError, OSError) as exc:
+        logger.warning("could not open the control socket to group %s: %s", group, exc)

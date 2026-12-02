@@ -47,6 +47,8 @@ _PLUMBING_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "PYTHONPATH", "PYTH
                  "HERMES_KANBAN_HOME", "HERMES_KANBAN_BUSY_TIMEOUT_MS")
 
 _CHILDREN: dict[int, subprocess.Popen] = {}
+# The agent account(s) a card's owner gateway may run as, from the server's root-owned config.
+_OWNER_UIDS: frozenset[int] = frozenset()
 _CHILDREN_LOCK = threading.Lock()
 
 
@@ -144,6 +146,7 @@ def worker_client_env(task, board: Optional[str], db_path: Path, token_fd: int,
         "HERMES_SCRATCH_DIR": str(home / "tmp"),
         "PYTHONSAFEPATH": "1",
         OWNER_HOME_ENV: owner_home,
+        "HERMES_KANBAN_OWNER_UIDS": ",".join(str(uid) for uid in sorted(_OWNER_UIDS)),
         "HERMES_PROFILE": profile,
         "HERMES_KANBAN_TASK": task.id,
         "HERMES_KANBAN_RUN_ID": str(task.current_run_id),
@@ -236,7 +239,9 @@ class BoardDispatcher(_base_dispatcher()):  # type: ignore[misc]
     """The gateway dispatcher's per-board work (corrupt-board quarantine, readiness probe), with the
     board server's spawn function, run on a thread beside the server's socket loop."""
 
-    def __init__(self, settings: dict[str, Any]):
+    def __init__(self, settings: dict[str, Any], *, agent_uids: frozenset[int] = frozenset()):
+        global _OWNER_UIDS
+        _OWNER_UIDS = frozenset(agent_uids)
         from hermes_cli import kanban_db as kb
         from gateway.kanban_watchers_dispatcher import _resolve_dispatcher_settings
         super().__init__(kb, _resolve_dispatcher_settings(dict(settings or {}), kb))

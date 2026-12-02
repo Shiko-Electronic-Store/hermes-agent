@@ -320,6 +320,15 @@ class AuthorityConnection:
 
     async def dispatch(self, request):
         from gateway.session_server_requests import is_response_frame
+        if self._identity.get('purpose') == 'kanban-dispatch':
+            # The kanban board account's socket (boundary mode) admits a dispatcher claim and reads
+            # its receipt; nothing else, not even answers to server requests or sibling routing.
+            if is_response_frame(request):
+                return None
+            if request.get('method') not in _KANBAN_DISPATCH_METHODS:
+                return {'jsonrpc': '2.0', 'id': request.get('id'), 'error': {
+                    'code': -32601, 'message': 'permission_denied',
+                    'data': {'reason': 'permission_denied'}}}
         if is_response_frame(request):
             # A viewer answering one of the owner's server→client requests (the sudo prompt): a
             # response gets no reply (JSON-RPC), and only a viewer entitled to respond on that
@@ -1047,3 +1056,7 @@ class AuthorityConnection:
         unbind_native_transport(self.authority, self.actor)
         self.subscriptions.clear()
         self.authority.events.pop(self.actor.transport_id, None)
+
+
+# What a kanban-dispatch connection (the board account's worker client) may call.
+_KANBAN_DISPATCH_METHODS = frozenset({'kanban.run', 'prompt.receipt'})

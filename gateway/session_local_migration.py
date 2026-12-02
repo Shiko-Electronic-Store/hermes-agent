@@ -23,7 +23,9 @@ def bind_native_transport(authority, actor, identity):
     # The machine owner signed in to the Webapp is the same person native Desktop is (owner_identity).
     from gateway.owner_identity import host_owner_subject
     native = (identity.get('provider') == 'local' and identity.get('profile_id') == authority.profile_id
-              and identity.get('instance_id') == authority.instance_id)
+              and identity.get('instance_id') == authority.instance_id
+              # The kanban board account's dispatch socket is not the machine owner's native client.
+              and identity.get('purpose') != 'kanban-dispatch')
     if ((native or actor.subject == host_owner_subject())
             and actor.profile_id == authority.profile_id
             and 'session:create' in actor.capabilities):

@@ -1442,7 +1442,7 @@ def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threa
         srv.agent_slots = threading.BoundedSemaphore(config.max_connections - reserved)
         if config.dispatch is not None:
             from hermes_cli.kanban_board_dispatch import BoardDispatcher
-            dispatcher = BoardDispatcher(config.dispatch)
+            dispatcher = BoardDispatcher(config.dispatch, agent_uids=config.agent_uids)
             dispatcher.start()
         srv.dispatcher = dispatcher  # type: ignore[attr-defined]
         if server_box is not None:

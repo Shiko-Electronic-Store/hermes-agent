@@ -540,19 +540,26 @@ class GatewayRuntimeAPI:
             await ws.close(code=4403)
             return
         operator = True
+        purpose = 'interactive'
         try:
             grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose='interactive')
         except PermissionError:
             operator = False
-            try:
-                grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose='worker-adoption')
-            except PermissionError:
+            grant = None
+            for purpose in ('worker-adoption', 'kanban-dispatch'):
+                try:
+                    grant = self.runner.session_ticket_store.redeem(ticket, profile_id=None, purpose=purpose)
+                    break
+                except PermissionError:
+                    continue
+            if grant is None:
                 # Browser/OAuth tickets have a separate issuer.
                 if draining_socket:
                     await ws.close(code=1013)
                     return
                 return await self.app(scope, receive, send)
-        allow_draining = not operator
+        # A kanban dispatch socket is a machine poller: never held through a drain (it would pin it).
+        allow_draining = not operator and purpose != 'kanban-dispatch'
         # Decided here, at admission, not at the mint: a restart wait that opened after the client's
         # discovery still refuses the machine poller that asked to stay out of it (a Kanban worker),
         # which would otherwise hold the turn the wait is waiting on.
@@ -586,5 +593,6 @@ class GatewayRuntimeAPI:
                                                   'profile_id': grant['profile_id'],
                                                   'instance_id': grant['instance_id'],
                                                   'capabilities': grant['capabilities'], 'native_bootstrap': True,
-                                                  'profile_scope': grant.get('scope', 'profile')},
+                                                  'profile_scope': grant.get('scope', 'profile'),
+                                                  'purpose': purpose},
                                 subprotocol=CANONICAL_GATEWAY_PROTOCOL, operator=operator)
