@@ -296,14 +296,14 @@ class _Collector:
         return self.deliveries
 
     def _board_has_subs(self, slug: str) -> bool:
-        """Cheap read-only probe before the writable connect() (schema init, WAL
-        sidecars, checkpoints); a probe failure falls back to the writable open."""
+        """Cheap read-only probe before opening the board; a failed probe still
+        attempts the open appropriate to the configured boundary mode."""
         try:
             count = _kbn().count_notify_subs(
                 board=slug, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
         except Exception as exc:
             logger.debug("kanban notifier: read-only subscription probe failed "
-                         "for board %s (%s); falling back to writable open", slug, exc)
+                         "for board %s (%s); attempting board open", slug, exc)
             return True
         if count == 0:
             logger.debug("kanban notifier: board %s has no subscriptions owned by %s; skipping open",
@@ -313,7 +313,17 @@ class _Collector:
     def _gc_stale_subs(self, conn: Any, slug: str) -> None:
         """Best-effort stale-sub sweep: a failed sweep never blocks delivery; the next hourly gate retries."""
         try:
-            _purged = _kbn().purge_stale_done_notify_subs(conn, max_age_days=self.gc_retention_days)
+            from hermes_cli import kanban_board_route as _board_route
+            in_boundary = getattr(self, "_in_boundary", None)
+            if in_boundary is None:
+                in_boundary = _board_route.boundary() is not None
+            if in_boundary:
+                _purged = _board_route.write(
+                    None, "purge_stale_done_notify_subs", route_board=_board_route.board_for(slug),
+                    max_age_days=self.gc_retention_days,
+                )
+            else:
+                _purged = _kbn().purge_stale_done_notify_subs(conn, max_age_days=self.gc_retention_days)
             if _purged:
                 logger.info("kanban notifier: purged %d stale done/blocked-task subscription(s) on board %s (retention %dd)",
                             _purged, slug, self.gc_retention_days)
@@ -332,10 +342,21 @@ class _Collector:
         if _adapter_for_subscription(self.runner, Platform(platform), sub, owner_profile or self.notifier_profile) is None:
             _warn_anchorless_thread_sub_once(sub, platform)
             return None
-        old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
-            conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
-            thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
-        )
+        from hermes_cli import kanban_board_route as _board_route
+        in_boundary = getattr(self, "_in_boundary", None)
+        if in_boundary is None:
+            in_boundary = _board_route.boundary() is not None
+        if in_boundary:
+            old_cursor, cursor, events = _board_route.write(
+                None, "claim_unseen_events_for_sub", route_board=_board_route.board_for(slug),
+                task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "", kinds=list(TERMINAL_KINDS),
+            )
+        else:
+            old_cursor, cursor, events = _kbn().claim_unseen_events_for_sub(
+                conn, task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
+                thread_id=sub.get("thread_id") or "", kinds=TERMINAL_KINDS,
+            )
         if not events:
             return None
         task = self.kb.get_task(conn, sub["task_id"])
@@ -345,19 +366,25 @@ class _Collector:
 
     def collect_board(self, slug: str) -> None:
         """Claim events on one board, appending delivery dicts to ``deliveries``."""
+        from hermes_cli import kanban_board_route as _board_route
+        try:
+            in_boundary = _board_route.boundary() is not None
+        except Exception as exc:
+            logger.warning("kanban notifier: board boundary unavailable for %s: %s", slug, exc)
+            return
         if not self._board_has_subs(slug):
             return
         try:
-            conn = _kbc().connect(board=slug)
+            conn = _board_route.connect_readonly(slug) if in_boundary else _kbc().connect(board=slug)
         except Exception as exc:
             logger.debug("kanban notifier: cannot open board %s: %s", slug, exc)
             return
+        self._in_boundary = in_boundary
         try:
             if self.gc_due:
                 self._gc_stale_subs(conn, slug)
-            # No explicit init_db(): connect() already runs the migration once per
-            # process, and init_db() would re-run it on a second connection racing
-            # the first.
+            # Boundary readers never initialize schema; local connect() already
+            # runs the migration once per process.
             subs = _kbn().list_notify_subs(conn, notifier_profiles=self.notifier_profiles, include_unowned=self.include_unowned)
             if not subs:
                 logger.debug("kanban notifier: board %s has no subscriptions", slug)
@@ -371,6 +398,7 @@ class _Collector:
                     logger.warning("kanban notifier: subscription for %s on board %s failed: %s",
                                    sub.get("task_id"), slug, sub_exc)
         finally:
+            self._in_boundary = None
             conn.close()
 
 

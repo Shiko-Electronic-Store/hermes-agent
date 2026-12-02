@@ -507,31 +507,45 @@ def _kb_reclaim_stray_subs(_kbn, slug: str, session_key: str, stray: tuple) -> b
     """Re-key ``tui`` subscriptions bound to this session's own subagents back onto it. True when the board is
     clean afterwards (nothing to move, or moved); False on a DB error so the caller retries next poll."""
     import sqlite3
+    from hermes_cli import kanban_board_route as _board_route
+    from hermes_cli.kanban_board_client import BoardCallError, BoardUnavailable
     from hermes_cli import kanban_db_connect as _kbc
     try:
+        in_boundary = _board_route.boundary() is not None
         if not any(_kbn.count_notify_subs(board=slug, platform="tui", chat_id=k) for k in stray):
             return True
-        with contextlib.closing(_kbc.connect(board=slug)) as conn:
-            _kbn.retarget_notify_subs(conn, platform="tui", from_chat_ids=stray, to_chat_id=session_key)
+        if in_boundary:
+            _board_route.write(
+                None, "retarget_notify_subs", route_board=_board_route.board_for(slug),
+                platform="tui", from_chat_ids=list(stray), to_chat_id=session_key,
+            )
+        else:
+            with contextlib.closing(_kbc.connect(board=slug)) as conn:
+                _kbn.retarget_notify_subs(conn, platform="tui", from_chat_ids=stray, to_chat_id=session_key)
         return True
-    except sqlite3.Error as exc:  # busy/locked board: the caller retries next poll
+    except (sqlite3.Error, BoardUnavailable, BoardCallError, _board_route.BoundaryConfigError) as exc:
         _notif_log_failure(f"kanban stray-subscription reclaim failed on {slug}", exc)
         return False
 
 
 def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclaimed: list | None = None) -> list:
-    """Claim + format this session's unseen events on one board. One poller per live session: the board is not opened
-    writable unless it has a subscription owned by this exact session (a failed read-only probe — locked/corrupt DB —
-    falls through so delivery is preserved). A board whose stray-subscription reclaim failed lands in ``unreclaimed``."""
+    """Claim + format this session's unseen events on one board. Boundary readers are read-only; local mode opens
+    writable only for a matching subscription or a failed read-only probe. A board whose stray-subscription reclaim
+    failed lands in ``unreclaimed``."""
     from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli import kanban_db_notify as _kbn
+    from hermes_cli import kanban_board_route as _board_route
+    try:
+        in_boundary = _board_route.boundary() is not None
+    except Exception:
+        return []
     if stray and not _kb_reclaim_stray_subs(_kbn, slug, session_key, stray) and unreclaimed is not None:
         unreclaimed.append(slug)
     with contextlib.suppress(Exception):
         if _kbn.count_notify_subs(board=slug, platform="tui", chat_id=session_key) == 0:
             return []
     try:
-        conn = _kbc.connect(board=slug)
+        conn = _board_route.connect_readonly(slug) if in_boundary else _kbc.connect(board=slug)
     except Exception:
         return []
     texts: list = []
@@ -545,7 +559,13 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
                 continue
             sub_ident = dict(task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
                              thread_id=sub.get("thread_id") or "")
-            _old, _new, events = _kbn.claim_unseen_events_for_sub(conn, kinds=_KANBAN_NOTIFY_KINDS, **sub_ident)
+            if in_boundary:
+                _old, _new, events = _board_route.write(
+                    None, "claim_unseen_events_for_sub", route_board=_board_route.board_for(slug),
+                    kinds=list(_KANBAN_NOTIFY_KINDS), **sub_ident,
+                )
+            else:
+                _old, _new, events = _kbn.claim_unseen_events_for_sub(conn, kinds=_KANBAN_NOTIFY_KINDS, **sub_ident)
             if not events:
                 continue
             task = _kb.get_task(conn, sub["task_id"])
@@ -559,7 +579,12 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
             # later reopen notify the same session. The claimed cursor prevents replay.
             if task and getattr(task, "status", "") == "archived":
                 with contextlib.suppress(Exception):
-                    _kbn.remove_notify_sub(conn, **sub_ident)
+                    if in_boundary:
+                        _board_route.write(
+                            None, "remove_notify_sub", route_board=_board_route.board_for(slug), **sub_ident,
+                        )
+                    else:
+                        _kbn.remove_notify_sub(conn, **sub_ident)
     return texts
 
 

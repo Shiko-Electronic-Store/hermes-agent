@@ -130,6 +130,14 @@ class GatewayKanbanWatchersMixin:
         # tick), or advance/rewind land on a per-slug DB the notifier never
         # reads and cursors silently reset.
         with _kb.pin_first_board_resolution():
+            from hermes_cli import kanban_board_route as _board_route
+            if _board_route.boundary() is not None:
+                _board_route.write(
+                    None, op, route_board=_board_route.board_for(board),
+                    task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
+                    thread_id=sub.get("thread_id") or "", **extra,
+                )
+                return
             conn = _kbc.connect(board=board)
             try:
                 getattr(_kbn, op)(

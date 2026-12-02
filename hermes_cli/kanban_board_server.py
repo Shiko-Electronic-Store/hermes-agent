@@ -232,6 +232,12 @@ _VERBS = (
     Verb("store_attachment_bytes", _kb("store_attachment_bytes"), ALLOW),
     Verb("add_notify_sub", _kbn("add_notify_sub"), ALLOW),
     Verb("remove_notify_sub", _kbn("remove_notify_sub"), ALLOW),
+    Verb("claim_unseen_events_for_sub", _kbn("claim_unseen_events_for_sub"), ALLOW),
+    Verb("advance_notify_cursor", _kbn("advance_notify_cursor"), ALLOW),
+    Verb("rewind_notify_cursor", _kbn("rewind_notify_cursor"), ALLOW),
+    Verb("record_notify_ping", _kbn("record_notify_ping"), ALLOW),
+    Verb("purge_stale_done_notify_subs", _kbn("purge_stale_done_notify_subs"), ALLOW, task_params=()),
+    Verb("retarget_notify_subs", _kbn("retarget_notify_subs"), ALLOW, task_params=()),
     # People only.
     Verb("delete_attachment", _kb("delete_attachment"), OPERATOR_ONLY, task_params=()),
     Verb("set_model_override", _kb("set_model_override"), OPERATOR_ONLY),
