@@ -22,6 +22,8 @@ from typing import Optional
 # ``OWNER_WAIT_S`` is the longest the owner may stay silent between answers before the worker
 # gives up (the first ``kanban.run`` answer has its own wait, ``admission_answer_budget``).
 OWNER_WAIT_S = 180.0
+# Resolved once in main() (before the env is stripped): whether this client may start its owner.
+_START_GATEWAY = True
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
 
@@ -66,7 +68,8 @@ async def run(params, board_db):
             # waits for the NEXT owner, and a worker polling its receipt inside the wait keeps the
             # turn it waits on alive, holding `hermes update` until restart_after_turn_timeout.
             with outside_restart_wait():
-                async with connect_gateway() as client:
+                # Exactly the old call unless this client must not start its owner (boundary mode).
+                async with connect_gateway(**({} if _START_GATEWAY else {'start': False})) as client:
                     # kanban.run subscribes this socket to the card's session, but only receipts
                     # matter here: discard the turn's events, or they fill the client's bounded
                     # queue and its reader stops, with the next receipt behind it.
@@ -153,11 +156,51 @@ def main():
     return rc
 
 
+def _read_run_token():
+    """The run token the kanban board server's dispatcher passed on an inherited pipe (the fd number is
+    in ``HERMES_KANBAN_RUN_TOKEN_FD``, which is stripped with the other ``HERMES_KANBAN_*``); None
+    without one. The fd is read to its end and closed."""
+    raw = os.environ.get('HERMES_KANBAN_RUN_TOKEN_FD', '').strip()
+    if not raw:
+        return None
+    fd = int(raw)
+    try:
+        chunks = []
+        while True:
+            chunk = os.read(fd, 4096)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    finally:
+        os.close(fd)
+    token = b''.join(chunks).decode('ascii').strip()
+    return token or None
+
+
+def _may_start_gateway():
+    """False with a kanban board server (or a half-configured one): this client then runs as the board
+    account, and a gateway it started would run agent code as that account. A run token handed down by
+    the board server's dispatcher settles it on its own: the assignee's config.yaml (which the agent
+    account controls) is never what allows a start then."""
+    if os.environ.get('HERMES_KANBAN_RUN_TOKEN_FD', '').strip():
+        return False
+    try:
+        from hermes_cli import kanban_board_route
+        return kanban_board_route.boundary() is None
+    except Exception:
+        return False
+
+
 def _submit():
     try:
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
+        global _START_GATEWAY
+        _START_GATEWAY = _may_start_gateway()  # before the env is stripped below
+        token = _read_run_token()
+        if token:
+            params['run_token'] = token  # proves this run to the board server; never in env or argv
         # Owner startup must never inherit this worker's task/tool/goal identity.
         for key in list(os.environ):
             # The busy timeout is a host tuning knob, not task identity: the answer budget reads it.

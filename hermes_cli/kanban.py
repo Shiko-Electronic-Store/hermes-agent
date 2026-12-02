@@ -113,6 +113,12 @@ def _check_dispatcher_presence(hermes_home: Optional[Path] = None) -> tuple[bool
     keep the existing process-level behavior.
     """
     try:
+        if _route.boundary() is not None:
+            # The kanban board server dispatches; the gateway's own dispatcher stays off beside it.
+            return (True, "the kanban board server dispatches")
+    except Exception:
+        return (True, "")
+    try:
         from gateway.status import resolve_gateway_liveness  # type: ignore
 
         # Same ladder as the dashboard status endpoints so PID-file-less / cross-container gateways

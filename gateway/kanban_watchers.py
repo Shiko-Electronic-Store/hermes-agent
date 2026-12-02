@@ -222,6 +222,17 @@ class GatewayKanbanWatchersMixin:
         if env_override in {"0", "false", "no", "off"}:
             logger.info("kanban dispatcher: disabled via HERMES_KANBAN_DISPATCH_IN_GATEWAY env")
             return None
+        # With a kanban board server the board server dispatches (a claim is approval power), and this
+        # gateway runs as the agent account; returned before the machine-wide dispatcher lock is taken.
+        try:
+            from hermes_cli import kanban_board_route as _board_route
+            boundary = _board_route.boundary()
+        except Exception as exc:
+            logger.warning("kanban dispatcher: board server config unusable (%s); disabled", exc)
+            return None
+        if boundary is not None:
+            logger.info("kanban dispatcher: the kanban board server dispatches; not running in this gateway")
+            return None
         try:
             cfg = _load_config()
         except Exception as exc:

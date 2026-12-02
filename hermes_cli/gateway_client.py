@@ -327,19 +327,21 @@ def outside_restart_wait():
 
 
 @asynccontextmanager
-async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 1024):
+async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 1024, start=True):
     """Attach to this home's owner. ``endpoint``: an already-discovered ready owner to dial as-is
     (maintenance that must never start a gateway); default ensures one, starting it if needed.
     ``subject``: mint the ticket for this principal (the caller's authenticated dashboard user)
     rather than the socket identity; only a peer the owner already trusts may name one.
     ``max_size``: the largest frame accepted; a ``session.resume`` answer carries the whole history.
+    ``start=False``: attach only to an owner that is already running (discovery, never a launch): a
+    process that must not start a gateway as itself (the kanban board account's worker client).
     Inside ``outside_restart_wait()`` an owner in a restart's after-turn wait is refused as
     ``draining`` (``restart_wait``) instead of attached, and the ticket carries that policy so the
     owner also refuses the socket when the wait opens between discovery and the dial."""
     from websockets.asyncio.client import connect
     from hermes_constants import get_hermes_home
-    from hermes_cli.gateway_runtime import (attachable, ensure_gateway_runtime, gateway_profile_home,
-                                           run_elsewhere_verdict)
+    from hermes_cli.gateway_runtime import (attachable, discover_gateway_endpoint, ensure_gateway_runtime,
+                                           gateway_profile_home, run_elsewhere_verdict)
     from hermes_cli.gateway_runtime_discovery import DiscoveryError
     from urllib.parse import urlsplit
 
@@ -360,7 +362,12 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 10
         home = gateway_profile_home(get_hermes_home())
         # A client's own start: the daemon it may launch ends itself once idle (no client, adapter,
         # cron/kanban work or admission), and the next client starts a fresh one.
-        result = refused or await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True)
+        if refused:
+            result = refused
+        elif start:
+            result = await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True)
+        else:
+            result = await asyncio.to_thread(discover_gateway_endpoint, home)
         if not attachable(result) or (_REFUSE_RESTART_WAIT.get() and result.state != "ready"):
             detail = getattr(result, "detail", None)
             if result.reason_code == "runtime_exited" and detail:

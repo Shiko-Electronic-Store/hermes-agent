@@ -255,6 +255,8 @@ class BoardServerConfig:
     max_attachment_bytes: int = DEFAULT_MAX_ATTACHMENT_BYTES
     max_connections: int = DEFAULT_MAX_CONNECTIONS
     io_timeout_s: float = DEFAULT_IO_TIMEOUT_S
+    # ``dispatch:`` settings (the ``kanban.*`` dispatcher keys); None: this server does not dispatch.
+    dispatch: Optional[dict] = None
 
     def __post_init__(self):
         if not isinstance(self.allow_root, bool):
@@ -277,6 +279,8 @@ class BoardServerConfig:
             raise ConfigError(f"io_timeout_s must be finite, positive and at most one year, not {self.io_timeout_s!r}")
         if self.socket_group is not None and not isinstance(self.socket_group, str):
             raise ConfigError("socket_group must be a group name")
+        if self.dispatch is not None and not isinstance(self.dispatch, dict):
+            raise ConfigError("dispatch must be a mapping of dispatcher settings")
 
     def principal_for(self, uid: Optional[int]) -> Optional[str]:
         if uid is None:
@@ -381,7 +385,7 @@ def load_config(path: Path) -> BoardServerConfig:
     if not isinstance(data, dict):
         raise ConfigError(f"{path}: expected a mapping")
     known = {"operator_uids", "agent_uids", "allow_root", "socket_path", "socket_group",
-             "max_attachment_bytes", "max_connections", "io_timeout_s"}
+             "max_attachment_bytes", "max_connections", "io_timeout_s", "dispatch"}
     unknown = set(data) - known
     if unknown:
         raise ConfigError(f"{path}: unknown keys {sorted(unknown)}")
@@ -394,7 +398,21 @@ def load_config(path: Path) -> BoardServerConfig:
         max_attachment_bytes=data.get("max_attachment_bytes", DEFAULT_MAX_ATTACHMENT_BYTES),
         max_connections=data.get("max_connections", DEFAULT_MAX_CONNECTIONS),
         io_timeout_s=data.get("io_timeout_s", DEFAULT_IO_TIMEOUT_S),
+        dispatch=_dispatch_settings(data.get("dispatch")),
     )
+
+
+def _dispatch_settings(raw: Any) -> Optional[dict]:
+    """``dispatch:`` absent or ``enabled: false`` -> None (no dispatcher); otherwise the settings."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigError("dispatch must be a mapping of dispatcher settings")
+    settings = dict(raw)
+    enabled = settings.pop("enabled", True)
+    if not isinstance(enabled, bool):
+        raise ConfigError(f"dispatch.enabled must be true or false, not {enabled!r}")
+    return settings if enabled else None
 
 
 # --- run tokens and actors ---------------------------------------------------------------------------
@@ -1100,6 +1118,55 @@ if hasattr(socketserver, "UnixStreamServer"):
             self.board_server.close()
 
 
+def _agent_gids(agent_uids: frozenset[int]) -> set[int]:
+    """Groups an agent account is in (primary and supplementary), as far as the host can tell."""
+    gids: set[int] = set()
+    try:
+        import grp
+        import pwd
+    except ImportError:
+        return gids
+    names = set()
+    for uid in agent_uids:
+        try:
+            entry = pwd.getpwuid(uid)
+        except KeyError:
+            continue
+        gids.add(entry.pw_gid)
+        names.add(entry.pw_name)
+    for group in grp.getgrall():
+        if names & set(group.gr_mem):
+            gids.add(group.gr_gid)
+    return gids
+
+
+def check_not_agent_writable(path: Path, config: BoardServerConfig) -> None:
+    """Refuse a board location an agent account could replace: ``path`` or any parent owned by an agent
+    uid, writable by an agent group, or world-writable without the sticky bit."""
+    agent_gids = _agent_gids(config.agent_uids)
+    current = Path(path).resolve()
+    for node in (current, *current.parents):
+        try:
+            st = node.stat()
+        except FileNotFoundError:
+            continue
+        sticky = bool(st.st_mode & stat.S_ISVTX)
+        if st.st_uid in config.agent_uids:
+            raise ConfigError(f"{node} is owned by an agent account; the board must not live under it")
+        if st.st_mode & stat.S_IWGRP and st.st_gid in agent_gids and not sticky:
+            raise ConfigError(f"{node} is writable by an agent account's group")
+        if st.st_mode & stat.S_IWOTH and not sticky:
+            raise ConfigError(f"{node} is world-writable")
+
+
+def check_board_locations(config: BoardServerConfig) -> None:
+    """The kanban root and this server's own home (its config and hooks) must be beyond any agent."""
+    from hermes_cli import kanban_db as kb
+    from hermes_constants import get_hermes_home
+    check_not_agent_writable(kb.kanban_home(), config)
+    check_not_agent_writable(Path(get_hermes_home()), config)
+
+
 def _check_environment() -> None:
     if os.name != "posix" or not hasattr(socketserver, "UnixStreamServer"):
         raise ConfigError("the kanban board server needs Unix sockets with peer credentials (POSIX only)")
@@ -1196,6 +1263,7 @@ def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threa
     socket_path = Path(os.path.abspath(socket_path))
     dir_fd = lock_fd = None
     srv = None
+    dispatcher = None
     identity = None
     try:
         try:
@@ -1232,11 +1300,21 @@ def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threa
         srv.slots = threading.BoundedSemaphore(config.max_connections)
         reserved = max(1, min(4, config.max_connections // 4)) if config.max_connections >= 2 else 0
         srv.agent_slots = threading.BoundedSemaphore(config.max_connections - reserved)
+        if config.dispatch is not None:
+            from hermes_cli.kanban_board_dispatch import BoardDispatcher
+            dispatcher = BoardDispatcher(config.dispatch)
+            if not dispatcher.start():
+                dispatcher = None
+        srv.dispatcher = dispatcher  # type: ignore[attr-defined]
         if server_box is not None:
             server_box.append(srv)
         if ready is not None:
             ready.set()
-        srv.serve_forever()
+        try:
+            srv.serve_forever()
+        finally:
+            if dispatcher is not None:
+                dispatcher.shutdown()
     finally:
         try:
             if srv is not None:
@@ -1266,6 +1344,7 @@ def main(argv: Optional[list[str]] = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     try:
         config = load_config(ns.config)
+        check_board_locations(config)
         socket_path = ns.socket or (Path(config.socket_path) if config.socket_path else None)
         if socket_path is None:
             raise ConfigError("no socket path: pass --socket or set socket_path")
