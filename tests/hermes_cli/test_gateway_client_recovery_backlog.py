@@ -50,6 +50,8 @@ class ResumeWire:
 @pytest.mark.parametrize('consumer', ['chat', 'acp'])
 @pytest.mark.parametrize('burst', [4096, 4097, 6000])
 async def test_resume_answer_behind_a_burst_stays_reachable(monkeypatch, consumer, burst):
+    if consumer == 'acp':
+        pytest.importorskip('acp')  # the ACP extra; the CI runner has the core test environment only
     from hermes_cli import gateway_client
     monkeypatch.setattr(gateway_client, 'EVENT_STALL_TIMEOUT', 30)
     wire = ResumeWire(burst)
@@ -113,7 +115,7 @@ class PostAckWire:
 @pytest.mark.asyncio
 async def test_a_full_queue_never_drops_a_post_ack_recovery():
     """Session t fills the queue while session s's ack lands after a gap re-attach covering it."""
-    import acp
+    acp = pytest.importorskip('acp')  # the ACP extra; the CI runner has the core test environment only
     from acp_adapter.gateway_server import GatewayACPAgent
     from hermes_cli.gateway_client import GatewayClient
     from tests.waiting import async_wait_until

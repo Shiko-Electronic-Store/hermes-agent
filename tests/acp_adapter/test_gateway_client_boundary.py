@@ -1,6 +1,8 @@
 """The normal ACP constructor is a transport client, not an embedded owner."""
 import pytest
 
+pytest.importorskip("acp")  # the ACP extra; the CI runner has the core test environment only
+
 from acp_adapter.server import HermesACPAgent
 
 

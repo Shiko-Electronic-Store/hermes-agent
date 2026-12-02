@@ -245,9 +245,10 @@ def test_the_board_must_not_live_where_an_agent_can_write(tmp_path):
     me = os.getuid()
     board_dir = tmp_path / "kanban-root"
     board_dir.mkdir()
-    as_agent = bs.BoardServerConfig(operator_uids=frozenset({41001}), agent_uids=frozenset({me}))
-    with pytest.raises(bs.ConfigError, match="agent account"):
-        bs.check_not_agent_writable(board_dir, as_agent)
+    if me != 0:  # root cannot be an agent uid (the CI runner runs as root)
+        as_agent = bs.BoardServerConfig(operator_uids=frozenset({41001}), agent_uids=frozenset({me}))
+        with pytest.raises(bs.ConfigError, match="agent account"):
+            bs.check_not_agent_writable(board_dir, as_agent)
     others = bs.BoardServerConfig(operator_uids=frozenset({me}), agent_uids=frozenset({42001}))
     bs.check_not_agent_writable(board_dir, others)
     board_dir.chmod(0o777)
