@@ -224,6 +224,8 @@ class GatewayKanbanWatchersMixin:
             return None
         # With a kanban board server the board server dispatches (a claim is approval power), and this
         # gateway runs as the agent account; returned before the machine-wide dispatcher lock is taken.
+        # boundary() is authoritative even without UnixStreamServer: unreadable config raises,
+        # while a usable non-boundary config permits ordinary local dispatch on Windows too.
         try:
             from hermes_cli import kanban_board_route as _board_route
             boundary = _board_route.boundary()

@@ -39,6 +39,7 @@ import base64
 import binascii
 import contextlib
 import dataclasses
+import errno
 import hashlib
 import hmac
 import inspect
@@ -55,6 +56,7 @@ import struct
 import sys
 import threading
 import time
+from collections import deque
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -281,6 +283,11 @@ class BoardServerConfig:
             raise ConfigError("socket_group must be a group name")
         if self.dispatch is not None and not isinstance(self.dispatch, dict):
             raise ConfigError("dispatch must be a mapping of dispatcher settings")
+        if self.dispatch is not None:
+            from hermes_cli.kanban_board_dispatch import validate_dispatch_settings
+            problems = validate_dispatch_settings(self.dispatch)
+            if problems:
+                raise ConfigError("; ".join(problems))
 
     def principal_for(self, uid: Optional[int]) -> Optional[str]:
         if uid is None:
@@ -1144,7 +1151,53 @@ def _agent_gids(agent_uids: frozenset[int]) -> set[int]:
     return gids
 
 
-def check_not_agent_writable(path: Path, config: BoardServerConfig) -> None:
+def _posix_acl_access(path_or_fd: str | Path | int) -> Optional[bytes]:
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        if isinstance(path_or_fd, int):
+            return os.getxattr(path_or_fd, "system.posix_acl_access")
+        return os.getxattr(path_or_fd, "system.posix_acl_access", follow_symlinks=False)
+    except OSError as exc:
+        absent = {getattr(errno, name, None) for name in ("ENODATA", "EOPNOTSUPP", "ENOSYS", "ENOTSUP")}
+        if exc.errno is not None and exc.errno in absent:
+            return None
+        raise ConfigError(f"cannot inspect POSIX ACL for {path_or_fd}: {exc}") from exc
+
+
+def _posix_acl_agent_writable(path_or_fd: str | Path | int, st: os.stat_result,
+                              agent_uids: frozenset[int], agent_gids: set[int], *,
+                              acl: Optional[bytes] = None) -> bool:
+    """Evaluate Linux access ACLs with their mask; absent ACLs grant no additional access.
+
+    The caller may supply an already-read ACL to keep the ACL/mode fallback decision atomic
+    with respect to that read (group mode bits represent the mask when an ACL is present).
+    """
+    if acl is None:
+        acl = _posix_acl_access(path_or_fd)
+    if acl is None:
+        return False
+    if len(acl) < 4 or (len(acl) - 4) % 8 or struct.unpack_from("<I", acl)[0] != 2:
+        raise ConfigError(f"unrecognized POSIX ACL format for {path_or_fd}")
+    entries = list(struct.iter_unpack("<HHI", acl[4:]))
+    tags = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20}
+    if not entries or any(tag not in tags or perm & ~0x07 for tag, perm, _ in entries):
+        raise ConfigError(f"unrecognized POSIX ACL format for {path_or_fd}")
+    masks = [perm for tag, perm, _ in entries if tag == 0x10]
+    if len(masks) > 1:
+        raise ConfigError(f"unrecognized POSIX ACL format for {path_or_fd}")
+    mask = masks[0] if masks else 0x07
+    for tag, perm, identity in entries:
+        if tag == 0x20 and perm & 0x02:
+            return True
+        if (tag == 0x02 and identity in agent_uids
+                or tag == 0x08 and identity in agent_gids
+                or tag == 0x04 and st.st_gid in agent_gids) and perm & mask & 0x02:
+            return True
+    return False
+
+
+def check_not_agent_writable(path: Path | str, config: BoardServerConfig) -> None:
     """Refuse a board location an agent account could replace or redirect.
 
     The path is walked as given (the server keeps using it unresolved), component by component with
@@ -1154,36 +1207,67 @@ def check_not_agent_writable(path: Path, config: BoardServerConfig) -> None:
     when it does not exist yet, the directory that will hold it) must not be writable by an agent at all."""
     agent_gids = _agent_gids(config.agent_uids)
 
-    def agent_writable(st) -> bool:
+    def agent_writable(node: Path, st: os.stat_result) -> bool:
+        acl = _posix_acl_access(node)
+        if acl is not None:
+            return _posix_acl_agent_writable(node, st, config.agent_uids, agent_gids, acl=acl)
         return bool(st.st_mode & stat.S_IWOTH) or bool(st.st_mode & stat.S_IWGRP and st.st_gid in agent_gids)
 
-    target = Path(os.path.abspath(path))
-    parts = target.parts
-    nodes = [Path(*parts[:i]) for i in range(1, len(parts) + 1)]
-    seen = []
-    for node in nodes:
-        try:
-            st = os.lstat(node)
-        except FileNotFoundError:
-            break
-        seen.append((node, st))
-    if len(seen) < len(nodes):  # the location (or a parent) does not exist yet: its creator is what matters
-        holder, holder_st = seen[-1]
-        if holder_st.st_uid in config.agent_uids or agent_writable(holder_st):
-            raise ConfigError(f"{holder} would hold {target} and an agent account can write it")
-    for index, (node, st) in enumerate(seen):
-        is_leaf = index == len(seen) - 1
+    def validate(node: Path, st: os.stat_result, *, leaf: bool) -> None:
         if st.st_uid in config.agent_uids:
             raise ConfigError(f"{node} is owned by an agent account; the board must not live under it")
-        if stat.S_ISLNK(st.st_mode) and index > 0 and agent_writable(seen[index - 1][1]):
-            raise ConfigError(f"{node} is a symlink in a directory an agent account can write")
-        if agent_writable(st):
-            sticky = bool(st.st_mode & stat.S_ISVTX)
-            if is_leaf or not sticky:
-                raise ConfigError(f"{node} is writable by an agent account (or by everyone)")
-    real = target.resolve()
-    if real != target:  # a symlink on the way: its target must pass the same checks
-        check_not_agent_writable(real, config)
+        if agent_writable(node, st) and (leaf or not stat.S_ISDIR(st.st_mode) or not st.st_mode & stat.S_ISVTX):
+            raise ConfigError(f"{node} is writable by an agent account (or by everyone)")
+
+    # Never abspath/resolve before inspection: a link followed by '..' must visit the link's target.
+    raw = os.fspath(path)
+    if not os.path.isabs(raw):
+        raw = os.getcwd() + os.sep + raw
+    pending = deque(part for part in raw.split(os.sep) if part)
+    current = Path(os.sep)
+    expansions = 0
+    try:
+        st = os.lstat(current)
+        validate(current, st, leaf=not pending)
+        while pending:
+            part = pending.popleft()
+            if not stat.S_ISDIR(st.st_mode):
+                raise ConfigError(f"{current} is not a directory")
+            if part in (".", ".."):
+                if part == "..":
+                    current = current.parent
+                st = os.lstat(current)
+                validate(current, st, leaf=not pending)
+                continue
+            candidate = current / part
+            try:
+                candidate_st = os.lstat(candidate)
+            except FileNotFoundError:
+                if st.st_uid in config.agent_uids or agent_writable(current, st):
+                    raise ConfigError(f"{current} would hold {path} and an agent account can write it")
+                if ".." in pending:
+                    raise ConfigError(f"cannot validate '..' beyond missing board location {candidate}")
+                return
+            if candidate_st.st_uid in config.agent_uids:
+                raise ConfigError(f"{candidate} is owned by an agent account; the board must not live under it")
+            if stat.S_ISLNK(candidate_st.st_mode):
+                if agent_writable(current, st):
+                    raise ConfigError(f"{candidate} is a symlink in a directory an agent account can write")
+                expansions += 1
+                if expansions > 40:
+                    raise ConfigError(f"too many symlink expansions for {path}")
+                target = os.readlink(candidate)
+                pending.extendleft(reversed([p for p in target.split(os.sep) if p]))
+                if os.path.isabs(target):
+                    current = Path(os.sep)
+                    st = os.lstat(current)
+                    validate(current, st, leaf=not pending)
+            else:
+                current, st = candidate, candidate_st
+                validate(current, st, leaf=not pending)
+        validate(current, st, leaf=True)
+    except OSError as exc:
+        raise ConfigError(f"cannot inspect board location {path}: {exc}") from exc
 
 
 def check_board_locations(config: BoardServerConfig) -> None:
@@ -1192,6 +1276,24 @@ def check_board_locations(config: BoardServerConfig) -> None:
     from hermes_constants import get_hermes_home
     check_not_agent_writable(kb.kanban_home(), config)
     check_not_agent_writable(Path(get_hermes_home()), config)
+    kanban_dir = kb.kanban_home() / "kanban"
+    home = kanban_dir / ".worker-client-home"
+    lock = kanban_dir / ".dispatcher.lock"
+    for node in (kanban_dir, home, home / "tmp", lock):
+        try:
+            st = os.lstat(node)
+        except FileNotFoundError:
+            continue
+        except OSError as exc:
+            raise ConfigError(f"cannot inspect dispatcher control path {node}: {exc}") from exc
+        if stat.S_ISLNK(st.st_mode):
+            raise ConfigError(f"{node}: dispatcher control paths must not be symlinks")
+        if node == lock:
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise ConfigError(f"{node}: dispatcher lock must be a single-link regular file")
+        elif not stat.S_ISDIR(st.st_mode):
+            raise ConfigError(f"{node}: dispatcher control path must be a directory")
+        check_not_agent_writable(node, config)
 
 
 def _check_environment() -> None:
@@ -1279,6 +1381,7 @@ def serve(config: BoardServerConfig, socket_path: Path, *, ready: Optional[threa
     _check_environment()
     if config.principal_for(_own_uid()) == AGENT:
         raise ConfigError("the board server must not run as an agent uid")
+    check_board_locations(config)
     import fcntl
     gid = -1
     if config.socket_group:

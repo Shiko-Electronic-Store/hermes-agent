@@ -327,7 +327,7 @@ def outside_restart_wait():
 
 
 @asynccontextmanager
-async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 1024, start=True):
+async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 1024, start=True, home=None):
     """Attach to this home's owner. ``endpoint``: an already-discovered ready owner to dial as-is
     (maintenance that must never start a gateway); default ensures one, starting it if needed.
     ``subject``: mint the ticket for this principal (the caller's authenticated dashboard user)
@@ -335,6 +335,7 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 10
     ``max_size``: the largest frame accepted; a ``session.resume`` answer carries the whole history.
     ``start=False``: attach only to an owner that is already running (discovery, never a launch): a
     process that must not start a gateway as itself (the kanban board account's worker client).
+    ``home``: explicitly select the local owner's profile home, independently of this client's home.
     Inside ``outside_restart_wait()`` an owner in a restart's after-turn wait is refused as
     ``draining`` (``restart_wait``) instead of attached, and the ticket carries that policy so the
     owner also refuses the socket when the wait opens between discovery and the dial."""
@@ -358,16 +359,17 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 10
         url = remote
     else:
         # A per-task overlay home is served by the profile its symlinked lock names (#138949).
-        refused = run_elsewhere_verdict(get_hermes_home())  # as given: resolving may lead out of the root
-        home = gateway_profile_home(get_hermes_home())
+        target_home = home if home is not None else get_hermes_home()
+        refused = run_elsewhere_verdict(target_home)  # as given: resolving may lead out of the root
+        target_home = gateway_profile_home(target_home)
         # A client's own start: the daemon it may launch ends itself once idle (no client, adapter,
         # cron/kanban work or admission), and the next client starts a fresh one.
         if refused:
             result = refused
         elif start:
-            result = await asyncio.to_thread(ensure_gateway_runtime, home, idle_exit=True)
+            result = await asyncio.to_thread(ensure_gateway_runtime, target_home, idle_exit=True)
         else:
-            result = await asyncio.to_thread(discover_gateway_endpoint, home)
+            result = await asyncio.to_thread(discover_gateway_endpoint, target_home)
         if not attachable(result) or (_REFUSE_RESTART_WAIT.get() and result.state != "ready"):
             detail = getattr(result, "detail", None)
             if result.reason_code == "runtime_exited" and detail:
@@ -379,7 +381,7 @@ async def connect_gateway(endpoint=None, subject=None, *, max_size=8 * 1024 * 10
         endpoint = result.endpoint
         try:
             policy: dict = {"refuse_restart_wait": True} if _REFUSE_RESTART_WAIT.get() else {}
-            ticket = await asyncio.to_thread(_session_ticket, home, endpoint, **policy)
+            ticket = await asyncio.to_thread(_session_ticket, target_home, endpoint, **policy)
         except DiscoveryError as exc:
             # The control socket refused the ticket: the verdict discovery gives the same refusal.
             detail = exc.bounded_detail(500)

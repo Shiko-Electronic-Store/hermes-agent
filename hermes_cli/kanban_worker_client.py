@@ -13,7 +13,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from typing import Optional
+from typing import Any, Optional
 
 # A worker that loses its owner (a dropped socket, a restart, `hermes update` draining it or a new
 # owner still starting) waits for it instead of exiting: the condition is the host's, not the card's,
@@ -24,6 +24,7 @@ from typing import Optional
 OWNER_WAIT_S = 180.0
 # Resolved once in main() (before the env is stripped): whether this client may start its owner.
 _START_GATEWAY = True
+_OWNER_HOME: Optional[str] = None
 # Past the board lock wait: the owner's session setup and receipt before and after the write.
 ADMISSION_ANSWER_MARGIN_S = 60.0
 
@@ -69,7 +70,10 @@ async def run(params, board_db):
             # turn it waits on alive, holding `hermes update` until restart_after_turn_timeout.
             with outside_restart_wait():
                 # Exactly the old call unless this client must not start its owner (boundary mode).
-                async with connect_gateway(**({} if _START_GATEWAY else {'start': False})) as client:
+                options: dict[str, Any] = {} if _START_GATEWAY else {'start': False}
+                if _OWNER_HOME is not None:
+                    options['home'] = _OWNER_HOME
+                async with connect_gateway(**options) as client:
                     # kanban.run subscribes this socket to the card's session, but only receipts
                     # matter here: discard the turn's events, or they fill the client's bounded
                     # queue and its reader stops, with the next receipt behind it.
@@ -205,7 +209,8 @@ def _submit():
         params = {'board': os.environ['HERMES_KANBAN_BOARD'], 'task_id': os.environ['HERMES_KANBAN_TASK'],
             'run_id': int(os.environ['HERMES_KANBAN_RUN_ID']), 'claim_lock': os.environ['HERMES_KANBAN_CLAIM_LOCK']}
         board_db = os.environ['HERMES_KANBAN_DB']
-        global _START_GATEWAY
+        global _START_GATEWAY, _OWNER_HOME
+        _OWNER_HOME = os.environ.get('HERMES_KANBAN_OWNER_HOME') or None
         _START_GATEWAY = _may_start_gateway()  # before the env is stripped below
         token = _read_run_token()
         if token:
