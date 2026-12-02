@@ -600,32 +600,149 @@ def test_collector_socket_claim_failure_does_not_block_other_subscriptions(
     assert "temporary outage" in caplog.text
 
 
-@posix_only
-def test_tui_socket_claim_failure_is_handled_by_existing_poller(
-    socket_board, monkeypatch
+@pytest.mark.parametrize("error_kind", ["unavailable", "call_error", "sqlite", "config"])
+def test_tui_claim_failure_preserves_prior_text_and_processes_later_subscriptions(
+    backend, monkeypatch, error_kind
 ):
-    from hermes_cli.kanban_board_client import BoardUnavailable
+    from hermes_cli.kanban_board_client import BoardCallError, BoardUnavailable
+    from tui_gateway import server as tui
+
+    db = backend
+    seeded = [
+        _seed(db, "ops", platform="tui", chat_id="parent") for _ in range(3)
+    ]
+    first, bad, last = [sub for sub, _ in seeded]
+    order = {sub["task_id"]: index for index, (sub, _) in enumerate(seeded)}
+    real_list = db.kbn.list_notify_subs
+
+    def ordered_subs(conn, *args, **kwargs):
+        # SQL does not promise an order: force A-success, B-failure, C-success.
+        return sorted(
+            real_list(conn, *args, **kwargs),
+            key=lambda sub: order[sub["task_id"]],
+        )
+
+    monkeypatch.setattr(db.kbn, "list_notify_subs", ordered_subs)
+    error = {
+        "unavailable": BoardUnavailable("temporary outage"),
+        "call_error": BoardCallError("Busy", "locked"),
+        "sqlite": sqlite3.OperationalError("locked"),
+        "config": route.BoundaryConfigError("incomplete config"),
+    }[error_kind]
+    attempted = []
+
+    def before_claim(task_id):
+        attempted.append(task_id)
+        if task_id == bad["task_id"]:
+            # A's cursor has already advanced when B fails.
+            assert _rows(db, "ops", first["task_id"])[0]["last_event_id"] > seeded[0][1]
+            raise error
+
+    if hasattr(db, "local_connect"):
+        real_claim = db.kbn.claim_unseen_events_for_sub
+
+        def claim(conn, **kwargs):
+            before_claim(kwargs["task_id"])
+            return real_claim(conn, **kwargs)
+
+        monkeypatch.setattr(db.kbn, "claim_unseen_events_for_sub", claim)
+    else:
+        real_write = route.write
+
+        def write(conn, verb, **kwargs):
+            if verb == "claim_unseen_events_for_sub":
+                before_claim(kwargs["task_id"])
+            return real_write(conn, verb, **kwargs)
+
+        monkeypatch.setattr(route, "write", write)
+    log_failure = Mock()
+    monkeypatch.setattr(tui, "_notif_log_failure", log_failure)
+
+    texts = tui._kb_poll_board(db.kb, "ops", "parent")
+    assert attempted == [first["task_id"], bad["task_id"], last["task_id"]]
+    assert len(texts) == 2
+    for text, sub in zip(texts, (first, last)):
+        assert sub["task_id"] in text
+        assert "delivered through board socket" in text
+        assert bad["task_id"] not in text
+    for sub, old in seeded:
+        cursor = _rows(db, "ops", sub["task_id"])[0]["last_event_id"]
+        if sub == bad:
+            assert cursor == old
+        else:
+            assert cursor > old
+    log_failure.assert_called_once_with(
+        f"kanban notification claim failed on ops for {bad['task_id']}", error
+    )
+
+    # Successful notifications stay claimed and cannot replay on the next poll.
+    assert tui._kb_poll_board(db.kb, "ops", "parent") == []
+
+
+@posix_only
+@pytest.mark.parametrize("board", ["default", "ops"])
+def test_tui_collect_retries_stray_reclaim_after_failed_config_read(
+    socket_board, monkeypatch, board
+):
+    from hermes_cli import config
     from tui_gateway import server as tui
 
     db = socket_board
-    sub, old = _seed(db, "ops", platform="tui", chat_id="parent")
-    monkeypatch.setattr(
-        route, "write", Mock(side_effect=BoardUnavailable("temporary outage"))
-    )
-    # The board helper retains the existing exception semantics: its caller
-    # logs the failed poll, while contextlib.closing still releases the reader.
-    with pytest.raises(BoardUnavailable):
-        tui._kb_poll_board(db.kb, "ops", "parent")
-    monkeypatch.setattr(
-        tui,
-        "_collect_kanban_notifications",
-        lambda session: tui._kb_poll_board(db.kb, "ops", "parent"),
-    )
+    sub, old = _seed(db, board, platform="tui", chat_id="child")
+    session = {"session_key": "parent", "_kanban_stray_keys": ("child",)}
+    readable = {
+        "kanban": {
+            "board_server": {
+                "socket": os.environ["HERMES_KANBAN_SOCKET"],
+                "account": os.environ["HERMES_KANBAN_BOARD_ACCOUNT"],
+            }
+        }
+    }
+    # Use config, rather than env pins, so FailedConfigRead reaches boundary().
+    monkeypatch.delenv("HERMES_KANBAN_SOCKET")
+    monkeypatch.delenv("HERMES_KANBAN_BOARD_ACCOUNT")
+    failed = dict.__new__(config.FailedConfigRead)
+    failed.read_error = OSError("cannot read boundary config")
+    monkeypatch.setattr(config, "load_config_readonly", lambda: failed)
+    write = Mock(wraps=route.write)
+    monkeypatch.setattr(route, "write", write)
     log_failure = Mock()
     monkeypatch.setattr(tui, "_notif_log_failure", log_failure)
-    tui._notif_poll_kanban_scoped("sid", {"session_key": "parent"})
-    assert log_failure.call_args.args[0] == "kanban notification poll failed"
-    assert _rows(db, "ops", sub["task_id"])[0]["last_event_id"] == old
+
+    assert tui._collect_kanban_notifications(session) == []
+    assert session["_kanban_stray_keys"] == ("child",)
+    row = _rows(db, board, sub["task_id"])[0]
+    assert row["chat_id"] == "child" and row["last_event_id"] == old
+    write.assert_not_called()
+    assert any(
+        call.args[0] == f"kanban boundary config unreadable on {board}"
+        and isinstance(call.args[1], route.BoundaryConfigError)
+        and "cannot read boundary config" in str(call.args[1])
+        for call in log_failure.call_args_list
+    )
+
+    monkeypatch.setattr(config, "load_config_readonly", lambda: readable)
+    texts = tui._collect_kanban_notifications(session)
+    assert len(texts) == 1
+    assert sub["task_id"] in texts[0]
+    assert "delivered through board socket" in texts[0]
+    assert session["_kanban_stray_keys"] == ()
+    row = _rows(db, board, sub["task_id"])[0]
+    assert row["chat_id"] == "parent" and row["last_event_id"] > old
+    retarget = [
+        call for call in write.call_args_list if call.args[1] == "retarget_notify_subs"
+    ]
+    assert len(retarget) == 1
+    assert retarget[0].kwargs == dict(
+        route_board=board,
+        platform="tui",
+        from_chat_ids=["child"],
+        to_chat_id="parent",
+    )
+    monkeypatch.setattr(
+        tui, "_kb_reclaim_stray_subs", Mock(side_effect=AssertionError("already reclaimed"))
+    )
+    assert tui._collect_kanban_notifications(session) == []
 
 
 def test_board_modules_import_without_unix_stream_server():

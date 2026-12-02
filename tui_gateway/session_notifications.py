@@ -532,12 +532,17 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
     """Claim + format this session's unseen events on one board. Boundary readers are read-only; local mode opens
     writable only for a matching subscription or a failed read-only probe. A board whose stray-subscription reclaim
     failed lands in ``unreclaimed``."""
+    import sqlite3
+    from hermes_cli.kanban_board_client import BoardCallError, BoardUnavailable
     from hermes_cli import kanban_db_connect as _kbc
     from hermes_cli import kanban_db_notify as _kbn
     from hermes_cli import kanban_board_route as _board_route
     try:
         in_boundary = _board_route.boundary() is not None
-    except Exception:
+    except Exception as exc:
+        if stray and unreclaimed is not None:
+            unreclaimed.append(slug)
+        _notif_log_failure(f"kanban boundary config unreadable on {slug}", exc)
         return []
     if stray and not _kb_reclaim_stray_subs(_kbn, slug, session_key, stray) and unreclaimed is not None:
         unreclaimed.append(slug)
@@ -559,13 +564,17 @@ def _kb_poll_board(_kb, slug: str, session_key: str, stray: tuple = (), unreclai
                 continue
             sub_ident = dict(task_id=sub["task_id"], platform=sub["platform"], chat_id=sub["chat_id"],
                              thread_id=sub.get("thread_id") or "")
-            if in_boundary:
-                _old, _new, events = _board_route.write(
-                    None, "claim_unseen_events_for_sub", route_board=_board_route.board_for(slug),
-                    kinds=list(_KANBAN_NOTIFY_KINDS), **sub_ident,
-                )
-            else:
-                _old, _new, events = _kbn.claim_unseen_events_for_sub(conn, kinds=_KANBAN_NOTIFY_KINDS, **sub_ident)
+            try:
+                if in_boundary:
+                    _old, _new, events = _board_route.write(
+                        None, "claim_unseen_events_for_sub", route_board=_board_route.board_for(slug),
+                        kinds=list(_KANBAN_NOTIFY_KINDS), **sub_ident,
+                    )
+                else:
+                    _old, _new, events = _kbn.claim_unseen_events_for_sub(conn, kinds=_KANBAN_NOTIFY_KINDS, **sub_ident)
+            except (sqlite3.Error, BoardUnavailable, BoardCallError, _board_route.BoundaryConfigError) as exc:
+                _notif_log_failure(f"kanban notification claim failed on {slug} for {sub.get('task_id')}", exc)
+                continue
             if not events:
                 continue
             task = _kb.get_task(conn, sub["task_id"])
