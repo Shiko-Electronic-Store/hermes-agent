@@ -186,7 +186,8 @@ async def connect_owner(owner_home: Path, owner_uids: Iterable[int], *, max_size
         raise GatewayUnavailableError("Gateway absent: no_owner", "absent", "no_owner") from exc
     url, protocols = gateway_ws_target(result.endpoint, ticket)
     try:
-        async with connect(url, subprotocols=protocols, open_timeout=10, max_size=max_size, proxy=None) as ws:
+        async with _no_redirect_connect(connect, url, subprotocols=protocols,
+                                        open_timeout=10, max_size=max_size, proxy=None) as ws:
             if ws.subprotocol != GATEWAY_WS_PROTOCOL:
                 raise GatewayClientError("Gateway protocol mismatch; update/restart required")
             async with GatewayClient(ws) as client:
@@ -195,6 +196,16 @@ async def connect_owner(owner_home: Path, owner_uids: Iterable[int], *, max_size
         raise
     except (OSError, TimeoutError) as exc:
         raise GatewayClientError("Gateway connection failed; no local fallback") from exc
+
+
+def _no_redirect_connect(connect_cls, *args, **kwargs):
+    """Never follow handshake redirects, even to another path on the same owner."""
+    if isinstance(connect_cls, type):
+        class _NoRedirectConnect(connect_cls):
+            def process_redirect(self, exc: Exception) -> Exception:
+                return exc
+        return _NoRedirectConnect(*args, **kwargs)
+    return connect_cls(*args, **kwargs)  # preserve function fakes' call signatures
 
 
 def board_socket_group() -> Optional[str]:

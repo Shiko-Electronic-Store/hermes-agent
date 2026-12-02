@@ -1,6 +1,9 @@
 """Read-only canonical admission fences for dispatcher reclaim paths."""
+import errno
 import json
+import os
 from pathlib import Path
+import sqlite3
 import time
 import psutil
 
@@ -29,6 +32,37 @@ def _owner_receipt(conn, task_id):
 LEDGER_UNREADABLE = ('unreadable', None)
 
 
+def _is_ledger_permission_error(db_path: Path, exc: BaseException) -> bool:
+    """Distinguish denied ledger access from missing, busy or damaged storage."""
+    from persistence.core.errors import StoreUnavailable
+
+    pending = [exc]
+    seen: set[int] = set()
+    sqlite_failure = False
+    while pending:
+        current = pending.pop()
+        if id(current) in seen:
+            continue
+        seen.add(id(current))
+        if isinstance(current, PermissionError) or (
+                isinstance(current, OSError) and current.errno in (errno.EACCES, errno.EPERM)):
+            return True
+        sqlite_failure |= isinstance(current, (StoreUnavailable, sqlite3.OperationalError))
+        pending.extend(link for link in (current.__cause__, current.__context__) if link is not None)
+    if sqlite_failure:
+        # SQLite often reports only "unable to open database file", including when an
+        # ancestor denies traversal. Probe without creating the DB or its sidecars.
+        for path in (db_path, Path(f"{db_path}-wal"), Path(f"{db_path}-shm")):
+            try:
+                fd = os.open(path, os.O_RDONLY)
+            except OSError as probe:
+                if isinstance(probe, PermissionError) or probe.errno in (errno.EACCES, errno.EPERM):
+                    return True
+            else:
+                os.close(fd)
+    return False
+
+
 def _admission_row(receipt):
     """``(status, outcome)`` from the owner ledger ``receipt`` names, or None when unreadable.
 
@@ -44,11 +78,15 @@ def _admission_row(receipt):
         session_id, request_id = receipt['session_id'], receipt['request_id']
         if session_id is None or request_id is None:
             return None  # a NULL identity names no row, while match() drops a None filter
-        with open_persistence_reader(Path(receipt['db'])) as owner:
+        db_path = Path(receipt['db'])
+    except (KeyError, TypeError, ValueError):
+        return None
+    try:
+        with open_persistence_reader(db_path) as owner:
             rows = owner.admissions.match(session_id=session_id, request_id=request_id)
-    except PermissionError:
-        return LEDGER_UNREADABLE
-    except (OSError, KeyError, TypeError, ValueError, *STORE_FAILURES):
+    except (OSError, *STORE_FAILURES) as exc:
+        return LEDGER_UNREADABLE if _is_ledger_permission_error(db_path, exc) else None
+    except (KeyError, TypeError, ValueError):
         return None
     return (rows[0].status, rows[0].outcome) if rows else None
 

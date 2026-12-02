@@ -533,13 +533,13 @@ def test_dispatcher_passes_home_settings_through_to_spawn(conn, capture, tmp_pat
 
 
 @pytest.mark.parametrize("owner, start, expected", [
-    ("agent-owner", False, {"start": False, "home": "agent-owner"}),
+    ("agent-owner", False, ("owner", "agent-owner", frozenset({42001}))),
     (None, True, {}),
     (None, False, {"start": False}),
-    ("agent-owner", True, {"home": "agent-owner"}),
+    ("agent-owner", True, ("owner", "agent-owner", frozenset({42001}))),
 ])
 def test_submit_retains_owner_home_after_env_scrub(monkeypatch, owner, start, expected):
-    from hermes_cli import gateway_client, kanban_worker_client as wc
+    from hermes_cli import gateway_client, kanban_board_gateway, kanban_worker_client as wc
     seen = []
     for key, value in {"BOARD": "default", "TASK": "task", "RUN_ID": "1", "CLAIM_LOCK": "claim",
                        "DB": "board.db"}.items():
@@ -550,6 +550,8 @@ def test_submit_retains_owner_home_after_env_scrub(monkeypatch, owner, start, ex
     else:
         monkeypatch.setenv(kbdisp.OWNER_HOME_ENV, owner)
     monkeypatch.setattr(wc, "_OWNER_HOME", None)
+    monkeypatch.setattr(wc, "_OWNER_UIDS", frozenset())
+    monkeypatch.setenv("HERMES_KANBAN_OWNER_UIDS", "42001")
     monkeypatch.setattr(wc, "_START_GATEWAY", True)
     monkeypatch.setattr(wc, "_may_start_gateway", lambda: start)
     monkeypatch.setattr(wc, "_read_run_token", lambda: None)
@@ -560,10 +562,17 @@ def test_submit_retains_owner_home_after_env_scrub(monkeypatch, owner, start, ex
         seen.append(kwargs)
         yield SimpleNamespace(events=asyncio.Queue())
 
+    @asynccontextmanager
+    async def connect_owner(home, uids):
+        assert kbdisp.OWNER_HOME_ENV not in os.environ
+        seen.append(("owner", home, uids))
+        yield SimpleNamespace(events=asyncio.Queue())
+
     async def receipt(*_a):
         return {"status": "terminal"}
 
     monkeypatch.setattr(gateway_client, "connect_gateway", connect)
+    monkeypatch.setattr(kanban_board_gateway, "connect_owner", connect_owner)
     monkeypatch.setattr(wc, "_await_receipt", receipt)
     monkeypatch.setattr(wc, "_exit_code", lambda *_a: 0)
     assert wc._submit() == 0

@@ -292,25 +292,55 @@ class GatewayControlServer:
             logger.warning("kanban board socket group %s does not exist; no board listener", group)
             return
         path = self._home / BOARD_SOCKET_NAME
-        if len(str(path)) > _MAX_UNIX_PATH:
+        if not _fits_sun_path(path):
             logger.warning("kanban board socket path %s is too long; no board listener", path)
             return
-        if path.is_symlink():
-            raise PermissionError("board socket cannot be a symlink")
-        if path.exists():
-            if path.lstat().st_uid != os.getuid():  # windows-footgun: ok — POSIX listener
-                raise PermissionError("board socket belongs to another user")
-            path.unlink()
-        old_umask = os.umask(0o177)
+        created: tuple[int, int] | None = None
+        listener: socket.socket | None = None
         try:
-            self._board_server = await asyncio.start_unix_server(self._handle_board_connection, path=str(path))
-        finally:
-            os.umask(old_umask)
-        os.chown(path, -1, gid)
-        os.chmod(path, 0o660)
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                pass
+            else:
+                if (not stat.S_ISSOCK(info.st_mode)
+                        or info.st_uid != os.getuid()):  # windows-footgun: ok — POSIX listener
+                    raise PermissionError("board socket is not this user's socket")
+                path.unlink()
+            # Bind explicitly so even a start_unix_server failure can clean up only
+            # our inode. Keep the restrictive umask around the synchronous bind only.
+            listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            old_umask = os.umask(0o177)
+            try:
+                listener.bind(str(path))
+            finally:
+                os.umask(old_umask)
+            info = path.lstat()
+            created = (info.st_dev, info.st_ino)
+            listener.setblocking(False)
+            self._board_server = await asyncio.start_unix_server(self._handle_board_connection, sock=listener)
+            listener = None  # ownership transferred to the asyncio server
+            os.chown(path, -1, gid)
+            os.chmod(path, 0o660)
+        except Exception as exc:
+            if self._board_server is not None:
+                self._board_server.close()
+                with contextlib.suppress(Exception):
+                    await self._board_server.wait_closed()
+                self._board_server = None
+            if listener is not None:
+                listener.close()
+            with contextlib.suppress(OSError):
+                info = path.lstat()
+                if created == (info.st_dev, info.st_ino):
+                    path.unlink()
+            self._board_path = None
+            self._file_identities.pop(path, None)
+            logger.warning("Kanban board socket failed to start at %s; main control socket remains available: %s",
+                           path, exc)
+            return
         self._board_path = path
-        info = path.lstat()
-        self._file_identities[path] = (info.st_dev, info.st_ino)
+        self._file_identities[path] = created
         logger.info("Kanban board socket listening at %s (group %s)", path, group)
 
     async def _handle_board_connection(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:

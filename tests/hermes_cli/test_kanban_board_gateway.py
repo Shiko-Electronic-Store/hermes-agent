@@ -6,10 +6,12 @@ the owner uids the board server handed it and authenticates the listener before 
 from __future__ import annotations
 
 import asyncio
+import errno
 import json
 import os
 import shutil
 import socket
+import sqlite3
 import tempfile
 import threading
 from pathlib import Path
@@ -424,3 +426,377 @@ def test_an_unreadable_owner_ledger_falls_back_to_the_owner_process(monkeypatch)
     gone = dict(alive, birth=me + 12345)
     monkeypatch.setattr(rec, "_owner_receipt", lambda conn, tid: gone)
     assert rec.owner_reclaim_paused(None, "t1") is True
+
+
+@pytest.mark.skipif(os.name != "posix" or os.geteuid() == 0,
+                    reason="chmod access denial requires an unprivileged POSIX user")
+@pytest.mark.parametrize("deny_parent", [False, True], ids=["database", "parent"])
+def test_real_unreadable_sqlite_ledger(tmp_path, deny_parent):
+    from hermes_cli import kanban_owner_recovery as rec
+
+    home = tmp_path / "ledger"
+    home.mkdir()
+    db = home / "state.db"
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE probe (id INTEGER)")
+    receipt = {"db": str(db), "session_id": "s", "request_id": "r"}
+    denied = home if deny_parent else db
+    mode = denied.stat().st_mode & 0o777
+    denied.chmod(0)
+    try:
+        # No reader mock: exercise SQLite's translated StoreUnavailable failure.
+        assert rec._admission_row(receipt) == rec.LEDGER_UNREADABLE
+    finally:
+        denied.chmod(mode)
+
+
+@pytest.mark.parametrize("denied_suffix", ["", "-wal", "-shm"])
+@pytest.mark.parametrize("denied_errno", [errno.EACCES, errno.EPERM])
+def test_wrapped_sqlite_permission_failure_probes_all_ledger_files(
+        monkeypatch, tmp_path, denied_suffix, denied_errno):
+    import persistence_assembly
+    from hermes_cli import kanban_owner_recovery as rec
+    from persistence.core.errors import StoreUnavailable
+
+    db = tmp_path / "state.db"
+    receipt = {"db": str(db), "session_id": "s", "request_id": "r"}
+
+    def unavailable(_path):
+        try:
+            raise sqlite3.OperationalError("unable to open database file")
+        except sqlite3.OperationalError as exc:
+            raise StoreUnavailable("unable to open database file") from exc
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", unavailable)
+    seen = []
+
+    def probe(path, flags):
+        assert flags == os.O_RDONLY
+        seen.append(path)
+        if path == Path(f"{db}{denied_suffix}"):
+            raise PermissionError(denied_errno, "permission denied")
+        raise FileNotFoundError(errno.ENOENT, "missing")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", probe)
+        assert rec._admission_row(receipt) == rec.LEDGER_UNREADABLE
+    suffixes = ("", "-wal", "-shm")
+    assert seen == [Path(f"{db}{suffix}") for suffix in suffixes[:suffixes.index(denied_suffix) + 1]]
+    # Same SQLite wrapper, but genuinely absent files in a searchable directory.
+    assert rec._admission_row(receipt) is None
+
+
+@pytest.mark.parametrize("link", ["__cause__", "__context__"])
+@pytest.mark.parametrize("during_match", [False, True])
+def test_chained_permission_denials_at_reader_and_admission_boundaries(
+        monkeypatch, tmp_path, link, during_match):
+    from contextlib import contextmanager
+    import persistence_assembly
+    from hermes_cli import kanban_owner_recovery as rec
+    from persistence.core.errors import StoreUnavailable
+
+    failure = StoreUnavailable("wrapped access denial")
+    denied = PermissionError(errno.EACCES, "denied")
+    setattr(failure, link, denied)
+    # Also exercise a cycle, without losing the other branch of the exception graph.
+    failure.__context__ = failure if link == "__cause__" else denied
+    denied.__cause__ = failure
+
+    def fail(**_kwargs):
+        raise failure
+
+    @contextmanager
+    def reader(_path):
+        if not during_match:
+            raise failure
+        yield SimpleNamespace(admissions=SimpleNamespace(match=fail))
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", reader)
+    assert rec._admission_row({"db": str(tmp_path / "state.db"), "session_id": "s",
+                               "request_id": "r"}) == rec.LEDGER_UNREADABLE
+
+
+@pytest.mark.parametrize("failure_kind", ["missing", "not_directory", "corrupt", "busy", "unavailable"])
+def test_non_permission_ledger_failures_stay_ambiguous(monkeypatch, tmp_path, failure_kind):
+    import persistence_assembly
+    from hermes_cli import kanban_owner_recovery as rec
+    from persistence.core.errors import CorruptStoreError, StoreContention, StoreUnavailable
+
+    db = tmp_path / "state.db"
+    db.write_bytes(b"not a database")
+    failures = {"missing": FileNotFoundError(), "not_directory": NotADirectoryError(),
+                "corrupt": CorruptStoreError("corrupt"), "busy": StoreContention("locked"),
+                "unavailable": StoreUnavailable("unable to open database file")}
+    failures["busy"].__cause__ = sqlite3.OperationalError("database is locked")
+
+    def fail(_path):
+        raise failures[failure_kind]
+
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", fail)
+    assert rec._admission_row({"db": str(db), "session_id": "s", "request_id": "r"}) is None
+    for receipt in ({}, {"db": str(db)}, {"db": str(db), "session_id": None, "request_id": "r"}):
+        assert rec._admission_row(receipt) is None
+
+
+@pytest.mark.parametrize("probe_errno", [errno.ENOENT, errno.ENOTDIR, errno.EIO])
+def test_non_permission_probe_failures_stay_ambiguous(monkeypatch, tmp_path, probe_errno):
+    import persistence_assembly
+    from hermes_cli import kanban_owner_recovery as rec
+    from persistence.core.errors import StoreUnavailable
+
+    def unavailable(_path):
+        raise StoreUnavailable("unable to open database file")
+
+    seen = []
+
+    def probe(path, flags):
+        assert flags == os.O_RDONLY
+        seen.append(path)
+        raise OSError(probe_errno, "probe failed")
+
+    db = tmp_path / "state.db"
+    monkeypatch.setattr(persistence_assembly, "open_persistence_reader", unavailable)
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", probe)
+        assert rec._admission_row({"db": str(db), "session_id": "s", "request_id": "r"}) is None
+    assert seen == [db, Path(f"{db}-wal"), Path(f"{db}-shm")]
+
+
+def test_ledger_probes_close_every_successfully_opened_file(tmp_path, monkeypatch):
+    from hermes_cli import kanban_owner_recovery as rec
+    from persistence.core.errors import StoreUnavailable
+
+    db = tmp_path / "state.db"
+    for suffix in ("", "-wal", "-shm"):
+        Path(f"{db}{suffix}").touch()
+    opened = []
+    real_open = os.open
+
+    def probe(path, flags):
+        fd = real_open(path, flags)
+        opened.append(fd)
+        return fd
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "open", probe)
+        assert not rec._is_ledger_permission_error(db, StoreUnavailable("unavailable"))
+    assert len(opened) == 3
+    for fd in opened:
+        with pytest.raises(OSError) as caught:
+            os.fstat(fd)
+        assert caught.value.errno == errno.EBADF
+
+
+def test_ledger_exception_cycles_without_permission_denial_terminate(tmp_path):
+    from hermes_cli import kanban_owner_recovery as rec
+    from persistence.core.errors import StoreUnavailable
+
+    failure = StoreUnavailable("missing database")
+    failure.__cause__ = sqlite3.OperationalError("unable to open database file")
+    failure.__cause__.__context__ = failure
+    failure.__context__ = failure
+    assert not rec._is_ledger_permission_error(tmp_path / "missing.db", failure)
+
+
+@pytest.mark.parametrize("redirect_scheme", ["http", "ws"])
+@pytest.mark.parametrize("status", [300, 301, 302, 303, 307, 308])
+@pytest.mark.parametrize("same_origin", [False, True], ids=["cross-origin", "same-origin"])
+def test_owner_connection_never_follows_http_redirects(monkeypatch, tmp_path, status, same_origin, redirect_scheme):
+    from websockets.exceptions import InvalidStatus
+    from hermes_cli.gateway_runtime import GatewayDiscovery, GatewayEndpoint
+
+    async def scenario():
+        requests, redirected = [], []
+
+        async def target(_reader, writer):
+            redirected.append(True)
+            writer.close()
+            await writer.wait_closed()
+
+        async def redirect(reader, writer):
+            try:
+                requests.append(await reader.readuntil(b"\r\n\r\n"))
+                port = source.sockets[0].getsockname()[1] if same_origin else destination.sockets[0].getsockname()[1]
+                writer.write((f"HTTP/1.1 {status} Redirect\r\nLocation: {redirect_scheme}://127.0.0.1:{port}/ws\r\n"
+                              "Content-Length: 0\r\n\r\n").encode())
+                await writer.drain()
+            finally:
+                writer.close()
+                await writer.wait_closed()
+
+        async with await asyncio.start_server(target, "127.0.0.1", 0) as destination:
+            async with await asyncio.start_server(redirect, "127.0.0.1", 0) as source:
+                endpoint = GatewayEndpoint(str(tmp_path), "instance-1", 1, 1,
+                                           f"http://127.0.0.1:{source.sockets[0].getsockname()[1]}",
+                                           "none", frozenset({"session-authority-v1"}))
+                monkeypatch.setattr(door, "discover_owner", lambda *_a: (
+                    GatewayDiscovery("ready", endpoint), tmp_path / door.BOARD_SOCKET_NAME))
+                monkeypatch.setattr(door, "mint_ticket", lambda *_a: "test-ticket")
+                with pytest.raises(InvalidStatus):
+                    async with door.connect_owner(tmp_path, {os.getuid()}):
+                        pytest.fail("redirected owner connection was accepted")
+                assert len(requests) == 1
+                assert redirected == []
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("origin", ["http://localhost:1234", "http://evil.invalid:1234", "http://192.0.2.1:1234",
+                                   "http://user@127.0.0.1:1234", "http://user:pw@127.0.0.1:1234",
+                                   "http://127.0.0.1:1234/path", "http://127.0.0.1:1234?query",
+                                   "http://127.0.0.1:1234#fragment"])
+def test_owner_discovery_rejects_unsafe_endpoints(monkeypatch, tmp_path, origin):
+    monkeypatch.setattr(door, "owner_sockets", lambda *_a: [tmp_path / door.BOARD_SOCKET_NAME])
+    monkeypatch.setattr(door, "_query", lambda *_a: {
+        "runtime_protocol": 1, "served_profiles": [{"home": str(tmp_path), "profile_id": "profile"}],
+        "state": "ready", "capabilities": ["session-authority-v1"], "authority_epoch": 1,
+        "instance_id": "instance-1", "api_origin": origin, "supervisor": "none"})
+    result, _path = door.discover_owner(tmp_path, frozenset({os.getuid()}))
+    assert result.state == "inaccessible" and result.reason_code == "invalid_api_origin"
+
+
+def test_no_redirect_wrapper_preserves_function_fake_signature():
+    seen = []
+
+    def connect(url, *, proxy, max_size):
+        seen.append((url, proxy, max_size))
+        return "connection"
+
+    assert door._no_redirect_connect(connect, "ws://127.0.0.1:1234/ws", proxy=None, max_size=1024) == "connection"
+    assert seen == [("ws://127.0.0.1:1234/ws", None, 1024)]
+
+
+@pytest.fixture
+def board_listener_home(monkeypatch):
+    import grp
+    from gateway import control_socket as cs
+
+    with tempfile.TemporaryDirectory(prefix="kbf-", dir="/var/tmp") as folder:
+        home = Path(folder) / "home"
+        home.mkdir(mode=0o700)
+        monkeypatch.setattr(cs, "_board_peer_uids", lambda: frozenset({os.getuid()}))
+        monkeypatch.setenv("HERMES_KANBAN_GATEWAY_SOCKET_GROUP", grp.getgrgid(os.getgid()).gr_name)
+        monkeypatch.setattr(cs, "build_identify_payload", lambda: {"test": "main-listener"})
+        yield home
+
+
+async def _assert_main_listener_identifies(server):
+    from gateway import control_socket as cs
+
+    path = cs.resolve_client_socket_path(server._home)
+    assert path is not None
+    reader, writer = await asyncio.open_unix_connection(str(path))
+    try:
+        writer.write(b'{"protocol":1,"id":1,"verb":"identify"}\n')
+        await writer.drain()
+        answer = json.loads(await asyncio.wait_for(reader.readline(), timeout=5))
+        assert answer["ok"] is True and answer["result"]["test"] == "main-listener"
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+def test_multibyte_board_socket_path_does_not_stop_main_listener(board_listener_home, caplog):
+    from gateway import control_socket as cs
+
+    home = board_listener_home.parent / ("é" * 40)
+    home.mkdir(mode=0o700)
+    board = home / door.BOARD_SOCKET_NAME
+    assert len(str(board)) <= cs._MAX_UNIX_PATH < len(str(board).encode("utf-8"))
+    server = cs.GatewayControlServer(home)
+
+    async def scenario():
+        try:
+            assert await server.start() is True
+            await _assert_main_listener_identifies(server)
+            assert server._board_server is None and server._board_path is None
+            assert not board.exists()
+            assert board not in server._file_identities
+            assert "too long; no board listener" in caplog.text
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("phase", ["start", "chown", "chmod"])
+def test_optional_board_listener_failures_leave_main_functional(monkeypatch, board_listener_home, caplog, phase):
+    from gateway import control_socket as cs
+
+    board = board_listener_home / door.BOARD_SOCKET_NAME
+    server = cs.GatewayControlServer(board_listener_home)
+    created_servers = []
+    real_start = asyncio.start_unix_server
+
+    async def start(*args, **kwargs):
+        if "sock" in kwargs:
+            assert board.exists()
+            if phase == "start":
+                raise OSError(errno.EIO, "board listener startup failed")
+            listener = await real_start(*args, **kwargs)
+            created_servers.append(listener)
+            return listener
+        return await real_start(*args, **kwargs)
+
+    monkeypatch.setattr(asyncio, "start_unix_server", start)
+    if phase in {"chown", "chmod"}:
+        original = getattr(os, phase)
+
+        def deny(path, *args, **kwargs):
+            if Path(path) == board:
+                raise PermissionError(errno.EPERM, "board permissions denied")
+            return original(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, phase, deny)
+
+    async def scenario():
+        try:
+            assert await server.start() is True
+            await _assert_main_listener_identifies(server)
+            assert server._board_server is None and server._board_path is None
+            assert not board.exists()
+            assert board not in server._file_identities
+            assert all(not listener.is_serving() for listener in created_servers)
+            assert "main control socket remains available" in caplog.text
+        finally:
+            await server.stop()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("node_kind", ["file", "symlink", "replacement"])
+def test_board_failure_cleanup_preserves_unowned_nodes(monkeypatch, board_listener_home, node_kind):
+    from gateway import control_socket as cs
+
+    board = board_listener_home / door.BOARD_SOCKET_NAME
+    target = board_listener_home / "keep"
+    target.write_text("preserve this file", encoding="utf-8")
+    if node_kind == "file":
+        board.write_text("pre-existing file", encoding="utf-8")
+    elif node_kind == "symlink":
+        board.symlink_to(target)
+    else:
+        def replace(path, *_args):
+            assert Path(path) == board
+            board.unlink()
+            board.symlink_to(target)
+            raise PermissionError(errno.EPERM, "replaced during setup")
+
+        monkeypatch.setattr(os, "chown", replace)
+    server = cs.GatewayControlServer(board_listener_home)
+
+    async def scenario():
+        try:
+            assert await server.start() is True
+            await _assert_main_listener_identifies(server)
+            assert server._board_server is None and server._board_path is None
+            assert board not in server._file_identities
+        finally:
+            await server.stop()
+        assert board.read_text(encoding="utf-8") == (
+            "pre-existing file" if node_kind == "file" else "preserve this file")
+        assert target.read_text(encoding="utf-8") == "preserve this file"
+        if node_kind != "file":
+            assert board.is_symlink()
+
+    asyncio.run(scenario())
