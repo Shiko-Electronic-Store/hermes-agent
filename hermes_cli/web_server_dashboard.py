@@ -127,6 +127,21 @@ def _bundle_unavailable(request: Request, message: str, status_code: int) -> Res
     return HTMLResponse(html, status_code=status_code, headers=page_headers(request, html, _NO_STORE))
 
 
+def kanban_board_server_configured() -> bool:
+    """A kanban board server is configured (boundary mode, ``hermes_cli.kanban_board_route``).
+
+    Then this process's session token must never be readable from anonymous HTML: on a dashboard
+    run by the operator account it would let any local process (an agent's shell included) send
+    operator-principal writes to the board server through this dashboard. A half-configured board
+    server counts as configured (fail closed); sign-in (``auth_required``) still works.
+    """
+    try:
+        from hermes_cli.kanban_board_route import boundary
+        return boundary() is not None
+    except Exception:
+        return True
+
+
 def mount_spa(application: FastAPI):
     """Mount the built SPA; unmatched paths fall back to index.html for client-side routing.
 
@@ -160,7 +175,8 @@ def mount_spa(application: FastAPI):
             # gate is off: on a gated serve the token must never be readable without auth.
             # See #94227, #95575.
             gated = bool(getattr(application.state, "auth_required", False))
-            withheld = gated or bool(getattr(_server().app.state, "withhold_session_token", False))
+            withheld = (gated or bool(getattr(_server().app.state, "withhold_session_token", False))
+                        or kanban_board_server_configured())
             if full_path == "" and not withheld:
                 return HTMLResponse(
                     "<!doctype html><html><head><script>"
@@ -217,7 +233,7 @@ def mount_spa(application: FastAPI):
         # gateway-hosted listener (gateway/run_api.py) never publishes it either:
         # local clients use tickets.
         withheld = (gated or bool(getattr(_server().app.state, "withhold_session_token", False))
-                    or not policy(application.state).html_token)
+                    or not policy(application.state).html_token or kanban_board_server_configured())
         token_js = "" if withheld else f'window.__HERMES_SESSION_TOKEN__="{_server()._SESSION_TOKEN}";'
         # Launcher-preselected profile (``--open-profile``): the SPA's fallback scope when the URL
         # omits ``?profile=`` (#73085). ``</`` escaped so a hostile name cannot close the script tag.

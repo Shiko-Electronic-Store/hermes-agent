@@ -235,6 +235,7 @@ _VERBS = (
     # People only.
     Verb("delete_attachment", _kb("delete_attachment"), OPERATOR_ONLY, task_params=()),
     Verb("set_model_override", _kb("set_model_override"), OPERATOR_ONLY),
+    Verb("set_reasoning_effort", _kb("set_reasoning_effort"), OPERATOR_ONLY),
 )
 VERBS: dict[str, Verb] = {v.name: v for v in _VERBS}
 

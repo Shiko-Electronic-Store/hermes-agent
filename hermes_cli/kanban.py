@@ -36,6 +36,7 @@ from hermes_cli.kanban_ops import (
 )
 from hermes_cli.kanban_parser import build_parser
 from hermes_cli.kanban_board_client import BoardCallError as _BoardCallError
+from hermes_cli.kanban_board_client import BoardPolicyError as _BoardPolicyError
 from hermes_cli.kanban_board_client import BoardUnavailable as _BoardUnavailable
 
 
@@ -222,6 +223,9 @@ def kanban_command(args: argparse.Namespace) -> int:
             return _err(f"kanban: unknown action {action!r}", 2)
         try:
             return int(handler(args) or 0)
+        except _BoardPolicyError as exc:
+            # The board server refused this account; in a chat that is the agent account.
+            return _err(f"kanban: {exc}" + (f". {_SLASH_BOUNDARY_HINT}" if _SLASH_INVOCATION.get() else ""))
         except (ValueError, RuntimeError, PermissionError, _BoardUnavailable) as exc:
             return _err(f"kanban: {exc}")
 
@@ -622,6 +626,9 @@ def _review_phase_refusal(conn, verb: str, tid: str) -> Optional[str]:
     dashboard are unaffected."""
     if not _agent_session_shell() or not kb.in_review_phase(conn, tid):
         return None
+    if _SLASH_INVOCATION.get():
+        return (f"kanban: {verb} of {tid} is refused while its review is pending. Nothing changed. "
+                f"{_SLASH_BOUNDARY_HINT}")
     return (f"kanban: {verb} is refused from an agent session's shell while the review of {tid} is "
             f"pending. Nothing changed. This is final for this session: its review run or a human "
             f"operator decides the card; report its state instead.")
@@ -1013,6 +1020,19 @@ _AGENT_SHELL_REFUSAL = (
     "run, and a card in review is decided by its review run or a human operator. Report the "
     "card's state instead.")
 
+# The same refusal for a person typing ``/kanban …`` in a chat while a kanban board server is on: the
+# gateway runs the command as the agent account, and the server lets that account override nothing.
+_SLASH_BOUNDARY_HINT = (
+    "With the kanban board server on, chat commands run as the agent account, which cannot "
+    "override anything. Run the same `hermes kanban ...` command from the operator's login instead.")
+_SLASH_BOUNDARY_REFUSAL = f"is an operator override. Nothing changed. {_SLASH_BOUNDARY_HINT}"
+
+
+def _agent_shell_refusal() -> str:
+    """The ``--force`` / operator-verb refusal for whoever is asking: an agent session's shell, or
+    (boundary mode only, the one way ``/kanban`` counts as an agent) a person in a chat."""
+    return _SLASH_BOUNDARY_REFUSAL if _SLASH_INVOCATION.get() else _AGENT_SHELL_REFUSAL
+
 
 def _live_claim_refusal(verb: str, tid: str, agent_shell: bool) -> str:
     """``block`` / ``schedule`` / ``request-changes`` on a card a live worker is running, without
@@ -1033,7 +1053,7 @@ def _cmd_complete(args: argparse.Namespace) -> int:
     agent_shell = _agent_session_shell()
     if force and agent_shell:
         # --force is the explicit HUMAN override of the live-claim and review fences.
-        return _err(f"kanban: complete --force {_AGENT_SHELL_REFUSAL}")
+        return _err(f"kanban: complete --force {_agent_shell_refusal()}")
     summary = getattr(args, "summary", None)
     raw_meta = getattr(args, "metadata", None)
     # Handoff fields are per-run; refuse to copy them across N runs.
@@ -1171,7 +1191,7 @@ def _cmd_block(args: argparse.Namespace) -> int:
     force = bool(getattr(args, "force", False))
     agent_shell = _agent_session_shell()
     if force and agent_shell:
-        return _err(f"kanban: block --force {_AGENT_SHELL_REFUSAL}")
+        return _err(f"kanban: block --force {_agent_shell_refusal()}")
     with _route.connect_closing() as conn:
         def ok_msg(tid):
             # Report where it landed: dependency blocks -> todo, tripped unblock-loop breaker -> triage.
@@ -1202,7 +1222,7 @@ def _cmd_schedule(args: argparse.Namespace) -> int:
     force = bool(getattr(args, "force", False))
     agent_shell = _agent_session_shell()
     if force and agent_shell:
-        return _err(f"kanban: schedule --force {_AGENT_SHELL_REFUSAL}")
+        return _err(f"kanban: schedule --force {_agent_shell_refusal()}")
     with _route.connect_closing() as conn:
         comment = _reason_comment(reason, author, "SCHEDULED")
         op, fail_msg = _fenced_bulk("schedule", agent_shell, lambda tid: _route.write(conn, "schedule_task", tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force,
@@ -1233,7 +1253,7 @@ def _cmd_request_review(args: argparse.Namespace) -> int:
         return rc
     agent_shell = _agent_session_shell()
     if bool(getattr(args, "force", False)) and agent_shell:
-        return _err(f"kanban: request-review --force {_AGENT_SHELL_REFUSAL}")
+        return _err(f"kanban: request-review --force {_agent_shell_refusal()}")
     with _route.connect_closing() as conn:
         gate_err = _goal_gate_error(
             conn, tid, summary or "", "review handoff",
@@ -1259,7 +1279,7 @@ def _cmd_request_changes(args: argparse.Namespace) -> int:
     force = bool(getattr(args, "force", False))
     agent_shell = _agent_session_shell()
     if force and agent_shell:
-        return _err(f"kanban: request-changes --force {_AGENT_SHELL_REFUSAL}")
+        return _err(f"kanban: request-changes --force {_agent_shell_refusal()}")
     with _route.connect_closing() as conn:
         try:
             ok, detail = _route.write(conn, "request_changes", tid, reason=reason, expected_run_id=_worker_run_id_for(tid), force=force)
@@ -1285,7 +1305,7 @@ def _cmd_reopen_review(args: argparse.Namespace) -> int:
     if _agent_session_shell():
         # Pulling a card out of review is the operator's call: from ``ready`` it completes
         # without a review run. A reviewer returns work with ``kanban_request_changes``.
-        return _err(f"kanban: reopen-review {_AGENT_SHELL_REFUSAL}")
+        return _err(f"kanban: reopen-review {_agent_shell_refusal()}")
     reason = getattr(args, "reason", None)
     if reason is not None:
         reason = str(kb.redact_review_value(reason.strip())).strip() or None

@@ -10,6 +10,7 @@ dispatcher's write txns); it carries its credential in the query string (browser
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import importlib
 import json
 import logging
@@ -32,6 +33,8 @@ from hermes_cli import kanban_db
 from hermes_cli import kanban_workflow
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
+from hermes_cli import kanban_board_route as _route
+from hermes_cli.kanban_board_client import BoardPolicyError, BoardUnavailable
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
@@ -93,9 +96,66 @@ def _existing_board_slug(slug: str) -> str:
     return normed
 
 
+# Boundary mode (a board server owns the board DB, see ``kanban_board_route``): this process reads the
+# DB read-only and sends every write to the server, which decides what this account may do. The
+# server, not this plugin, refuses ``force`` from the agent account.
+_BOUNDARY_REFUSAL = ("{what} is not available through the board server; the board account (or the "
+                     "board server itself) does this")
+_POLICY_HINT = ("The board server runs this dashboard's writes as its account; operator overrides need "
+                "`hermes kanban ...` from the operator's login, or a dashboard run by the operator account "
+                "with sign-in required.")
+
+# The board the current request's writes go to (set by ``_board_conn``; ``None`` = the active board).
+_REQUEST_BOARD: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("kanban_dashboard_board", default=None)
+
+
+def _boundary_on() -> bool:
+    try:
+        return _route.boundary() is not None
+    except _route.BoundaryConfigError as exc:
+        raise HTTPException(status_code=503, detail=f"kanban board server misconfigured: {exc}")
+
+
+def _refuse_in_boundary(what: str) -> None:
+    """403 for a dashboard action whose write the board server does not take (raw SQL, files under
+    the board root, dispatch); a no-op without a board server."""
+    if _boundary_on():
+        raise HTTPException(status_code=403, detail=_BOUNDARY_REFUSAL.format(what=what))
+
+
+def _write(conn: sqlite3.Connection, verb: str, *args: Any, pass_board: bool = False, **kwargs: Any) -> Any:
+    """One registered kanban write (``kanban_board_server.VERBS``). Without a board server: the kernel
+    function on ``conn``, exactly as before (``pass_board`` adds the kernel's own ``board=`` argument).
+    With one: a request to the server for this request's board; a policy refusal is a 403."""
+    board = _REQUEST_BOARD.get()
+    if not _boundary_on():
+        if pass_board:
+            kwargs["board"] = board
+        return _route.write(conn, verb, *args, **kwargs)
+    try:
+        return _route.write(conn, verb, *args, route_board=_route.board_for(board), **kwargs)
+    except BoardPolicyError as exc:
+        raise HTTPException(status_code=403, detail=f"{exc}. {_POLICY_HINT}")
+    except BoardUnavailable as exc:
+        raise HTTPException(status_code=503, detail=f"kanban board server unavailable: {exc}")
+
+
+def _read_conn(board: Optional[str] = None) -> sqlite3.Connection:
+    """A connection for reads only: read-only with a board server, the kernel's own without one."""
+    if _boundary_on():
+        try:
+            return _route.connect_readonly(board)
+        except _route.BoardNotReady as exc:
+            raise HTTPException(status_code=503, detail=str(exc))
+    return kbc.connect(board=board)
+
+
 def _conn(board: Optional[str] = None):
     """Connect to the already-normalised ``board`` (``None`` = active). ``init_db`` is
-    idempotent; running it here lets a fresh install self-heal if POST /tasks arrives first."""
+    idempotent; running it here lets a fresh install self-heal if POST /tasks arrives first.
+    With a board server the connection is read-only and the server initializes the DB."""
+    if _boundary_on():
+        return _read_conn(board)
     try:
         kanban_db.init_db(board=board)
     except Exception as exc:
@@ -105,10 +165,20 @@ def _conn(board: Optional[str] = None):
 
 @contextmanager
 def _board_conn(board: Optional[str]) -> Iterator[tuple[Optional[str], sqlite3.Connection]]:
-    """Resolve the ``board`` query param, open a connection, close it on exit."""
+    """Resolve the ``board`` query param, open a connection, close it on exit. In boundary mode a write
+    that still reached the read-only connection is refused (403), never half-applied."""
     board = _resolve_board(board)
-    with closing(_conn(board=board)) as conn:
-        yield board, conn
+    token = _REQUEST_BOARD.set(board)
+    try:
+        with closing(_conn(board=board)) as conn:
+            try:
+                yield board, conn
+            except sqlite3.OperationalError as exc:
+                if "readonly" in str(exc).lower() and _boundary_on():
+                    raise HTTPException(status_code=403, detail=_BOUNDARY_REFUSAL.format(what="this change")) from None
+                raise
+    finally:
+        _REQUEST_BOARD.reset(token)
 
 
 def _with_board_pinned(board: Optional[str], fn: Callable[[], Any]) -> Any:
@@ -441,7 +511,7 @@ class CreateTaskBody(BaseModel):
 def create_task(payload: CreateTaskBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn), _value_error_400():
         # CreateTaskBody field names match create_task's keyword parameters.
-        task_id = kanban_db.create_task(conn, created_by="dashboard", board=board, **payload.model_dump())
+        task_id = _write(conn, "create_task", created_by="dashboard", pass_board=True, **payload.model_dump())
         task = kanban_db.get_task(conn, task_id)
         body: dict[str, Any] = {"task": _task_dict(
             task, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)
@@ -483,6 +553,8 @@ async def upload_task_attachment(
     collision-resolved name; ``_safe_attachment_name`` ValueError → 400) and record it."""
     with _board_conn(board) as (board, conn), _value_error_400():
         _require_task(conn, task_id)
+        if _boundary_on():
+            return {"attachment": await _store_attachment_via_server(conn, task_id, file, uploaded_by)}
         safe_name = _safe_attachment_name(file.filename or "")
         dest_dir = kanban_db.task_attachments_dir(task_id, board=board)
         dest_dir.mkdir(parents=True, exist_ok=True)
@@ -507,6 +579,24 @@ async def upload_task_attachment(
         return {"attachment": _attachment_dict(att) if att else None}
 
 
+async def _store_attachment_via_server(conn, task_id: str, file: UploadFile, uploaded_by: Optional[str]):
+    """Boundary mode: the board account owns the attachments root, so the bytes go to the server's
+    ``store_attachment_bytes`` (same cap, name sanitiser and collision rule as the direct path)."""
+    data = bytearray()
+    while chunk := await file.read(1024 * 1024):
+        data += chunk
+        if len(data) > KANBAN_ATTACHMENT_MAX_BYTES:
+            raise HTTPException(
+                status_code=413, detail=f"attachment exceeds {KANBAN_ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB limit")
+    try:
+        att_id = _write(conn, "store_attachment_bytes", task_id, file.filename or "", bytes(data),
+                        content_type=file.content_type, uploaded_by=(uploaded_by or "dashboard"))
+    except kanban_db.AttachmentTooLarge as exc:
+        raise HTTPException(status_code=413, detail=str(exc))
+    att = kanban_db.get_attachment(conn, att_id)
+    return _attachment_dict(att) if att else None
+
+
 @router.get("/attachments/{attachment_id}")
 def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
@@ -528,7 +618,7 @@ def download_attachment(attachment_id: int, board: Optional[str] = Query(None)):
 @router.delete("/attachments/{attachment_id}")
 def remove_attachment(attachment_id: int, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
-        if kanban_db.delete_attachment(conn, attachment_id) is None:
+        if _write(conn, "delete_attachment", attachment_id) is None:
             raise HTTPException(status_code=404, detail="attachment not found")
         return {"ok": True, "id": attachment_id}
 
@@ -587,9 +677,9 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
     ``review_reopened`` event) instead of a raw write; ``triage`` needs no current-state query."""
     current = kanban_db.get_task(conn, task_id) if s != "triage" else None
     if s == "ready" and current and current.status in ("blocked", "scheduled"):
-        return kanban_db.unblock_task(conn, task_id)
+        return _write(conn, "unblock_task", task_id)
     if current is not None and current.status == "review":
-        return kanban_db.reopen_review_task(conn, task_id, force=True)
+        return _write(conn, "reopen_review_task", task_id, force=True)
     return _set_status_direct(conn, task_id, s)
 
 
@@ -598,14 +688,14 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
 # detection), ``done``, ``blocked`` and ``scheduled`` pass ``force=True``: a dashboard action is a human
 # override of a live worker claim.
 _STATUS_HANDLERS: dict[str, Any] = {
-    "done": lambda conn, tid, p: kanban_db.complete_task(
-        conn, tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
-    "blocked": lambda conn, tid, p: kanban_db.block_task(
-        conn, tid, reason=getattr(p, "block_reason", None), force=True),
-    "scheduled": lambda conn, tid, p: kanban_db.schedule_task(
-        conn, tid, reason=getattr(p, "block_reason", None), force=True),
-    "review": lambda conn, tid, p: kanban_db.request_review(
-        conn, tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
+    "done": lambda conn, tid, p: _write(
+        conn, "complete_task", tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
+    "blocked": lambda conn, tid, p: _write(
+        conn, "block_task", tid, reason=getattr(p, "block_reason", None), force=True),
+    "scheduled": lambda conn, tid, p: _write(
+        conn, "schedule_task", tid, reason=getattr(p, "block_reason", None), force=True),
+    "review": lambda conn, tid, p: _write(
+        conn, "request_review", tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
     "ready": lambda conn, tid, p: _drag_to(conn, tid, "ready"),
     "todo": lambda conn, tid, p: _drag_to(conn, tid, "todo"),
     "triage": lambda conn, tid, p: _drag_to(conn, tid, "triage")}
@@ -623,17 +713,17 @@ def _apply_status(conn, task_id: str, s: str, p, unknown_detail: str) -> bool:
 
 
 def _set_priority(conn, task_id: str, priority: int, board: Optional[str]) -> None:
-    kanban_db.edit_task(conn, task_id, priority=int(priority), board=board)
+    _write(conn, "edit_task", task_id, priority=int(priority), pass_board=True)
 
 
 def _apply_model_override(conn, task_id: str, p) -> bool:
     """Raises ValueError/RuntimeError from kanban_db for the caller to map."""
     new_model = None if p.clear_model_override else (p.model_override or "").strip() or None
-    return kanban_db.set_model_override(conn, task_id, new_model, provider=p.provider_override)
+    return _write(conn, "set_model_override", task_id, new_model, provider=p.provider_override)
 
 
 def _apply_reasoning_effort(conn, task_id: str, p) -> bool:
-    return kanban_db.set_reasoning_effort(conn, task_id, None if p.clear_reasoning_effort else p.reasoning_effort)
+    return _write(conn, "set_reasoning_effort", task_id, None if p.clear_reasoning_effort else p.reasoning_effort)
 
 
 # Override knobs shared by PATCH and bulk: (payload wants it?, apply, bulk refusal message).
@@ -648,12 +738,12 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     (naming the blocking parent(s) for ``ready``/``done``/``review`` so the UI renders an actionable toast)."""
     s = payload.status
     if s == "archived":
-        ok = kanban_db.archive_task(conn, task_id, force=True)
+        ok = _write(conn, "archive_task", task_id, force=True)
     else:
         with _map_errors(400, _StatusRejected, ValueError):
             ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
         if s == "review" and ok and review_assignee_deferred and not payload.assignee:
-            ok = kanban_db.assign_task(conn, task_id, None)
+            ok = _write(conn, "assign_task", task_id, None)
     if ok:
         return
     blockers = _parents_blocking_ready(conn, task_id) if s == "ready" else []
@@ -680,7 +770,14 @@ def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
 
 def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Optional[str]) -> None:
     """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
-    (field names only — values never leave the DB via this payload)."""
+    (field names only — values never leave the DB via this payload). With a board server it is the
+    server's ``edit_task`` (same fields, same ``edited`` event)."""
+    if payload.title is not None and not payload.title.strip():
+        raise HTTPException(status_code=400, detail="title cannot be empty")
+    if _boundary_on():
+        title = payload.title.strip() if payload.title is not None else None
+        _require_ok(_write(conn, "edit_task", task_id, title=title, body=payload.body))
+        return
     with kanban_db.write_txn(conn):
         sets, vals = [], []
         if payload.title is not None:
@@ -709,7 +806,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
         if payload.assignee is not None and not review_assignee_deferred:
             with _map_errors(409, RuntimeError):
-                _require_ok(kanban_db.assign_task(conn, task_id, payload.assignee or None))
+                _require_ok(_write(conn, "assign_task", task_id, payload.assignee or None))
         if payload.status is not None:
             _patch_status(conn, task_id, payload, review_assignee_deferred)
         for wanted, apply, _refused in _OVERRIDE_OPS:
@@ -729,6 +826,7 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
 
 @router.delete("/tasks/{task_id}")
 def delete_task(task_id: str, board: Optional[str] = Query(None)):
+    _refuse_in_boundary("deleting a card")
     with _board_conn(board) as (board, conn):
         if not kanban_db.delete_task(conn, task_id):
             raise HTTPException(status_code=404, detail=f"task {task_id} not found")
@@ -753,7 +851,9 @@ def _parents_blocking_ready(conn: sqlite3.Connection, task_id: str) -> list:
 def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) -> bool:
     """Direct status write for drag-drop moves without a structured verb (todo<->ready,
     running<->ready) + a ``status`` event. Leaving ``running`` closes the run as 'reclaimed'
-    so attempt history isn't orphaned; the worker is killed only AFTER the txn commits."""
+    so attempt history isn't orphaned; the worker is killed only AFTER the txn commits. The board server
+    has no such verb, so with one this move is refused (403)."""
+    _refuse_in_boundary(f"moving {task_id} to {new_status!r} directly")
     terminations: list[tuple[Optional[int], Optional[str], Optional[int]]] = []
     effective_status = new_status
     with kanban_db.write_txn(conn):
@@ -826,7 +926,7 @@ def add_comment(task_id: str, payload: CommentBody, board: Optional[str] = Query
         raise HTTPException(status_code=400, detail="body is required")
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
-        kanban_db.add_comment(conn, task_id, author=payload.author or "dashboard", body=payload.body)
+        _write(conn, "add_comment", task_id, author=payload.author or "dashboard", body=payload.body)
         return {"ok": True}
 
 
@@ -838,20 +938,20 @@ class LinkBody(BaseModel):
 @router.post("/links")
 def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn), _value_error_400():
-        gated = kanban_db.link_tasks(conn, payload.parent_id, payload.child_id)
+        gated = _write(conn, "link_tasks", payload.parent_id, payload.child_id)
         return {"ok": True, "gated": gated}
 
 
 @router.delete("/links")
 def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
-        return {"ok": bool(kanban_db.unlink_tasks(conn, parent_id, child_id, force=True))}
+        return {"ok": bool(_write(conn, "unlink_tasks", parent_id, child_id, force=True))}
 
 
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
-    if payload.archive and not kanban_db.archive_task(conn, tid, force=True):
+    if payload.archive and not _write(conn, "archive_task", tid, force=True):
         entry.update(ok=False, error="archive refused")
     if payload.status is not None and not payload.archive:
         s = payload.status
@@ -859,8 +959,8 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
             entry.update(ok=False, error=_open_parent_refusal(conn, tid, s) or f"transition to {s!r} refused")
     if payload.assignee is not None:
         try:
-            ok = (kanban_db.reassign_task(conn, tid, payload.assignee or None, reclaim_first=True, force=True) if payload.reclaim_first
-                  else kanban_db.assign_task(conn, tid, payload.assignee or None))
+            ok = (_write(conn, "reassign_task", tid, payload.assignee or None, reclaim_first=True, force=True) if payload.reclaim_first
+                  else _write(conn, "assign_task", tid, payload.assignee or None))
             if not ok:
                 entry.update(ok=False, error="assign refused")
         except RuntimeError as e:
@@ -1015,7 +1115,7 @@ def terminate_run_endpoint(run_id: int, payload: TerminateRunBody, board: Option
         r = _require_run(conn, run_id)
         if r.ended_at is not None:
             raise _conflict(f"run {run_id} already ended")
-        if not kanban_db.reclaim_task(conn, r.task_id, reason=payload.reason, force=True):
+        if not _write(conn, "reclaim_task", r.task_id, reason=payload.reason, force=True):
             raise _conflict(f"cannot terminate run {run_id}: task {r.task_id} is no longer in a reclaimable state")
         return {"ok": True, "run_id": run_id, "task_id": r.task_id}
 
@@ -1031,7 +1131,7 @@ def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[st
     """Release an active worker claim without waiting for the claim TTL
     (``hermes kanban reclaim <task_id> --reason ...``)."""
     with _board_conn(board) as (board, conn):
-        if not kanban_db.reclaim_task(conn, task_id, reason=payload.reason, force=True):
+        if not _write(conn, "reclaim_task", task_id, reason=payload.reason, force=True):
             raise _conflict(f"cannot reclaim {task_id}: not in a claimable state (not running, or unknown id)")
         return {"ok": True, "task_id": task_id}
 
@@ -1047,6 +1147,7 @@ class SpecifyBody(BaseModel):
 def specify_task_endpoint(task_id: str, payload: SpecifyBody, board: Optional[str] = Query(None)):
     """Flesh out a triage task via the auxiliary LLM (``hermes kanban specify``). Non-OK is NOT
     an HTTP error — the UI renders the reason inline. Sync ``def`` → runs in the threadpool."""
+    _refuse_in_boundary("specify")
     outcome = _run_aux(board, "kanban_specify", "specify_task", task_id, payload.author)
     return {"ok": bool(outcome.ok), "task_id": outcome.task_id, "reason": outcome.reason, "new_title": outcome.new_title}
 
@@ -1062,9 +1163,9 @@ def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[
     """Reassign to another profile, optionally reclaiming first
     (``hermes kanban reassign <task_id> <profile> [--reclaim]``)."""
     with _board_conn(board) as (board, conn):
-        ok = kanban_db.reassign_task(
-            conn, task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first), reason=payload.reason,
-            force=True)
+        ok = _write(
+            conn, "reassign_task", task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first),
+            reason=payload.reason, force=True)
         if not ok:
             raise _conflict(
                 f"cannot reassign {task_id}: unknown id, or still "
@@ -1241,8 +1342,8 @@ def subscribe_home(task_id: str, platform: str, board: Optional[str] = Query(Non
         f"gateway.platforms.{platform}.home_channel in config.yaml.")
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
-        kbn.add_notify_sub(
-            conn, task_id=task_id, platform=platform, chat_id=home["chat_id"],
+        _write(
+            conn, "add_notify_sub", task_id=task_id, platform=platform, chat_id=home["chat_id"],
             thread_id=home["thread_id"] or None, notifier_profile=_active_profile_name())
         return {"ok": True, "task_id": task_id, "home_channel": home}
 
@@ -1252,8 +1353,8 @@ def unsubscribe_home(task_id: str, platform: str, board: Optional[str] = Query(N
     """Remove any notify subscription on *task_id* matching *platform*'s home."""
     home = _home_for_platform(platform, f"No home channel configured for platform {platform!r}.")
     with _board_conn(board) as (board, conn):
-        kbn.remove_notify_sub(
-            conn, task_id=task_id, platform=platform, chat_id=home["chat_id"], thread_id=home["thread_id"] or None)
+        _write(
+            conn, "remove_notify_sub", task_id=task_id, platform=platform, chat_id=home["chat_id"], thread_id=home["thread_id"] or None)
         return {"ok": True, "task_id": task_id, "home_channel": home}
 
 
@@ -1290,7 +1391,9 @@ def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_
 
 @router.post("/dispatch")
 def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
-    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick."""
+    """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick. With a board server it
+    dispatches on its own tick, so this is refused (403)."""
+    _refuse_in_boundary("dispatch")
     with _board_conn(board) as (board, conn):
         result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board)
         try:
@@ -1393,7 +1496,7 @@ def _board_counts(slug: str) -> dict[str, int]:
     try:
         if not kanban_db.kanban_db_path(board=slug).exists():
             return {}
-        with closing(kbc.connect(board=slug)) as conn:
+        with closing(_read_conn(board=slug)) as conn:
             rows = conn.execute("SELECT status, COUNT(*) AS n FROM tasks GROUP BY status").fetchall()
             return {r["status"]: int(r["n"]) for r in rows}
     except Exception:
@@ -1462,6 +1565,7 @@ def _validate_workdir(raw: str) -> str:
 @router.post("/boards")
 def create_board_endpoint(payload: CreateBoardBody):
     """Create a board. Idempotent — ``slug`` collision returns the existing one."""
+    _refuse_in_boundary("creating a board")
     default_workdir = _validate_workdir(payload.default_workdir) if payload.default_workdir else None
     # A chosen project's primary repo becomes the default workdir unless one was passed explicitly.
     project_id, _pname, primary_path = _resolve_project(payload.project_id)
@@ -1479,6 +1583,7 @@ def create_board_endpoint(payload: CreateBoardBody):
 @router.patch("/boards/{slug}")
 def rename_board(slug: str, payload: RenameBoardBody):
     """Update display metadata / default workdir / project scope (slug is immutable)."""
+    _refuse_in_boundary("editing a board")
     normed = _existing_board_slug(slug)
     # write_board_metadata treats a falsy value as "clear", so pass "" through.
     default_workdir: Optional[str] = None
@@ -1502,6 +1607,7 @@ def rename_board(slug: str, payload: RenameBoardBody):
 @router.delete("/boards/{slug}")
 def delete_board(slug: str, delete: bool = Query(False, description="Hard-delete instead of archive")):
     """Archive (default) or hard-delete a board."""
+    _refuse_in_boundary("removing a board")
     with _value_error_400():
         res = kanban_db.remove_board(slug, archive=not delete)
     return {"result": res, "current": kanban_db.get_current_board()}
@@ -1524,6 +1630,7 @@ async def _run_transfer(fn, log_label: str):
 @router.post("/boards/{slug}/export")
 async def export_board_endpoint(slug: str, body: ExportBoardBody):
     """Write ``slug`` to a portable archive; return the path written."""
+    _refuse_in_boundary("exporting a board")
     from hermes_cli import kanban_transfer
 
     output = (body.output or "").strip()
@@ -1542,6 +1649,7 @@ async def export_board_endpoint(slug: str, body: ExportBoardBody):
 @router.post("/boards/import")
 async def import_board_endpoint(body: ImportBoardBody):
     """Import a board archive as a NEW board; return the landed board."""
+    _refuse_in_boundary("importing a board")
     from hermes_cli import kanban_transfer
 
     archive = (body.archive or "").strip()
@@ -1557,6 +1665,7 @@ async def import_board_endpoint(body: ImportBoardBody):
 def switch_board(slug: str):
     """Persist ``slug`` as the active board for CLI / slash-command parity
     (dashboard users pick boards client-side via localStorage)."""
+    _refuse_in_boundary("switching the current board")
     normed = _existing_board_slug(slug)
     kanban_db.set_current_board(normed)
     return {"current": normed}
@@ -1625,6 +1734,7 @@ class DecomposeBody(BaseModel):
 def decompose_task_endpoint(task_id: str, payload: DecomposeBody, board: Optional[str] = Query(None)):
     """Fan a triage task out into child tasks via the auxiliary LLM (``hermes kanban decompose``).
     Non-OK is NOT an HTTP error. Sync ``def`` → runs in the threadpool."""
+    _refuse_in_boundary("decompose")
     outcome = _run_aux(board, "kanban_decompose", "decompose_task", task_id, payload.author)
     return {
         "ok": bool(outcome.ok), "task_id": outcome.task_id, "reason": outcome.reason,
@@ -1772,7 +1882,7 @@ class _EventTail:
     def _latest(self) -> int:
         """The board's current tail: the cursor a client without one starts from."""
         if self._conn is None:
-            self._conn = kbc.connect(board=self._board)
+            self._conn = _read_conn(board=self._board)
         rows = self._conn.execute(
             "SELECT COALESCE(MAX(id), 0) AS m FROM task_events", ()
         ).fetchall()
@@ -1780,7 +1890,7 @@ class _EventTail:
 
     def _fetch(self, cursor: int) -> tuple[int, list[dict]]:
         if self._conn is None:
-            self._conn = kbc.connect(board=self._board)
+            self._conn = _read_conn(board=self._board)
         rows = self._conn.execute(
             "SELECT id, task_id, run_id, kind, payload, created_at "
             "FROM task_events WHERE id > ? ORDER BY id ASC LIMIT 200",
