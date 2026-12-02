@@ -176,6 +176,7 @@
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.inventory.build_models_payload": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.inventory.load_picker_context": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban._check_dispatcher_presence": 1,
+    "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_board_client.BoardCallError": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_board_client.BoardPolicyError": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_board_client.BoardUnavailable": 1,
     "plugins/kanban/dashboard/plugin_api.py hermes_cli.kanban_board_route": 1,

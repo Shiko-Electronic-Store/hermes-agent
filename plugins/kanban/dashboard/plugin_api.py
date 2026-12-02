@@ -40,6 +40,7 @@ from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
 from hermes_cli import kanban_diagnostics as kd
 from hermes_cli.kanban_db import KANBAN_ATTACHMENT_MAX_BYTES, _collision_free_path, _safe_attachment_name
+from plugins.kanban.dashboard.decision_registrar import create_router as _decision_registrar_create_router
 
 log = logging.getLogger(__name__)
 
@@ -49,7 +50,6 @@ router = APIRouter()
 # production storage. Mounting grants nothing and changes no existing behavior; enabling
 # it (trusted adapters + protected storage/reader) is a separately-approved release
 # prerequisite. See gateway/decision_receipts.py and decision_registrar.py.
-from plugins.kanban.dashboard.decision_registrar import create_router as _decision_registrar_create_router
 router.include_router(_decision_registrar_create_router())
 
 _BOARD_Q = Query(None, description="Kanban board slug (omit for current)")
@@ -121,6 +121,21 @@ def _refuse_in_boundary(what: str) -> None:
     the board root, dispatch); a no-op without a board server."""
     if _boundary_on():
         raise HTTPException(status_code=403, detail=_BOUNDARY_REFUSAL.format(what=what))
+
+
+def _dashboard_force(conn: sqlite3.Connection, *task_ids: str, always_override: bool = False) -> bool:
+    """Preserve operator overrides; let ordinary agent actions use the server's kernel fences."""
+    if not _boundary_on() or _route.principal() == _route.OPERATOR:
+        return True
+    if always_override:
+        return True
+    for tid in task_ids:
+        if not tid:
+            continue
+        task = kanban_db.get_task(conn, tid)
+        if (task is not None and task.status == "running") or kanban_db.in_review_phase(conn, tid):
+            return True
+    return False
 
 
 def _write(conn: sqlite3.Connection, verb: str, *args: Any, pass_board: bool = False, **kwargs: Any) -> Any:
@@ -687,23 +702,25 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
         ok, _reason = _write(conn, "promote_task", task_id, actor="dashboard")
         return bool(ok)
     if current is not None and current.status == "review":
-        return _write(conn, "reopen_review_task", task_id, force=True)
+        return _write(conn, "reopen_review_task", task_id,
+                      force=_dashboard_force(conn, task_id, always_override=True))
     return _set_status_direct(conn, task_id, s)
 
 
 # Status verb dispatch shared by PATCH /tasks/{id} and POST /tasks/bulk: (conn, task_id,
 # payload) -> ok. ``review`` uses request_review (never a block, so it can't trip unblock-loop
-# detection), ``done``, ``blocked`` and ``scheduled`` pass ``force=True``: a dashboard action is a human
-# override of a live worker claim.
+# detection). Force preserves operator overrides and lets the server refuse agent overrides.
 _STATUS_HANDLERS: dict[str, Any] = {
     "done": lambda conn, tid, p: _write(
-        conn, "complete_task", tid, result=p.result, summary=p.summary, metadata=p.metadata, force=True),
+        conn, "complete_task", tid, result=p.result, summary=p.summary, metadata=p.metadata,
+        force=_dashboard_force(conn, tid)),
     "blocked": lambda conn, tid, p: _write(
-        conn, "block_task", tid, reason=getattr(p, "block_reason", None), force=True),
+        conn, "block_task", tid, reason=getattr(p, "block_reason", None), force=_dashboard_force(conn, tid)),
     "scheduled": lambda conn, tid, p: _write(
-        conn, "schedule_task", tid, reason=getattr(p, "block_reason", None), force=True),
+        conn, "schedule_task", tid, reason=getattr(p, "block_reason", None), force=_dashboard_force(conn, tid)),
     "review": lambda conn, tid, p: _write(
-        conn, "request_review", tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None), force=True),
+        conn, "request_review", tid, summary=p.summary, metadata=p.metadata, reviewer=(p.assignee or None),
+        force=_dashboard_force(conn, tid)),
     "ready": lambda conn, tid, p: _drag_to(conn, tid, "ready"),
     "todo": lambda conn, tid, p: _drag_to(conn, tid, "todo"),
     "triage": lambda conn, tid, p: _drag_to(conn, tid, "triage")}
@@ -746,7 +763,7 @@ def _patch_status(conn, task_id: str, payload: UpdateTaskBody, review_assignee_d
     (naming the blocking parent(s) for ``ready``/``done``/``review`` so the UI renders an actionable toast)."""
     s = payload.status
     if s == "archived":
-        ok = _write(conn, "archive_task", task_id, force=True)
+        ok = _write(conn, "archive_task", task_id, force=_dashboard_force(conn, task_id))
     else:
         with _map_errors(400, _StatusRejected, ValueError):
             ok = _apply_status(conn, task_id, s, payload, f"unknown status: {s}")
@@ -953,13 +970,14 @@ def add_link(payload: LinkBody, board: Optional[str] = Query(None)):
 @router.delete("/links")
 def delete_link(parent_id: str = Query(...), child_id: str = Query(...), board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
-        return {"ok": bool(_write(conn, "unlink_tasks", parent_id, child_id, force=True))}
+        return {"ok": bool(_write(conn, "unlink_tasks", parent_id, child_id,
+                                 force=_dashboard_force(conn, parent_id, child_id)))}
 
 
 def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str], entry: dict) -> None:
     """Apply the bulk patch to one task, recording refusals in ``entry`` without aborting the
     remaining ops — except a rejected status verb (``_StatusRejected`` propagates)."""
-    if payload.archive and not _write(conn, "archive_task", tid, force=True):
+    if payload.archive and not _write(conn, "archive_task", tid, force=_dashboard_force(conn, tid)):
         entry.update(ok=False, error="archive refused")
     if payload.status is not None and not payload.archive:
         s = payload.status
@@ -967,7 +985,8 @@ def _bulk_apply_one(conn, tid: str, payload: BulkTaskBody, board: Optional[str],
             entry.update(ok=False, error=_open_parent_refusal(conn, tid, s) or f"transition to {s!r} refused")
     if payload.assignee is not None:
         try:
-            ok = (_write(conn, "reassign_task", tid, payload.assignee or None, reclaim_first=True, force=True) if payload.reclaim_first
+            ok = (_write(conn, "reassign_task", tid, payload.assignee or None, reclaim_first=True,
+                         force=_dashboard_force(conn, tid, always_override=True)) if payload.reclaim_first
                   else _write(conn, "assign_task", tid, payload.assignee or None))
             if not ok:
                 entry.update(ok=False, error="assign refused")
@@ -1123,7 +1142,8 @@ def terminate_run_endpoint(run_id: int, payload: TerminateRunBody, board: Option
         r = _require_run(conn, run_id)
         if r.ended_at is not None:
             raise _conflict(f"run {run_id} already ended")
-        if not _write(conn, "reclaim_task", r.task_id, reason=payload.reason, force=True):
+        if not _write(conn, "reclaim_task", r.task_id, reason=payload.reason,
+                      force=_dashboard_force(conn, r.task_id, always_override=True)):
             raise _conflict(f"cannot terminate run {run_id}: task {r.task_id} is no longer in a reclaimable state")
         return {"ok": True, "run_id": run_id, "task_id": r.task_id}
 
@@ -1139,7 +1159,8 @@ def reclaim_task_endpoint(task_id: str, payload: ReclaimBody, board: Optional[st
     """Release an active worker claim without waiting for the claim TTL
     (``hermes kanban reclaim <task_id> --reason ...``)."""
     with _board_conn(board) as (board, conn):
-        if not _write(conn, "reclaim_task", task_id, reason=payload.reason, force=True):
+        if not _write(conn, "reclaim_task", task_id, reason=payload.reason,
+                      force=_dashboard_force(conn, task_id, always_override=True)):
             raise _conflict(f"cannot reclaim {task_id}: not in a claimable state (not running, or unknown id)")
         return {"ok": True, "task_id": task_id}
 
@@ -1173,7 +1194,7 @@ def reassign_task_endpoint(task_id: str, payload: ReassignBody, board: Optional[
     with _board_conn(board) as (board, conn):
         ok = _write(
             conn, "reassign_task", task_id, payload.profile or None, reclaim_first=bool(payload.reclaim_first),
-            reason=payload.reason, force=True)
+            reason=payload.reason, force=_dashboard_force(conn, task_id, always_override=bool(payload.reclaim_first)))
         if not ok:
             raise _conflict(
                 f"cannot reassign {task_id}: unknown id, or still "
@@ -1921,7 +1942,8 @@ class _EventTail:
     def _run(self, fn, *args):
         if self._executor is None:
             self._executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="kanban-events")
-        return asyncio.get_running_loop().run_in_executor(self._executor, fn, *args)
+        ctx = contextvars.copy_context()
+        return asyncio.get_running_loop().run_in_executor(self._executor, ctx.run, fn, *args)
 
     async def latest(self) -> int:
         return await self._run(self._latest)
@@ -1933,7 +1955,7 @@ class _EventTail:
         if self._executor is None:
             return
         try:
-            await asyncio.get_running_loop().run_in_executor(self._executor, self._close)
+            await asyncio.get_running_loop().run_in_executor(self._executor, contextvars.copy_context().run, self._close)
         except Exception as exc:
             log.warning("Kanban event stream connection cleanup failed: %s", exc)
         finally:
