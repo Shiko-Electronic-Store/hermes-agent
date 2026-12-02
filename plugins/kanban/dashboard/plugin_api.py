@@ -34,7 +34,7 @@ from hermes_cli import kanban_workflow
 from hermes_cli.web_read_coalescing import coalesced_read
 from hermes_cli import kanban_db_connect as kbc
 from hermes_cli import kanban_board_route as _route
-from hermes_cli.kanban_board_client import BoardPolicyError, BoardUnavailable
+from hermes_cli.kanban_board_client import BoardCallError, BoardPolicyError, BoardUnavailable
 from hermes_cli import kanban_db_notify as kbn
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_db_workspace as kbw
@@ -126,7 +126,8 @@ def _refuse_in_boundary(what: str) -> None:
 def _write(conn: sqlite3.Connection, verb: str, *args: Any, pass_board: bool = False, **kwargs: Any) -> Any:
     """One registered kanban write (``kanban_board_server.VERBS``). Without a board server: the kernel
     function on ``conn``, exactly as before (``pass_board`` adds the kernel's own ``board=`` argument).
-    With one: a request to the server for this request's board; a policy refusal is a 403."""
+    With one: a request to the server for this request's board; a policy refusal is a 403, a request
+    the server rejects as malformed or too large (no kernel exception to rebuild) a 400 / 413."""
     board = _REQUEST_BOARD.get()
     if not _boundary_on():
         if pass_board:
@@ -138,6 +139,9 @@ def _write(conn: sqlite3.Connection, verb: str, *args: Any, pass_board: bool = F
         raise HTTPException(status_code=403, detail=f"{exc}. {_POLICY_HINT}")
     except BoardUnavailable as exc:
         raise HTTPException(status_code=503, detail=f"kanban board server unavailable: {exc}")
+    except BoardCallError as exc:
+        too_large = "exceeds" in str(exc) and "limit" in str(exc)
+        raise HTTPException(status_code=413 if too_large else 400, detail=f"kanban board server: {exc}")
 
 
 def _read_conn(board: Optional[str] = None) -> sqlite3.Connection:
@@ -589,8 +593,9 @@ async def _store_attachment_via_server(conn, task_id: str, file: UploadFile, upl
             raise HTTPException(
                 status_code=413, detail=f"attachment exceeds {KANBAN_ATTACHMENT_MAX_BYTES // (1024 * 1024)} MB limit")
     try:
-        att_id = _write(conn, "store_attachment_bytes", task_id, file.filename or "", bytes(data),
-                        content_type=file.content_type, uploaded_by=(uploaded_by or "dashboard"))
+        att_id = await asyncio.to_thread(
+            _write, conn, "store_attachment_bytes", task_id, file.filename or "", bytes(data),
+            content_type=file.content_type, uploaded_by=(uploaded_by or "dashboard"))
     except kanban_db.AttachmentTooLarge as exc:
         raise HTTPException(status_code=413, detail=str(exc))
     att = kanban_db.get_attachment(conn, att_id)
@@ -678,6 +683,9 @@ def _drag_to(conn, task_id: str, s: str) -> bool:
     current = kanban_db.get_task(conn, task_id) if s != "triage" else None
     if s == "ready" and current and current.status in ("blocked", "scheduled"):
         return _write(conn, "unblock_task", task_id)
+    if s == "ready" and current and current.status == "todo" and _boundary_on():
+        ok, _reason = _write(conn, "promote_task", task_id, actor="dashboard")
+        return bool(ok)
     if current is not None and current.status == "review":
         return _write(conn, "reopen_review_task", task_id, force=True)
     return _set_status_direct(conn, task_id, s)
@@ -1392,8 +1400,9 @@ def get_task_log(task_id: str, tail: Optional[int] = Query(None, ge=1, le=2_000_
 @router.post("/dispatch")
 def dispatch(dry_run: bool = Query(False), max_n: int = Query(8, alias="max"), board: Optional[str] = Query(None)):
     """Dispatch nudge so the UI doesn't wait out the 60 s dispatcher tick. With a board server it
-    dispatches on its own tick, so this is refused (403)."""
-    _refuse_in_boundary("dispatch")
+    dispatches on its own tick, so the nudge is a no-op that says so."""
+    if _boundary_on():
+        return {"skipped": True, "reason": "the kanban board server dispatches on its own tick"}
     with _board_conn(board) as (board, conn):
         result = kbd.dispatch_once(conn, dry_run=dry_run, max_spawn=max_n, board=board)
         try:

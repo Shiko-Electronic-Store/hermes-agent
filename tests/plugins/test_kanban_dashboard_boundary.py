@@ -249,7 +249,6 @@ def test_writes_without_a_server_verb_are_refused(conn, board_server, api, as_ag
     refused = [
         api.patch(f"{API}/tasks/{tid}", json={"status": "todo"}),  # direct status move
         api.delete(f"{API}/tasks/{tid}"),
-        api.post(f"{API}/dispatch"),
         api.post(f"{API}/boards", json={"slug": "beta"}),
         api.post(f"{API}/boards/default/switch"),
         api.delete(f"{API}/boards/default"),
@@ -260,6 +259,32 @@ def test_writes_without_a_server_verb_are_refused(conn, board_server, api, as_ag
     assert all("not available through the board server" in r.json()["detail"] for r in refused)
     assert kb.get_task(conn, tid) is not None
     assert not kb.board_exists("beta")
+    # The dispatch nudge is a no-op: the board server dispatches on its own tick.
+    nudge = api.post(f"{API}/dispatch")
+    assert nudge.status_code == 200 and nudge.json()["skipped"] is True
+
+
+@pytest.mark.parametrize("as_agent", [True, False], ids=["agent", "operator"])
+def test_todo_to_ready_drag_promotes_through_the_server(conn, board_server, api, as_agent):
+    tid = kb.create_task(conn, title="t", assignee="dev", triage=False)
+    conn.execute("UPDATE tasks SET status = 'todo' WHERE id = ?", (tid,))
+    conn.commit()
+    board_server(as_agent=as_agent)
+    resp = api.patch(f"{API}/tasks/{tid}", json={"status": "ready"})
+    assert resp.status_code == 200, resp.text
+    assert _status(conn, tid) == "ready"
+    assert "promoted_manual" in {e.kind for e in kb.list_events(conn, tid)}
+
+
+def test_server_rejected_upload_is_a_413_not_a_500(conn, board_server, api, monkeypatch):
+    tid = kb.create_task(conn, title="t", assignee="dev")
+    real = bs.BoardServerConfig
+    monkeypatch.setattr(bs, "BoardServerConfig", lambda **kw: real(**kw, max_attachment_bytes=1024 * 1024))
+    board_server(as_agent=True)
+    resp = api.post(f"{API}/tasks/{tid}/attachments",
+                    files={"file": ("big.bin", b"x" * (3 * 1024 * 1024), "application/octet-stream")})
+    assert resp.status_code == 413, resp.text
+    assert kb.list_attachments(conn, tid) == []
 
 
 def test_without_a_board_server_nothing_changes(conn, api):
