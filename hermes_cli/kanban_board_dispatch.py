@@ -41,6 +41,7 @@ logger = logging.getLogger(__name__)
 TOKEN_FD_ENV = "HERMES_KANBAN_RUN_TOKEN_FD"
 OWNER_HOME_ENV = "HERMES_KANBAN_OWNER_HOME"
 FIRST_TICK_DELAY_S = 5.0
+MAX_DISPATCH_INTERVAL_S = min(86400.0, float(threading.TIMEOUT_MAX))
 # Host plumbing a worker client may inherit from the board server (nothing that names an identity).
 _PLUMBING_ENV = ("PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "PYTHONPATH", "PYTHONHOME",
                  "HERMES_KANBAN_HOME", "HERMES_KANBAN_BUSY_TIMEOUT_MS")
@@ -388,7 +389,7 @@ def _finite(value: Any) -> bool:
 
 
 def _safe_wait(value: Any) -> float:
-    return min(max(float(value), 1.0), 86400.0, threading.TIMEOUT_MAX) if _finite(value) else 60.0
+    return min(max(float(value), 1.0), MAX_DISPATCH_INTERVAL_S) if _finite(value) else 60.0
 
 
 def _bound_spawn(conn, dispatch_settings: Optional[dict[str, Any]] = None):
@@ -427,8 +428,8 @@ def validate_dispatch_settings(settings: dict[str, Any]) -> list[str]:
         if (isinstance(value, bool) and bool not in types) or not isinstance(value, types):
             problems.append(f"dispatch.{key} must be {' or '.join(t.__name__ for t in types)}")
         elif key == "dispatch_interval_seconds" and (
-                not _finite(value) or not 1 <= value <= min(86400 * 365, threading.TIMEOUT_MAX)):
-            problems.append("dispatch.dispatch_interval_seconds must be finite, at least 1 and at most one year")
+                not _finite(value) or not 1 <= value <= MAX_DISPATCH_INTERVAL_S):
+            problems.append("dispatch.dispatch_interval_seconds must be finite, at least 1 and at most one day")
         elif key == "agent_hermes_home" and not _absolute_home(value):
             problems.append("dispatch.agent_hermes_home must be an absolute non-empty path without '..'")
         elif key == "assignee_homes":

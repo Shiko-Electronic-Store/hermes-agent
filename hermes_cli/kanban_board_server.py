@@ -1181,11 +1181,19 @@ def _posix_acl_agent_writable(path_or_fd: str | Path | int, st: os.stat_result,
         raise ConfigError(f"unrecognized POSIX ACL format for {path_or_fd}")
     entries = list(struct.iter_unpack("<HHI", acl[4:]))
     tags = {0x01, 0x02, 0x04, 0x08, 0x10, 0x20}
-    if not entries or any(tag not in tags or perm & ~0x07 for tag, perm, _ in entries):
+    if not entries or any(tag not in tags or perm & ~0x07
+                          or (tag in {0x01, 0x04, 0x10, 0x20} and identity != 0xFFFFFFFF)
+                          for tag, perm, identity in entries):
         raise ConfigError(f"unrecognized POSIX ACL format for {path_or_fd}")
     masks = [perm for tag, perm, _ in entries if tag == 0x10]
-    if len(masks) > 1:
+    if len(masks) > 1 or any(sum(tag == required for tag, _, _ in entries) != 1
+                             for required in (0x01, 0x04, 0x20)):
         raise ConfigError(f"unrecognized POSIX ACL format for {path_or_fd}")
+    for named_tag in (0x02, 0x08):
+        identities = [identity for tag, _, identity in entries if tag == named_tag]
+        if identities and (len(masks) != 1 or 0xFFFFFFFF in identities
+                           or len(set(identities)) != len(identities)):
+            raise ConfigError(f"unrecognized POSIX ACL format for {path_or_fd}")
     mask = masks[0] if masks else 0x07
     for tag, perm, identity in entries:
         if tag == 0x20 and perm & 0x02:

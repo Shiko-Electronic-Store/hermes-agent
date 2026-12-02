@@ -730,6 +730,9 @@ def _acl(*entries):
     return struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *entry) for entry in entries)
 
 
+_ACL_BASE_ENTRIES = [(0x01, 7, 0xFFFFFFFF), (0x04, 5, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF)]
+
+
 @pytest.fixture
 def posix_tree(monkeypatch):
     """Portable lstat/readlink model, exercising the real walker even on Windows."""
@@ -800,11 +803,15 @@ def test_portable_walker_refuses_dotdot_beyond_a_missing_component(posix_tree):
 
 
 @pytest.mark.parametrize("entries, writable", [
-    ([(0x02, 6, 42001), (0x10, 7, 0)], True),
-    ([(0x08, 6, 42002), (0x10, 7, 0)], True),
-    ([(0x04, 6, 0), (0x10, 7, 0)], True),
-    ([(0x02, 6, 42001), (0x08, 6, 42002), (0x10, 5, 0)], False),
-    ([(0x20, 2, 0), (0x10, 0, 0)], True),
+    ([*_ACL_BASE_ENTRIES, (0x02, 6, 42001), (0x10, 7, 0xFFFFFFFF)], True),
+    ([*_ACL_BASE_ENTRIES, (0x08, 6, 42002), (0x10, 7, 0xFFFFFFFF)], True),
+    ([(0x01, 7, 0xFFFFFFFF), (0x04, 6, 0xFFFFFFFF), (0x20, 0, 0xFFFFFFFF),
+      (0x10, 7, 0xFFFFFFFF)], True),
+    ([*_ACL_BASE_ENTRIES, (0x02, 6, 42001), (0x08, 6, 42002), (0x10, 5, 0xFFFFFFFF)], False),
+    ([(0x01, 7, 0xFFFFFFFF), (0x04, 5, 0xFFFFFFFF), (0x20, 2, 0xFFFFFFFF),
+      (0x10, 0, 0xFFFFFFFF)], True),
+    (_ACL_BASE_ENTRIES, False),
+    ([*_ACL_BASE_ENTRIES, (0x02, 4, 42001), (0x08, 4, 42001), (0x10, 7, 0xFFFFFFFF)], False),
 ])
 def test_posix_acl_write_grants_respect_mask(monkeypatch, entries, writable):
     st = SimpleNamespace(st_gid=42002)
@@ -823,11 +830,50 @@ def test_posix_acl_write_grants_respect_mask(monkeypatch, entries, writable):
 
 
 @pytest.mark.parametrize("acl", [b"", b"abc", struct.pack("<I", 2), struct.pack("<I", 3), struct.pack("<I", 2) + b"x",
-                               _acl((0x80, 7, 0)), _acl((0x10, 7, 0), (0x10, 5, 0))])
+                               _acl(*_ACL_BASE_ENTRIES, (0x80, 7, 0)),
+                               _acl(*_ACL_BASE_ENTRIES, (0x10, 7, 0xFFFFFFFF), (0x10, 5, 0xFFFFFFFF)),
+                               _acl(*_ACL_BASE_ENTRIES, (0x02, 8, 42001), (0x10, 7, 0xFFFFFFFF)),
+                               _acl((0x02, 4, 42001))])
 def test_malformed_posix_acl_fails_closed(monkeypatch, acl):
     monkeypatch.setattr(bs.os, "getxattr", lambda *_a, **_k: acl, raising=False)
     with pytest.raises(bs.ConfigError, match="unrecognized POSIX ACL format"):
         bs._posix_acl_agent_writable("node", SimpleNamespace(st_gid=0), frozenset({42001}), set())
+
+
+@pytest.mark.parametrize("tag", [0x01, 0x04, 0x20])
+@pytest.mark.parametrize("count", [0, 2])
+def test_posix_acl_requires_exactly_one_of_each_mandatory_entry(monkeypatch, tag, count):
+    entries = [entry for entry in _ACL_BASE_ENTRIES if entry[0] != tag]
+    entries += [(tag, 7, 0xFFFFFFFF)] * count
+    # A write grant must not bypass validation of a later structural violation.
+    acl = _acl((0x02, 6, 42001), (0x10, 7, 0xFFFFFFFF), *entries)
+    monkeypatch.setattr(bs.os, "getxattr", lambda *_a, **_k: acl, raising=False)
+    with pytest.raises(bs.ConfigError, match="^unrecognized POSIX ACL format for node$"):
+        bs._posix_acl_agent_writable("node", SimpleNamespace(st_gid=0), frozenset({42001}), set())
+
+
+@pytest.mark.parametrize("tag", [0x02, 0x08])
+@pytest.mark.parametrize("violation", ["missing_mask", "duplicate_identity", "undefined_identity"])
+def test_posix_acl_rejects_invalid_named_entries(monkeypatch, tag, violation):
+    entries = [*_ACL_BASE_ENTRIES, (tag, 4, 42001)]
+    if violation != "missing_mask":
+        entries.append((0x10, 7, 0xFFFFFFFF))
+    if violation == "duplicate_identity":
+        entries.append((tag, 6, 42001))
+    elif violation == "undefined_identity":
+        entries.append((tag, 4, 0xFFFFFFFF))
+    monkeypatch.setattr(bs.os, "getxattr", lambda *_a, **_k: _acl(*entries), raising=False)
+    with pytest.raises(bs.ConfigError, match="^unrecognized POSIX ACL format for node$"):
+        bs._posix_acl_agent_writable("node", SimpleNamespace(st_gid=0), frozenset({42001}), {42001})
+
+
+@pytest.mark.parametrize("tag", [0x01, 0x04, 0x10, 0x20])
+def test_posix_acl_requires_undefined_id_for_unnamed_entries(monkeypatch, tag):
+    entries = [*_ACL_BASE_ENTRIES, (0x10, 7, 0xFFFFFFFF)]
+    acl = _acl(*[(t, perm, 0 if t == tag else identity) for t, perm, identity in entries])
+    monkeypatch.setattr(bs.os, "getxattr", lambda *_a, **_k: acl, raising=False)
+    with pytest.raises(bs.ConfigError, match="^unrecognized POSIX ACL format for node$"):
+        bs._posix_acl_agent_writable("node", SimpleNamespace(st_gid=0), frozenset(), set())
 
 
 @pytest.mark.parametrize("error, absent", [(errno.EACCES, False), (errno.EIO, False),
@@ -852,7 +898,7 @@ def test_location_uses_acl_instead_of_group_mask_mode_bits(tmp_path, monkeypatch
     node.chmod(0o770)  # these group bits may represent ACL_MASK, not ACL_GROUP_OBJ
     monkeypatch.setattr(bs, "_agent_gids", lambda _: {node.stat().st_gid, 42002})
     identity = 42001 if tag == 0x02 else 42002
-    data = _acl((0x01, 7, 0), (0x04, 5, 0), (0x20, 0, 0), (0x10, mask, 0))
+    data = _acl(*_ACL_BASE_ENTRIES, (0x10, mask, 0xFFFFFFFF))
     if tag != 0x04:
         data += struct.pack("<HHI", tag, 6, identity)
     monkeypatch.setattr(bs, "_posix_acl_access", lambda path: data if Path(path) == node else None)
@@ -897,7 +943,8 @@ def test_control_descendants_are_checked(control_home, tmp_path, monkeypatch, re
         monkeypatch.setattr(bs.os, "lstat", agent_owned)
     if unsafe == "acl_write":
         monkeypatch.setattr(bs, "_posix_acl_access", lambda path:
-                            _acl((0x02, 6, 42001)) if Path(path) == node else None)
+                            _acl(*_ACL_BASE_ENTRIES, (0x02, 6, 42001), (0x10, 7, 0xFFFFFFFF))
+                            if Path(path) == node else None)
     with pytest.raises(bs.ConfigError):
         bs.check_board_locations(_safe_config())
 
@@ -1088,7 +1135,8 @@ def test_serve_checks_locations_before_binding(monkeypatch, tmp_path):
 
 
 @pytest.mark.parametrize("settings", [
-    {"dispatch_interval_seconds": value} for value in [1e100, float("inf"), float("nan"), 0, -1, True]
+    {"dispatch_interval_seconds": value}
+    for value in [86401, 172800, 1e100, float("inf"), float("nan"), 0, -1, True]
 ] + [{"agent_hermes_home": value} for value in ["", "relative", "/a/../b", 42, None]] + [
     {"assignee_homes": {"": "/home/agent"}}, {"assignee_homes": {"../bad": "/home/agent"}},
     {"assignee_homes": {"Mixed": "/home/agent"}}, {"assignee_homes": {1: "/home/agent"}},
@@ -1097,15 +1145,35 @@ def test_serve_checks_locations_before_binding(monkeypatch, tmp_path):
     {"assignee_homes": []}, {"assignee_homes": None},
 ])
 def test_direct_config_rejects_invalid_dispatch_settings(settings):
+    assert kbdisp.validate_dispatch_settings(settings)
     with pytest.raises(bs.ConfigError, match="dispatch"):
         bs.BoardServerConfig(operator_uids=frozenset({41001}), agent_uids=frozenset({42001}), dispatch=settings)
 
 
 def test_direct_config_accepts_home_settings_and_interval_bounds(tmp_path):
     settings = {"agent_hermes_home": str(tmp_path), "assignee_homes": {"default": str(tmp_path / "agent")},
-                "dispatch_interval_seconds": min(86400 * 365, threading.TIMEOUT_MAX)}
+                "dispatch_interval_seconds": 86400}
+    assert not kbdisp.validate_dispatch_settings(settings)
     config = bs.BoardServerConfig(operator_uids=frozenset({41001}), agent_uids=frozenset({42001}), dispatch=settings)
     assert config.dispatch == settings
+
+
+def test_one_day_dispatch_interval_reaches_event_wait_unchanged(monkeypatch):
+    config = bs.BoardServerConfig(operator_uids=frozenset({41001}), agent_uids=frozenset({42001}),
+                                  dispatch={"dispatch_interval_seconds": 86400})
+    dispatcher = object.__new__(kbdisp.BoardDispatcher)
+    dispatcher.settings = SimpleNamespace(interval=config.dispatch["dispatch_interval_seconds"])
+    waits = []
+
+    class Stop:
+        def wait(self, delay):
+            waits.append(delay)
+            return len(waits) == 2
+
+    dispatcher.stop = Stop()
+    monkeypatch.setattr(dispatcher, "tick", lambda: None)
+    dispatcher.run()
+    assert waits == [kbdisp.FIRST_TICK_DELAY_S, 86400]
 
 
 @pytest.mark.parametrize("interval", [1e100, float("inf"), float("nan"), -1, "invalid", 10**1000])
@@ -1118,7 +1186,7 @@ def test_run_never_passes_an_unsafe_delay_to_event_wait(monkeypatch, interval):
 
     class Stop:
         def wait(self, delay):
-            assert 1 <= delay <= min(86400, threading.TIMEOUT_MAX)
+            assert 1 <= delay <= kbdisp.MAX_DISPATCH_INTERVAL_S
             waits.append(delay)
             return len(waits) == 3
 
