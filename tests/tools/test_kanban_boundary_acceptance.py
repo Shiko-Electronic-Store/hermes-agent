@@ -328,7 +328,9 @@ def test_live_agent_preserves_explicit_task(live_server, monkeypatch, capsys):
     before = tuple(
         server.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
     )
-    event_count = server.conn.execute("SELECT COUNT(*) FROM task_events").fetchone()[0]
+    events_before = server.conn.execute(
+        "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", (task_id,)
+    ).fetchall()
     _agent_identity(monkeypatch, server)
     monkeypatch.setattr(
         acceptance, "_write_refused", lambda *_: "simulated EACCES (single uid)"
@@ -336,7 +338,7 @@ def test_live_agent_preserves_explicit_task(live_server, monkeypatch, capsys):
     assert acceptance.main(_live_args(server, "agent", "--task-id", task_id)) == 0
     checks = _checks(capsys)
     _passing(checks, REFUSALS | {"db_matches_socket_board"})
-    assert not any(name.startswith("probe_") for name in checks)
+    _passing(checks, {"probe_archive_task", "probe_delete_archived_task"})
     assert (
         tuple(
             server.conn.execute("SELECT * FROM tasks WHERE id=?", (task_id,)).fetchone()
@@ -344,9 +346,12 @@ def test_live_agent_preserves_explicit_task(live_server, monkeypatch, capsys):
         == before
     )
     assert (
-        server.conn.execute("SELECT COUNT(*) FROM task_events").fetchone()[0]
-        == event_count
+        server.conn.execute(
+            "SELECT * FROM task_events WHERE task_id = ? ORDER BY id", (task_id,)
+        ).fetchall()
+        == events_before
     )
+    assert server.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
 
 
 @requires_posix
@@ -562,6 +567,33 @@ def test_live_agent_rejects_unrelated_snapshot(
     )
 
 
+@requires_posix
+def test_live_agent_rejects_snapshot_containing_explicit_task(
+    live_server, monkeypatch, capsys
+):
+    server = live_server
+    task_id = acceptance._create_probe(_target(server), "agent").task_id
+    before = acceptance._task_snapshot(_target(server), task_id)
+    # This snapshot contains the explicit task, but cannot contain a fresh probe.
+    with _readonly_db(server) as snapshot:
+        _agent_identity(monkeypatch, server)
+        assert (
+            acceptance.main(
+                _live_args(
+                    server, "agent", "--task-id", task_id, "--db-path", str(snapshot)
+                )
+            )
+            == 1
+        )
+    checks = _checks(capsys, 1)
+    assert checks["db_matches_socket_board"]["status"] == "fail"
+    assert checks["direct_sqlite_write_refused"]["status"] == "skip"
+    assert not (REFUSALS & checks.keys())
+    _passing(checks, {"probe_archive_task", "probe_delete_archived_task"})
+    assert acceptance._task_snapshot(_target(server), task_id) == before
+    assert server.conn.execute("SELECT COUNT(*) FROM tasks").fetchone()[0] == 1
+
+
 @requires_nonroot
 def test_real_dac_refuses_writes_with_wal_keeper(live_server):
     with _readonly_db(live_server) as path:
@@ -676,6 +708,93 @@ def audit_db(tmp_path):
             "INSERT INTO board_event_actors VALUES (1, 'operator:123');"
         )
         yield path, conn
+
+
+@pytest.mark.parametrize("snapshot", [False, True])
+def test_explicit_task_requires_fresh_probe_without_posix(
+    audit_db, tmp_path, monkeypatch, capsys, snapshot
+):
+    path, conn = audit_db
+    conn.commit()
+    # The explicit task exists before the protected snapshot is taken.
+    before = acceptance._task_snapshot(
+        acceptance.ProbeTarget(None, "default", path, 1), "probe"
+    )
+    db_path = path
+    if snapshot:
+        db_path = tmp_path / "snapshot.db"
+        with contextlib.closing(sqlite3.connect(db_path)) as dest:
+            conn.backup(dest)
+    calls = []
+
+    def call(verb, *args, **kwargs):
+        calls.append((verb, args))
+        if verb == "whoami":
+            return {"principal": "agent", "uid": 123}
+        if verb == "create_task":
+            conn.execute(
+                "INSERT INTO tasks VALUES ('fresh', 'blocked', ?)",
+                (kwargs["idempotency_key"],),
+            )
+            conn.commit()
+            return "fresh"
+        assert args == ("fresh",), "cleanup must never target the explicit task"
+        if verb == "archive_task":
+            conn.execute("UPDATE tasks SET status = 'archived' WHERE id = ?", args)
+        elif verb == "delete_archived_task":
+            conn.execute("DELETE FROM tasks WHERE id = ? AND status = 'archived'", args)
+        else:
+            pytest.fail(f"unexpected verb: {verb}")
+        conn.commit()
+        return True
+
+    target = acceptance.ProbeTarget(SimpleNamespace(call=call), "default", db_path, 1)
+    refusals = []
+    monkeypatch.setattr(acceptance, "posix_supported", lambda: True)
+    monkeypatch.setattr(
+        acceptance, "os", SimpleNamespace(getuid=lambda: 123, geteuid=lambda: 123)
+    )
+    monkeypatch.setattr(
+        acceptance,
+        "_live",
+        lambda args, report: acceptance._live_agent(args, report, target),
+    )
+    monkeypatch.setattr(acceptance, "_read_ok", lambda *_: "verified separately")
+    monkeypatch.setattr(acceptance, "_write_refused", lambda *_: "verified separately")
+    monkeypatch.setattr(
+        acceptance,
+        "_agent_refusals",
+        lambda _r, _t, task, review: refusals.append((task, review)),
+    )
+    code = int(snapshot)
+    assert (
+        acceptance.main(
+            [
+                "--mode",
+                "agent",
+                "--task-id",
+                "probe",
+                "--db-path",
+                str(db_path),
+                "--json",
+            ]
+        )
+        == code
+    )
+    checks = _checks(capsys, code)
+    assert checks["db_matches_socket_board"]["status"] == (
+        "fail" if snapshot else "pass"
+    )
+    assert refusals == ([] if snapshot else [("probe", None)])
+    _passing(checks, {"probe_archive_task", "probe_delete_archived_task"})
+    assert [verb for verb, _args in calls].count("create_task") == 1
+    assert (
+        acceptance._task_snapshot(
+            acceptance.ProbeTarget(None, "default", path, 1), "probe"
+        )
+        == before
+    )
+    assert conn.execute("SELECT id FROM tasks").fetchall() == [("probe",)]
 
 
 @pytest.mark.parametrize("new_event", [None, "comment"])
@@ -812,8 +931,14 @@ def test_delayed_publication_stops_before_isolated_cleanup(
 
 @pytest.mark.parametrize("caught_inside_home", [False, True])
 def test_isolated_cleanup_preserves_running_thread(
-    lifecycle_backend, caught_inside_home
+    lifecycle_backend, monkeypatch, caught_inside_home
 ):
+    route = sys.modules["hermes_cli.kanban_board_route"]
+    monkeypatch.setenv("HERMES_HOME", "caller-home")
+    monkeypatch.setenv("HERMES_KANBAN_HOME", "caller-kanban-home")
+    # Register every environment change so pytest restores it after the join.
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(route, "_PRINCIPAL_CACHE", {"caller": "principal"})
     release, exited = threading.Event(), threading.Event()
     threads = []
 
@@ -827,8 +952,11 @@ def test_isolated_cleanup_preserves_running_thread(
     lifecycle_backend.serve = serve
     root = None
     try:
-        with pytest.raises(RuntimeError, match="preserved home") as caught:
+        with pytest.raises(
+            acceptance._ServerStillRunning, match="preserved isolated env and home"
+        ) as caught:
             with acceptance._isolated_home() as root:
+                route._PRINCIPAL_CACHE["isolated"] = str(root)
                 context = (
                     pytest.raises(RuntimeError, match="preserved home")
                     if caught_inside_home
@@ -839,11 +967,16 @@ def test_isolated_cleanup_preserves_running_thread(
                         pytest.fail("hung startup must fail")
         assert str(root) in str(caught.value)
         assert root.is_dir()
+        assert any(thread.is_alive() for thread in threads)
+        assert os.environ["HERMES_HOME"] == str(root / "h")
+        assert os.environ["HERMES_KANBAN_HOME"] == str(root / "k")
+        assert route._PRINCIPAL_CACHE == {"isolated": str(root)}
     finally:
         release.set()
         assert exited.wait(2)
         for thread in threads:
             thread.join(2)
+            assert not thread.is_alive()
         if root is not None:
             shutil.rmtree(root)
 
@@ -943,10 +1076,16 @@ def test_hung_server_preserves_home(monkeypatch, caught_inside_home):
         finally:
             exited.set()
 
+    from hermes_cli import kanban_board_route as route
+
+    monkeypatch.setattr(os, "environ", os.environ.copy())
+    monkeypatch.setattr(route, "_PRINCIPAL_CACHE", route._PRINCIPAL_CACHE.copy())
     monkeypatch.setattr(bs, "serve", hung)
     root = None
     try:
-        with pytest.raises(RuntimeError, match="preserved home") as caught:
+        with pytest.raises(
+            acceptance._ServerStillRunning, match="preserved isolated env and home"
+        ) as caught:
             with acceptance._isolated_home() as root:
                 context = (
                     pytest.raises(RuntimeError, match="preserved home")

@@ -343,7 +343,9 @@ def _create_probe(target: ProbeTarget, mode: str, probe: Probe | None = None) ->
     return probe
 
 
-def _db_matches_socket_board(target, task_id, marker=None, review_task_id=None):
+def _db_matches_socket_board(
+    target, task_id, marker=None, review_task_id=None, explicit_task_id=None
+):
     with contextlib.closing(_readonly(target.db_path, target.timeout)) as conn:
         if marker is not None:
             row = conn.execute(
@@ -353,7 +355,7 @@ def _db_matches_socket_board(target, task_id, marker=None, review_task_id=None):
                 raise AssertionError(
                     f"DB does not contain socket probe {task_id}/{marker}"
                 )
-        for explicit_id in (task_id, review_task_id):
+        for explicit_id in (task_id, explicit_task_id, review_task_id):
             if explicit_id is not None and conn.execute(
                 "SELECT id FROM tasks WHERE id = ?", (explicit_id,)
             ).fetchone() != (explicit_id,):
@@ -418,17 +420,16 @@ def _live_agent(args, report, target: ProbeTarget):
         return
     if not report.check("whoami_agent", lambda: _identity(target.client, "agent", uid)):
         return  # A misclassified operator must not send potentially destructive probes.
-    context = (
-        _live_probe(report, target, "agent", {})
-        if args.task_id is None
-        else contextlib.nullcontext(None)
-    )
-    with context as probe:
-        task_id = probe.task_id if probe is not None else args.task_id
+    with _live_probe(report, target, "agent", {}) as probe:
+        target_task_id = args.task_id if args.task_id is not None else probe.task_id
         if not report.check(
             "db_matches_socket_board",
             lambda: _db_matches_socket_board(
-                target, task_id, probe.marker if probe else None, args.review_task_id
+                target,
+                probe.task_id,
+                probe.marker,
+                review_task_id=args.review_task_id,
+                explicit_task_id=args.task_id,
             ),
         ):
             report.skip(
@@ -443,7 +444,7 @@ def _live_agent(args, report, target: ProbeTarget):
             "direct_sqlite_write_refused",
             lambda: _write_refused(target.db_path, target.timeout),
         )
-        _agent_refusals(report, target, task_id, args.review_task_id)
+        _agent_refusals(report, target, target_task_id, args.review_task_id)
 
 
 def _complete(target, task_id, *, label="acceptance probe", **kwargs):
@@ -676,6 +677,11 @@ def _isolated_home() -> Iterator[Path]:
         preserve = True
         raise
     finally:
+        threads = _HOME_SERVER_THREADS.pop(root)
+        if any(thread.is_alive() for thread in threads):
+            raise _ServerStillRunning(
+                f"board server did not stop; preserved isolated env and home {root}"
+            )
         for key, value in saved.items():
             if value is None:
                 os.environ.pop(key, None)
@@ -684,11 +690,6 @@ def _isolated_home() -> Iterator[Path]:
         if route is not None and cache is not None:
             route._PRINCIPAL_CACHE.clear()
             route._PRINCIPAL_CACHE.update(cache)
-        threads = _HOME_SERVER_THREADS.pop(root)
-        if any(thread.is_alive() for thread in threads):
-            raise _ServerStillRunning(
-                f"board server did not stop; preserved home {root}"
-            )
         if not preserve:
             shutil.rmtree(root)
 
