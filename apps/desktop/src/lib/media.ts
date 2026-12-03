@@ -452,13 +452,24 @@ export async function downloadGatewayMediaFile(
   }
 
   const conn = $connection.get()
-  const owner = origin.owner ?? { connectionId: conn?.connectionId, profile: origin.profile ?? conn?.profile }
+
+  const session =
+    origin.sessionId && !origin.owner && !origin.profile ? sessionFileOwnerScope(origin.sessionId) : null
+
+  const owner =
+    origin.owner ?? session ?? { connectionId: conn?.connectionId, profile: origin.profile ?? conn?.profile }
+
+  const connectionId = owner.connectionId ?? conn?.connectionId
+  const profile = owner.profile ?? origin.profile ?? conn?.profile
+
+  const sendSessionId =
+    origin.sessionId && (origin.owner || origin.profile || session) ? origin.sessionId : undefined
 
   return window.hermesDesktop.saveGatewayFile({
-    ...(owner.connectionId ? { connectionId: owner.connectionId } : {}),
+    ...(connectionId ? { connectionId } : {}),
     path,
-    ...(owner.profile ? { profile: owner.profile } : {}),
-    ...(origin.sessionId ? { sessionId: origin.sessionId } : {}),
+    ...(profile ? { profile } : {}),
+    ...(sendSessionId ? { sessionId: sendSessionId } : {}),
     suggestedName:
       origin.suggestedName ||
       mediaName(path).replace(/(?:%[0-9a-f]{2})+/gi, encoded => {

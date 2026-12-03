@@ -2,6 +2,10 @@ import { type ReactNode, type RefObject, useLayoutEffect, useRef } from 'react'
 
 const GROUP = '[data-slot="aui_message-group"]'
 const PROMPT = '[data-slot="aui_user-message-root"]'
+const RESPONSE_GROUP = '[data-slot="aui_response-group"]'
+// Stay well below macOS Retina 2x Metal maxTextureDimension2D (16,384 physical px = 8,192 CSS px).
+const MAX_CLIP_HOST_HEIGHT = 2048
+const MAX_CLIP_LEAF_HEIGHT = 6144
 // Registered as a non-inherited <length> in styles.css. That registration is
 // load-bearing: this is written once per scroll frame onto elements that are
 // whole turns, and an unregistered property forces Blink to restyle every
@@ -103,9 +107,28 @@ function observeStickyPromptClip(viewport: HTMLElement, content: HTMLElement) {
 
         const rect = element.getBoundingClientRect()
 
-        if (rect.height > 0 && rect.top < exclusionBottom) {
-          next.set(element, Math.min(rect.height, exclusionBottom - rect.top))
+        if (rect.height <= 0 || rect.top >= exclusionBottom) {
+          return
         }
+
+        // Split oversized turn containers (e.g. a long aui_response-group or tool-heavy
+        // assistant turn) so macOS Retina/Metal texture limits (8,192 CSS px @ 2x) never
+        // rasterize an entire wrapper into a solid white rectangle underneath the prompt.
+        if ((element.matches(RESPONSE_GROUP) || rect.height > MAX_CLIP_HOST_HEIGHT) && element.children.length > 0) {
+          for (const child of element.children) {
+            if (child instanceof HTMLElement && child.getBoundingClientRect().bottom > viewportTop) {
+              collect(child)
+            }
+          }
+
+          return
+        }
+
+        if (element.children.length === 0 && rect.height > MAX_CLIP_LEAF_HEIGHT) {
+          return
+        }
+
+        next.set(element, Math.min(rect.height, exclusionBottom - rect.top))
       }
 
       for (const group of visible) {

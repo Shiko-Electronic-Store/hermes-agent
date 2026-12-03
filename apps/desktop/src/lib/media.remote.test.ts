@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
+import { setSessionOwnerResolver } from '@/api/client'
 import { $connection } from '@/store/session'
 
 import {
@@ -376,6 +377,7 @@ describe('downloadGatewayMediaFile', () => {
   })
 
   afterEach(() => {
+    setSessionOwnerResolver(null)
     vi.unstubAllGlobals()
     $connection.set(null)
   })
@@ -391,6 +393,35 @@ describe('downloadGatewayMediaFile', () => {
       path: 'file:///Users/me/project/a%20b.md',
       profile: 'docker-gw',
       suggestedName: 'a b.md'
+    })
+  })
+
+  it('routes session-scoped downloads to the session owner profile instead of the foreground profile', async () => {
+    $connection.set({ connectionId: 'work-ssh', mode: 'remote', profile: 'orchestrator' } as never)
+    setSessionOwnerResolver(sid => (sid === 'local-default-123' ? 'default' : null))
+
+    await downloadGatewayMediaFile('/home/ubuntu/workspace/review.zip', { sessionId: 'local-default-123' })
+
+    expect(saveGatewayFile).toHaveBeenCalledWith({
+      connectionId: 'work-ssh',
+      path: '/home/ubuntu/workspace/review.zip',
+      profile: 'default',
+      sessionId: 'local-default-123',
+      suggestedName: 'review.zip'
+    })
+  })
+
+  it('omits sessionId when no session owner profile is known so the foreground profile does not 404', async () => {
+    $connection.set({ connectionId: 'work-ssh', mode: 'remote', profile: 'orchestrator' } as never)
+    setSessionOwnerResolver(() => null)
+
+    await downloadGatewayMediaFile('/home/ubuntu/workspace/review.zip', { sessionId: 'unknown-sess' })
+
+    expect(saveGatewayFile).toHaveBeenCalledWith({
+      connectionId: 'work-ssh',
+      path: '/home/ubuntu/workspace/review.zip',
+      profile: 'orchestrator',
+      suggestedName: 'review.zip'
     })
   })
 
