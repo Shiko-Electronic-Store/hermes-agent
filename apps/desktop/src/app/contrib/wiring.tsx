@@ -167,6 +167,7 @@ import { usePetBridge } from './hooks/use-pet-bridge'
 import { PreviewSigninsBoot } from './hooks/use-preview-signins-boot'
 import { useQuickEntryBridge } from './hooks/use-quick-entry-bridge'
 import { useSessionTileDelegate } from './hooks/use-session-tile-delegate'
+import { useWebappAutoReload } from './hooks/use-webapp-auto-reload'
 import { McpInstallDeepLinkDialog } from './mcp-install-deeplink-dialog'
 import { useTitlebarToolContributions } from './panes'
 import { type AmbientGatewayRequest, createSessionRpcDispatcher } from './session-rpc-dispatcher'
@@ -887,6 +888,8 @@ export function ContribWiring({ children }: { children: ReactNode }) {
     pathname: location.pathname,
     profile: activeGatewayProfile
   })
+
+  useWebappAutoReload({ gatewayOpen: gatewayState === 'open' })
 
   const activeIsMessaging =
     !!selectedStoredSessionId &&

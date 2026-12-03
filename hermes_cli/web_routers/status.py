@@ -7,6 +7,7 @@ Extracted from ``hermes_cli.web_server``; app state and helpers are late-bound t
 
 import concurrent.futures
 import importlib
+import json
 import logging
 import re
 import asyncio
@@ -554,6 +555,35 @@ def _fts_rebuild_status() -> Optional[dict[str, Any]]:
             "percent": min(100, int(100 * _rebuild.indexed / _rebuild.total))}
 
 
+#: Cached ``hermes-build.json`` reads keyed by receipt path: ``(mtime_ns, size, outputHash)``.
+_WEBAPP_RECEIPT_CACHE: dict[str, tuple[int, int, Optional[str]]] = {}
+
+
+def _webapp_output_hash(app_state: Any) -> Optional[str]:
+    """Return the built frontend ``outputHash`` from ``hermes-build.json`` on disk, cached by mtime/size."""
+    dist_dir = getattr(app_state, "web_dist", None)
+    if not dist_dir:
+        return None
+    receipt_path = Path(dist_dir) / "hermes-build.json"
+    cache_key = str(receipt_path)
+    try:
+        st = receipt_path.stat()
+    except OSError:
+        _WEBAPP_RECEIPT_CACHE.pop(cache_key, None)
+        return None
+    cached = _WEBAPP_RECEIPT_CACHE.get(cache_key)
+    if cached is not None and cached[0] == st.st_mtime_ns and cached[1] == st.st_size:
+        return cached[2]
+    try:
+        data = json.loads(receipt_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    raw_hash = data.get("outputHash") if isinstance(data, dict) else None
+    output_hash = raw_hash.strip() if isinstance(raw_hash, str) and raw_hash.strip() else None
+    _WEBAPP_RECEIPT_CACHE[cache_key] = (st.st_mtime_ns, st.st_size, output_hash)
+    return output_hash
+
+
 #: What the gateway's Webapp answers a caller who has not signed in: liveness, version and the
 #: sign-in shape (the native-app login probe and uptime checks read nothing else). Profile names,
 #: the install id and host figures wait for sign-in, since a Webapp on a wildcard bind is reachable
@@ -706,6 +736,11 @@ async def get_status(profile: Optional[str] = None,
                 status["webapp_state"] = move["state"]
                 if move["url"]:
                     status["webapp_url"] = move["url"]
+
+        if request is not None:
+            webapp_output_hash = _webapp_output_hash(request.app.state)
+            if webapp_output_hash:
+                status["webapp_output_hash"] = webapp_output_hash
 
         if not verified:
             redact_status_for_unverified(status)
