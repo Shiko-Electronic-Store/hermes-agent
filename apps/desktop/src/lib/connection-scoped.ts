@@ -83,9 +83,14 @@ interface ScopedEntry<T> {
 let activeConnection: ConnectionScopeDescriptor | null | undefined
 let activeSuffix = ''
 let activeGatewaySuffix = ''
+let applyingScopeDepth = 0
 
 const registry: ScopedEntry<any>[] = []
 const scopeListeners = new Set<() => void>()
+
+export function isApplyingConnectionScope(): boolean {
+  return applyingScopeDepth > 0
+}
 
 function suffixFor(entry: Pick<ScopedEntry<unknown>, 'includeProfile'>): string {
   return connectionScopeSuffix(activeConnection, entry.includeProfile)
@@ -210,10 +215,12 @@ export function rescopeConnectionScopedStores(connection: ConnectionScopeDescrip
 
     entry.suffix = entrySuffix
     entry.applying = true
+    applyingScopeDepth += 1
 
     try {
       entry.$value.set(loadEntry(entry))
     } finally {
+      applyingScopeDepth -= 1
       entry.applying = false
     }
   }

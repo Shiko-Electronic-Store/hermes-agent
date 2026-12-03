@@ -216,4 +216,30 @@ describe('upgrade from per-profile pin keys is server-authoritative', () => {
     expect(readKey(legacyKey('default'))).toBe(JSON.stringify(['s1']))
     expect(readKey(legacyKey('k9'))).toBe(JSON.stringify(['s1']))
   })
+
+  it('does not resurrect a stale remote-gateway cache pin on switch when the gateway says unpinned', async () => {
+    const gatewayA = remote('default', 'https://gw-a.example:8443')
+    const gatewayB = remote('default', 'https://gw-b.example:8443')
+    const keyB = `${PIN_KEY}${connectionScopeSuffix(gatewayB, false)}`
+
+    setConnection(gatewayA)
+    await flush()
+
+    // Seed stale cached pin under gateway B's localStorage key while client A unpinned it on server B.
+    writeKey(keyB, JSON.stringify(['unpinned-on-b']))
+    patch.mockClear()
+
+    setConnection(gatewayB)
+    await flush()
+    expect($pinnedSessionIds.get()).toEqual(['unpinned-on-b'])
+    expect(patch).not.toHaveBeenCalled()
+
+    // When gateway B's session list loads showing pinned=false, drop locally and do not push pinned=true.
+    $sessions.set([row('unpinned-on-b', { pinned: false, profile: 'default' })])
+    await flush()
+
+    expect($pinnedSessionIds.get()).toEqual([])
+    expect(storedStringArray(keyB)).toEqual([])
+    expect(patch).not.toHaveBeenCalledWith('unpinned-on-b', true, expect.anything())
+  })
 })

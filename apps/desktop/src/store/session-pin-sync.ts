@@ -25,9 +25,9 @@ import { atom } from 'nanostores'
 
 import { ambientOwnerConnectionId } from '@/api/client'
 import { setSessionPinnedRemote } from '@/hermes'
-import { onConnectionScopeChange } from '@/lib/connection-scoped'
+import { isApplyingConnectionScope, onConnectionScopeChange } from '@/lib/connection-scoped'
 import { $primaryGatewayRoute } from '@/store/gateway-primary-route'
-import { $pinnedSessionIds, pinSession, unpinSession } from '@/store/layout'
+import { $pinnedSessionIds, onUnpinSessionRequest, pinSession, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile, normalizeProfileKey } from '@/store/profile'
 import {
   $connection,
@@ -47,6 +47,15 @@ import type { SessionInfo } from '@/types/hermes'
 const mirrored = new Set<string>()
 // pin ids awaiting their row so we can resolve the owning profile before PATCH.
 const pending = new Set<string>()
+// pin ids loaded from persistent localStorage at boot, mirror reset, or
+// connection rescope; reconciled against loaded server rows before pushing.
+const hydrated = new Set<string>()
+// unpin ids awaiting delivery or retry after a transient PATCH failure.
+const pendingUnpins = new Set<string>()
+const unpinRetries = new Map<string, number>()
+const unpinRetryTimers = new Map<string, ReturnType<typeof setTimeout>>()
+const MAX_UNPIN_RETRIES = 5
+const UNPIN_RETRY_BASE_MS = 2_000
 // Writes we've issued, id -> the value we wrote and when. A list page already
 // in flight when we PATCH still carries the OLD value, and it can land after
 // our ack — so the ack is not proof the page we're reading is newer than the
@@ -90,12 +99,60 @@ const WRITE_GUARD_MS = 10_000
 
 function publishUnconfirmed(): void {
   const published = $unconfirmedPinWrites.get()
+  let fencedCount = unconfirmed.size
 
-  if (published.size === unconfirmed.size && [...unconfirmed.keys()].every(id => published.has(id))) {
+  for (const id of pendingUnpins) {
+    if (!unconfirmed.has(id)) {
+      fencedCount += 1
+    }
+  }
+
+  if (
+    published.size === fencedCount &&
+    [...unconfirmed.keys()].every(id => published.has(id)) &&
+    [...pendingUnpins].every(id => published.has(id))
+  ) {
     return
   }
 
-  $unconfirmedPinWrites.set(new Set(unconfirmed.keys()))
+  $unconfirmedPinWrites.set(new Set([...unconfirmed.keys(), ...pendingUnpins]))
+}
+
+function clearUnpinRetryTimer(id: string): void {
+  const timer = unpinRetryTimers.get(id)
+
+  if (timer !== undefined) {
+    clearTimeout(timer)
+    unpinRetryTimers.delete(id)
+  }
+}
+
+function clearAllUnpinRetryTimers(): void {
+  for (const timer of unpinRetryTimers.values()) {
+    clearTimeout(timer)
+  }
+
+  unpinRetryTimers.clear()
+}
+
+function scheduleUnpinRetry(id: string, attempt: number): void {
+  clearUnpinRetryTimer(id)
+  const timer = setTimeout(() => {
+    unpinRetryTimers.delete(id)
+    reconcile()
+  }, UNPIN_RETRY_BASE_MS * attempt)
+
+  unpinRetryTimers.set(id, timer)
+}
+
+function isNotFoundError(err: unknown): boolean {
+  if (typeof err === 'object' && err !== null && 'status' in err && (err as { status?: unknown }).status === 404) {
+    return true
+  }
+
+  const msg = err instanceof Error ? err.message : String(err)
+
+  return /\b404\b/.test(msg)
 }
 
 function profileFor(pinId: string): null | string | undefined {
@@ -300,7 +357,7 @@ function pullRemotePins(): void {
 
     // Local intent still waiting on its PATCH (row unresolved when the push
     // pass ran) is also newer than the page — never revert it.
-    if (pending.has(pinId) || pending.has(row.id)) {
+    if (pending.has(pinId) || pending.has(row.id) || pendingUnpins.has(pinId) || pendingUnpins.has(row.id)) {
       continue
     }
 
@@ -314,6 +371,10 @@ function pullRemotePins(): void {
       // reconcile runs, or it re-PATCHes pinned=false the server already has.
       mirrored.delete(pinId)
       mirrored.delete(row.id)
+      pending.delete(pinId)
+      pending.delete(row.id)
+      hydrated.delete(pinId)
+      hydrated.delete(row.id)
       unpinSession(local.has(pinId) ? pinId : row.id)
     }
   }
@@ -346,6 +407,50 @@ function reconcile(): void {
   }
 }
 
+function handleExplicitUnpinRequest(sessionId: string): void {
+  if (reconciling) {
+    return
+  }
+
+  const row = loadedRowFor(sessionId)
+
+  if (!row) {
+    return
+  }
+
+  const pinId = sessionPinId(row)
+  const currentIds = $pinnedSessionIds.get()
+  const filteredIds = currentIds.filter(id => !sessionMatchesStoredId(row, id))
+
+  if (filteredIds.length !== currentIds.length) {
+    reconciling = true
+
+    try {
+      $pinnedSessionIds.set(filteredIds)
+    } finally {
+      reconciling = false
+    }
+  }
+
+  if (
+    row.pinned === true &&
+    !isSessionRemovalPending(pinId) &&
+    !isSessionRemovalPending(row.id) &&
+    !pendingUnpins.has(pinId) &&
+    unconfirmed.get(pinId)?.value !== false &&
+    unconfirmed.get(row.id)?.value !== false
+  ) {
+    mirrored.delete(pinId)
+    mirrored.delete(row.id)
+    pending.delete(pinId)
+    pending.delete(row.id)
+    hydrated.delete(pinId)
+    hydrated.delete(row.id)
+    pendingUnpins.add(pinId)
+    reconcile()
+  }
+}
+
 function reconcileInner(): void {
   // Config/session REST is only reachable through the Electron bridge.
   if (!window.hermesDesktop) {
@@ -359,25 +464,105 @@ function reconcileInner(): void {
   // the still-stale row from silently reverting the user's action (#74570).
   const current = new Set($pinnedSessionIds.get())
 
-  // Unpinned: anything we were tracking that's no longer in the set.
-  for (const id of [...mirrored, ...pending]) {
-    if (!current.has(id)) {
-      mirrored.delete(id)
-      pending.delete(id)
-
-      // Removal owns the durable write; a separate unpin would race its
-      // revision snapshot. Archive clears the pin in the same PATCH.
-      if (!isSessionRemovalPending(id)) {
-        void writePin(id, false, profileFor(id)).catch(() => {})
+  if (isApplyingConnectionScope()) {
+    for (const id of current) {
+      if (!mirrored.has(id) && !pending.has(id)) {
+        hydrated.add(id)
       }
     }
   }
 
-  // Newly pinned: hold until we can resolve the row (for its profile).
+  // A subsequent local pin cancels any pending unpin retry for the same id.
+  for (const id of [...pendingUnpins]) {
+    if (current.has(id)) {
+      pendingUnpins.delete(id)
+      unpinRetries.delete(id)
+      clearUnpinRetryTimer(id)
+    }
+  }
+
+  // Unpinned: anything we were tracking that's no longer in the set.
+  for (const id of [...mirrored, ...pending, ...hydrated]) {
+    if (!current.has(id)) {
+      mirrored.delete(id)
+      pending.delete(id)
+      hydrated.delete(id)
+
+      // Removal owns the durable write; a separate unpin would race its
+      // revision snapshot. Archive clears the pin in the same PATCH.
+      if (!isSessionRemovalPending(id)) {
+        pendingUnpins.add(id)
+      }
+    }
+  }
+
+  // Hydrated pins come from localStorage (boot / reconnect / gateway switch),
+  // not a fresh user toggle: wait for a loaded server row with a boolean
+  // `pinned` flag before ever pushing, so stale localStorage in another client
+  // cannot resurrect a session the server already says is unpinned.
+  const droppedHydrated = new Set<string>()
+
+  for (const id of [...hydrated]) {
+    const row = loadedRowFor(id)
+
+    if (!row || typeof row.pinned !== 'boolean') {
+      continue
+    }
+
+    hydrated.delete(id)
+
+    if (row.pinned) {
+      mirrored.add(id)
+    } else {
+      droppedHydrated.add(id)
+    }
+  }
+
+  // Newly pinned live user toggles: hold until we can resolve the row (for its profile).
   for (const id of current) {
-    if (!mirrored.has(id)) {
+    if (!mirrored.has(id) && !hydrated.has(id) && !droppedHydrated.has(id)) {
       pending.add(id)
     }
+  }
+
+  // Flush pending unpins and retry transient failures so a single failed PATCH
+  // does not let the next list refresh re-adopt `pinned=true`.
+  for (const id of [...pendingUnpins]) {
+    if (isSessionRemovalPending(id)) {
+      pendingUnpins.delete(id)
+      unpinRetries.delete(id)
+      clearUnpinRetryTimer(id)
+      continue
+    }
+
+    pendingUnpins.delete(id)
+    clearUnpinRetryTimer(id)
+
+    void writePin(id, false, profileFor(id)).then(
+      () => {
+        unpinRetries.delete(id)
+      },
+      (err: unknown) => {
+        if ($pinnedSessionIds.get().includes(id) || isSessionRemovalPending(id) || isNotFoundError(err)) {
+          unpinRetries.delete(id)
+
+          return
+        }
+
+        const nextAttempt = (unpinRetries.get(id) ?? 0) + 1
+
+        if (nextAttempt > MAX_UNPIN_RETRIES) {
+          unpinRetries.delete(id)
+
+          return
+        }
+
+        unpinRetries.set(id, nextAttempt)
+        pendingUnpins.add(id)
+        publishUnconfirmed()
+        scheduleUnpinRetry(id, nextAttempt)
+      }
+    )
   }
 
   // Flush whatever we can resolve now; unresolved ids (row not loaded yet)
@@ -401,12 +586,36 @@ function reconcileInner(): void {
   pullRemotePins()
 }
 
+function clearPinSyncState(hydrateCurrent: boolean): void {
+  mirrored.clear()
+  pending.clear()
+  hydrated.clear()
+  pendingUnpins.clear()
+  unpinRetries.clear()
+  clearAllUnpinRetryTimers()
+  unconfirmed.clear()
+
+  if (hydrateCurrent) {
+    for (const id of $pinnedSessionIds.get()) {
+      hydrated.add(id)
+    }
+  }
+
+  publishUnconfirmed()
+}
+
 // Sync once, then re-sync on pin-set and session-list changes. Call once per app.
 export function watchSessionPins(): void {
   // A connection rescope repaints $pinnedSessionIds from the new backend's
   // storage scope; the mirrored/pending/unconfirmed bookkeeping describes
   // the PREVIOUS backend and must reset before that reload reconciles.
-  onConnectionScopeChange(resetSessionPinMirror)
+  onConnectionScopeChange(() => clearPinSyncState(false))
+  onUnpinSessionRequest(handleExplicitUnpinRequest)
+
+  for (const id of $pinnedSessionIds.get()) {
+    hydrated.add(id)
+  }
+
   reconcile()
   $pinnedSessionIds.listen(reconcile)
   $sessions.listen(reconcile)
@@ -419,17 +628,12 @@ export function watchSessionPins(): void {
  *
  * `mirrored` / `pending` / `unconfirmed` all mean "relative to the gateway we
  * are talking to". After a soft switch the next backend has its own state.db
- * and has never seen these pins, but `mirrored` would report them as already
- * pushed and suppress the PATCHes — so the user's pins silently fail to reach
- * the new gateway (and its auto-archive sweep is free to hide them). Dropping
- * the bookkeeping makes the next reconcile re-assert the whole set, which is
- * the same path that migrates pre-existing pins at boot.
+ * and has never seen these pins, so dropping the bookkeeping resets sync state
+ * while treating `$pinnedSessionIds` as hydrated cache to reconcile against the
+ * server's authoritative rows.
  */
 export function resetSessionPinMirror(): void {
-  mirrored.clear()
-  pending.clear()
-  unconfirmed.clear()
-  publishUnconfirmed()
+  clearPinSyncState(true)
 }
 
 /**
@@ -441,5 +645,10 @@ export function resetSessionPinMirror(): void {
 export function forgetPinSyncState(id: string): void {
   mirrored.delete(id)
   pending.delete(id)
+  hydrated.delete(id)
+  pendingUnpins.delete(id)
+  unpinRetries.delete(id)
+  clearUnpinRetryTimer(id)
   unconfirmed.delete(id)
+  publishUnconfirmed()
 }

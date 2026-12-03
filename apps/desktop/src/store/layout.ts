@@ -999,6 +999,17 @@ export function setSidebarResizing(resizing: boolean) {
   $isSidebarResizing.set(resizing)
 }
 
+type UnpinRequestListener = (sessionId: string) => void
+const unpinRequestListeners = new Set<UnpinRequestListener>()
+
+export function onUnpinSessionRequest(listener: UnpinRequestListener): () => void {
+  unpinRequestListeners.add(listener)
+
+  return () => {
+    unpinRequestListeners.delete(listener)
+  }
+}
+
 export function pinSession(sessionId: string, index?: number) {
   const prev = $pinnedSessionIds.get()
 
@@ -1010,6 +1021,10 @@ export function unpinSession(sessionId: string) {
     $pinnedSessionIds,
     $pinnedSessionIds.get().filter(id => id !== sessionId)
   )
+
+  for (const listener of unpinRequestListeners) {
+    listener(sessionId)
+  }
 }
 
 // Apply a new pinned order from a drag. The dragged list only holds the pins

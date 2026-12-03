@@ -13,7 +13,7 @@ vi.mock('@/hermes', () => ({
   setSessionPinnedRemote: (id: string, pinned: boolean, profile?: null | string) => patch(id, pinned, profile)
 }))
 
-import { $pinnedSessionIds } from '@/store/layout'
+import { $pinnedSessionIds, unpinSession } from '@/store/layout'
 import { $activeGatewayProfile } from '@/store/profile'
 import { $cronSessions, $messagingSessions, $sessions, applySessionTitle, touchSessionActivity } from '@/store/session'
 
@@ -564,5 +564,126 @@ describe('watchSessionPins remote pull', () => {
     // The active profile's row is authoritative, so the pin is dropped.
     expect($pinnedSessionIds.get()).toEqual([])
     $activeGatewayProfile.set('default')
+  })
+
+  it('does not push hydrated cache pins when the server says unpinned', async () => {
+    $pinnedSessionIds.set(['stale-cache'])
+    resetSessionPinMirror()
+    patch.mockClear()
+
+    // Server row already says unpinned — hydrated localStorage must drop locally
+    // rather than resurrecting the pin via PATCH pinned=true.
+    $sessions.set([row('stale-cache', { pinned: false, profile: 'default' })])
+    await flush()
+
+    expect($pinnedSessionIds.get()).toEqual([])
+    expect(patch).not.toHaveBeenCalledWith('stale-cache', true, expect.anything())
+  })
+
+  it('promotes a hydrated cache pin confirmed by the server without echoing PATCH', async () => {
+    $pinnedSessionIds.set(['kept-cache'])
+    resetSessionPinMirror()
+    patch.mockClear()
+
+    $sessions.set([row('kept-cache', { pinned: true, profile: 'default' })])
+    await flush()
+
+    expect($pinnedSessionIds.get()).toEqual(['kept-cache'])
+    expect(patch).not.toHaveBeenCalled()
+  })
+
+  it('fences and retries an unpin when the PATCH fails transiently', async () => {
+    vi.useFakeTimers()
+
+    try {
+      $sessions.set([row('retry-unpin', { pinned: true, profile: 'default' })])
+      await flush()
+      expect($pinnedSessionIds.get()).toEqual(['retry-unpin'])
+      patch.mockClear()
+
+      // First unpin PATCH fails transiently.
+      patch.mockRejectedValueOnce(new Error('offline'))
+      $pinnedSessionIds.set([])
+      await flush()
+      await flush()
+
+      expect(patch).toHaveBeenCalledWith('retry-unpin', false, 'default')
+      expect($unconfirmedPinWrites.get().has('retry-unpin')).toBe(true)
+
+      // A stale server page still saying pinned=true must not resurrect it,
+      // and the next reconcile retries the failed unpin.
+      $sessions.set([row('retry-unpin', { pinned: true, profile: 'default' })])
+      await flush()
+      await flush()
+
+      expect($pinnedSessionIds.get()).not.toContain('retry-unpin')
+      expect(patch).toHaveBeenCalledTimes(2)
+      expect(patch).toHaveBeenLastCalledWith('retry-unpin', false, 'default')
+
+      // Reset before testing timer-based retry when no session refresh arrives.
+      resetSessionPinMirror()
+      $sessions.set([])
+      patch.mockClear()
+
+      $sessions.set([row('retry-timer', { pinned: true, profile: 'default' })])
+      await flush()
+      patch.mockClear()
+
+      patch.mockRejectedValueOnce(new Error('temporary error'))
+      $pinnedSessionIds.set([])
+      await flush()
+      await flush()
+      expect(patch).toHaveBeenCalledTimes(1)
+
+      await vi.advanceTimersByTimeAsync(2_000)
+      await flush()
+      expect(patch).toHaveBeenCalledTimes(2)
+      expect(patch).toHaveBeenLastCalledWith('retry-timer', false, 'default')
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('stops retrying an unpin when the server returns 404', async () => {
+    vi.useFakeTimers()
+
+    try {
+      $sessions.set([row('gone-404', { pinned: true, profile: 'default' })])
+      await flush()
+      patch.mockClear()
+
+      const notFound = Object.assign(new Error('HTTP 404 Not Found'), { status: 404 })
+      patch.mockRejectedValueOnce(notFound)
+
+      $pinnedSessionIds.set([])
+      await flush()
+      await flush()
+      await flush()
+
+      expect(patch).toHaveBeenCalledTimes(1)
+      expect($unconfirmedPinWrites.get().has('gone-404')).toBe(false)
+
+      await vi.advanceTimersByTimeAsync(10_000)
+      await flush()
+      expect(patch).toHaveBeenCalledTimes(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('unpins a lineage-aliased server-pinned row even when stored under tip id, and strips the alias', async () => {
+    // Boot/hydration held the old tip id before the row arrived with _lineage_root_id.
+    $pinnedSessionIds.set(['tip-2'])
+    resetSessionPinMirror()
+    $sessions.set([row('tip-2', { _lineage_root_id: 'root-2', pinned: true, profile: 'work' })])
+    await flush()
+    patch.mockClear()
+
+    // Sidebar asks to unpin by the canonical lineage root id.
+    unpinSession('root-2')
+    await flush()
+
+    expect($pinnedSessionIds.get()).toEqual([])
+    expect(patch).toHaveBeenCalledWith('root-2', false, 'work')
   })
 })
